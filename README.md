@@ -1,22 +1,30 @@
 # redisgo
 
-[![GoDoc](https://godoc.org/github.com/xiaost/redisgo?status.svg)](https://godoc.org/github.com/xiaost/redisgo)
+[![Go Reference](https://pkg.go.dev/badge/github.com/xiaost/redisgo.svg)](https://pkg.go.dev/github.com/xiaost/redisgo)
 
 A high-performance, zero-dependency Redis client for Go, inspired by [redigo](https://github.com/gomodule/redigo), with safe defaults, zero-allocation hot paths, and scoped zero-copy access.
 
-```
+```sh
 go get github.com/xiaost/redisgo
 ```
 
-Benchmark vs [redigo](https://github.com/gomodule/redigo) (`v1.9.3`) and [go-redis](https://github.com/redis/go-redis) (`v9.24.1`, RESP2) over an in-memory `net.Conn` (`go1.26.11`, Apple M5 Max, median of 3 runs):
+## Benchmarks
 
-| Benchmark | redisgo | redigo | go-redis/v9 |
-| --- | --- | --- | --- |
-| Pooled `SET key value EX n` | **81.5 ns/op, 0 B, 0 allocs** | 140.9 ns/op, 96 B, 2 allocs | 358.6 ns/op, 255 B, 4 allocs |
-| Pooled `GET key` (100B, `String`) | **77.8 ns/op, 112 B, 1 alloc** | 145.6 ns/op, 288 B, 5 allocs | 337.5 ns/op, 288 B, 3 allocs |
-| Pooled `GET key` (100B, `AppendBytes` / `WithReply`) | **66.7–68.8 ns/op, 0 B, 0 allocs** | — | — |
-| Pooled Pipeline (10× `SET`) | **471.2 ns/op, 0 B, 0 allocs** | 697.8 ns/op, 344 B, 11 allocs | 1619 ns/op, 3044 B, 51 allocs |
-| Single-Conn `SET key value EX n` | **64.6 ns/op, 0 B, 0 allocs** | 87.2 ns/op, 71 B, 1 alloc | 254.2 ns/op, 255 B, 4 allocs |
+Compared against [redigo](https://github.com/gomodule/redigo) (`v1.9.3`), [go-redis/v9](https://github.com/redis/go-redis) (`v9.24.1`), and [rueidis](https://github.com/redis/rueidis) (`v1.0.80`, `DisableCache: true`) over a zero-allocation in-memory RESP2/RESP3 `net.Conn` (`go1.26.11`, Apple M5 Max, `GOMAXPROCS=18`, median of 3 runs):
+
+| Scenario | `redisgo` | `redigo` | `go-redis/v9` | `rueidis` |
+| :--- | ---: | ---: | ---: | ---: |
+| `Set` (`SET k v EX 60`) | **121.2 ns** (0) | 208.0 ns (2) | 481.8 ns (4) | 222.3 ns (0) |
+| `GetString` (100 B) | **102.1 ns** (1) | 193.8 ns (5) | 399.4 ns (3) | 202.5 ns (1) |
+| `GetString` (`AppendBytes`) | **92.04 ns** (0) | — | — | — |
+| `GetLarge16KB` (copy) | 1,599 ns (1) | 1,629 ns (4) | 1,925 ns (3) | **1,297 ns** (1) |
+| `GetLarge16KB` (`WithReply`) | **243.6 ns** (0) | — | — | — |
+| `HMGetScan` (4 fields) | **236.8 ns** (1) | 444.4 ns (18) | 791.9 ns (17) | 376.0 ns (5) |
+| `Pipeline10` (10× `SET`) | **749.3 ns** (0) | 1,031 ns (11) | 2,034 ns (51) | 1,250 ns (3) |
+| `Tx` (2× `INCR`) | **290.8 ns** (0) | 395.1 ns (10) | 922.1 ns (22) | 595.0 ns (8) |
+| `ParallelGet` (18 goroutines) | **271.5 ns** (1) | 601.9 ns (5) | 827.1 ns (3) | 313.9 ns (1) |
+
+Cells show median latency (`ns/op`) with `(allocs/op)` in parentheses; bold marks the fastest result per row. `redisgo` also reaches **93.35 ns** (0) on `GetString` (`WithReply`), **394.0 ns** (0) on `GetLarge16KB` (`AppendBytes`), and **243.5 ns** (0) on `ParallelGet` (`WithReply`). See [benchmarks/README.md](benchmarks/README.md) for all 10 scenarios (including `Incr`, `MGet5`, `HGetAll10`, and `B/op`), methodology, and commands to run against the mock or a live Redis server.
 
 ## Quick Start
 
@@ -81,7 +89,7 @@ Options are stratified by scope at compile time (`ConnOption ⊂ DialOption ⊂ 
 
 ## Common Commands
 
-`Client` and `Conn` share identical command signatures (all taking `ctx context.Context`):
+`Client` and `Conn` share identical command signatures (all taking `ctx context.Context` first):
 
 ```go
 // SET NX -> true on "+OK", false on nil
@@ -95,7 +103,8 @@ exists, err := client.Bool(ctx, "EXISTS", "greeting")
 
 // Safe copied bytes, or 0-alloc append into a reused buffer
 raw, err := client.Bytes(ctx, "GET", "blob")
-buf, err := client.AppendBytes(ctx, buf[:0], "GET", "blob")
+buf := make([]byte, 0, 256)
+buf, err = client.AppendBytes(ctx, buf[:0], "GET", "blob")
 ```
 
 ### Batch Arguments, Slices & Maps
@@ -142,7 +151,7 @@ Pass `nil` to skip a positional element (`&name, nil, &nick`).
 
 ### Scoped Zero-Copy with `WithReply`
 
-For zero-copy decoding (e.g. `json.Unmarshal`, `proto.Unmarshal`) or polymorphic replies, use `WithReply` and `r.RawBytes()`. The read buffer is automatically reclaimed when the callback returns — no manual `Free()` required:
+For zero-copy decoding (e.g., `json.Unmarshal`, `proto.Unmarshal`) or polymorphic replies, use `WithReply` and `r.RawBytes()`. The read buffer is automatically reclaimed when the callback returns — no manual `Free()` required:
 
 ```go
 var profile Profile
@@ -161,7 +170,7 @@ Top-level RESP errors (`-ERR ...`) are returned immediately as `RedisError` with
 
 ### Pipelining
 
-`Client.Pipeline` borrows a connection, buffers commands with sticky error handling, automatically drains unread replies on `return nil` (and safely salvages healthy connections on non-fatal errors after flush with `<= 64` unread replies), and returns the connection to the pool:
+`Client.Pipeline` borrows a connection, buffers commands with sticky error handling, automatically drains unread replies on `return nil` (and safely salvages healthy connections on non-fatal errors after flush with ≤ 64 unread replies), and returns the connection to the pool:
 
 ```go
 var count int64
@@ -278,7 +287,7 @@ In pipelines, use `p.SendEvalSHA(sc, keys, args...)` or `p.SendEval(sc, keys, ar
 
 ## Pub/Sub
 
-Use `client.Dial(ctx, redisgo.WithReadTimeout(0))` to open a dedicated connection that does not consume a `MaxActive` pool slot, and read pushed messages with `RecvReply` (which reuses the read buffer with 0 buffer pinning and respects `ctx` cancellation):
+Use `client.Dial(ctx, redisgo.WithReadTimeout(0))` to open a dedicated connection that does not consume a `MaxActive` pool slot, and read pushed messages with `RecvReply` (which reuses the read buffer with zero buffer pinning and respects `ctx` cancellation):
 
 ```go
 conn, err := client.Dial(ctx, redisgo.WithReadTimeout(0))
@@ -309,15 +318,15 @@ for {
 ## Performance & Zero-Copy Guide
 
 | API | Read Buffer | Allocation & Safety |
-| --- | --- | --- |
-| `Exec`, `Run`, `OK`, `Int`, `Int64`, `Float64`, `Bool` | **Reused** (up to 64KB) | **0 allocs/op** on valid replies; safe on both `Client` and `Conn` |
-| `AppendBytes`, `Pipeline.RecvAppendBytes` | **Reused** (up to 64KB) | **0 allocs/op** when appending into a reused `dst[:0]` buffer |
-| `WithReply`, `RecvReply`, `Pipeline.RecvReply`, `Tx.ExecReply` + `RawBytes()` | **Reused** (scoped, no pinning) | **0 allocs/op** zero-copy slice valid only inside the callback; no manual `Free()` |
-| `Bytes`, `BytesSlice`, `String`, `Strings`, `StringMap`, `ScanKeys`/`SScan`/`HScan`/`ZScan` | **Reused** (up to 64KB) | Safe copied results; `Strings`, `BytesSlice`, `StringMap`, and `Scan*` pack small elements (`<= 2KB`) into `<= 4KB` chunks (`+OK`/`+PONG`/`+QUEUED` and `<= 1B` strings allocate 0) |
-| `Scan`, `Pipeline.RecvScan`, `Tx.ExecScan` | **Reused** (up to 64KB) | **0 allocs/op** for numeric, `bool`, `Optional[T]`, and pre-allocated `*[]byte` targets; packs multiple `*string` / `*[][]byte` targets into `<= 4KB` chunks |
-| `Pipeline`, `Tx` | **Reused** (compacted in-place) | **0 allocs/op** for batching, draining, numeric `Recv*`, and `ExecScan` |
+| :--- | :--- | :--- |
+| `Exec`, `Run`, `OK`, `Int`, `Int64`, `Float64`, `Bool` | Reused (≤ 64 KB) | **0 allocs/op** on valid replies; safe on both `Client` and `Conn` |
+| `AppendBytes`, `Pipeline.RecvAppendBytes` | Reused (≤ 64 KB) | **0 allocs/op** when appending into a reused `dst[:0]` buffer |
+| `WithReply`, `RecvReply`, `Pipeline.RecvReply`, `Tx.ExecReply` + `RawBytes()` | Reused (scoped) | **0 allocs/op** zero-copy slice valid only inside the callback; no `Free()` |
+| `Bytes`, `BytesSlice`, `String`, `Strings`, `StringMap`, `*Scan` iterators | Reused (≤ 64 KB) | Safe owned copies; collections pack small elements (≤ 2 KB) into ≤ 4 KB chunks (`+OK`/`+PONG`/`+QUEUED` and ≤ 1 B strings allocate 0) |
+| `Scan`, `Pipeline.RecvScan`, `Tx.ExecScan` | Reused (≤ 64 KB) | **0 allocs/op** for numeric, `bool`, `Optional[T]`, and reused `*[]byte`; packs `*string` / `*[][]byte` into ≤ 4 KB chunks |
+| `Pipeline`, `Tx` | Reused (in-place compact) | **0 allocs/op** for batching, draining, numeric `Recv*`, and `ExecScan` |
 
-Large commands (`> 64KB`) stream through a pooled 64KB chunk buffer without growing per-connection write buffers, and deep pipelines compact unread bytes in-place so replies straddling the read buffer boundary do not trigger buffer reallocations.
+Large commands (> 64 KB) stream through a pooled 64 KB chunk buffer without growing per-connection write buffers, and deep pipelines compact unread bytes in-place so replies straddling the read buffer boundary do not trigger buffer reallocations.
 
 ## Error Handling & Notes
 
@@ -333,4 +342,4 @@ Large commands (`> 64KB`) stream through a pooled 64KB chunk buffer without grow
 - **Session isolation**: `Client` automatically closes connections whose session state was altered (`SELECT`, `AUTH`, `HELLO`, `RESET`, `CLIENT SETNAME`, `SUBSCRIBE`, `MONITOR`, or unfinished `MULTI`/`WATCH`).
 - **Safe `Close()`**: Both `Client.Close()` and `Conn.Close()` are idempotent (returning `nil` on repeated calls), and `Conn.Close()` never flushes unsent buffered commands.
 - **Observability & Health Check**: Call `client.Stats()` (`Open`/`InUse`/`Idle`) and `client.Ping(ctx)`. Opt into idle connection probing via `WithHealthCheck(interval)`.
-- **Protocol limits**: Bulk strings and arrays larger than 512MB (`proto-max-bulk-len`) and array nesting deeper than 64 levels are rejected with `ErrProtocol`.
+- **Protocol limits**: Bulk strings and arrays larger than 512 MB (`proto-max-bulk-len`) and array nesting deeper than 64 levels are rejected with `ErrProtocol`.
