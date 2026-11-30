@@ -2,19 +2,21 @@
 
 [![GoDoc](https://godoc.org/github.com/xiaost/redisgo?status.svg)](https://godoc.org/github.com/xiaost/redisgo)
 
-A high-performance, zero-dependency Redis client for Go, inspired by [redigo](https://github.com/gomodule/redigo).
+A high-performance, zero-dependency Redis client for Go, inspired by [redigo](https://github.com/gomodule/redigo), with safe defaults, zero-allocation hot paths, and scoped zero-copy access.
 
 ```
 go get github.com/xiaost/redisgo
 ```
 
-Benchmark vs [redigo](https://github.com/gomodule/redigo) and [go-redis](https://github.com/go-redis/redis) (go1.10.1, i7-7700):
+Benchmark vs [redigo](https://github.com/gomodule/redigo) (`v1.9.3`) and [go-redis](https://github.com/redis/go-redis) (`v9.24.1`, RESP2) over an in-memory `net.Conn` (`go1.26.11`, Apple M5 Max, median of 3 runs):
 
-```
-BenchmarkCmdSetRedisgo 	10000000	       188 ns/op	       5 B/op	       0 allocs/op
-BenchmarkCmdSetRedigo  	 5000000	       329 ns/op	     112 B/op	       5 allocs/op
-BenchmarkCmdSetGoredis 	 2000000	       748 ns/op	     372 B/op	       9 allocs/op
-```
+| Benchmark | redisgo | redigo | go-redis/v9 |
+| --- | --- | --- | --- |
+| Pooled `SET key value EX n` | **81.5 ns/op, 0 B, 0 allocs** | 140.9 ns/op, 96 B, 2 allocs | 358.6 ns/op, 255 B, 4 allocs |
+| Pooled `GET key` (100B, `String`) | **77.8 ns/op, 112 B, 1 alloc** | 145.6 ns/op, 288 B, 5 allocs | 337.5 ns/op, 288 B, 3 allocs |
+| Pooled `GET key` (100B, `AppendBytes` / `WithReply`) | **66.7–68.8 ns/op, 0 B, 0 allocs** | — | — |
+| Pooled Pipeline (10× `SET`) | **471.2 ns/op, 0 B, 0 allocs** | 697.8 ns/op, 344 B, 11 allocs | 1619 ns/op, 3044 B, 51 allocs |
+| Single-Conn `SET key value EX n` | **64.6 ns/op, 0 B, 0 allocs** | 87.2 ns/op, 71 B, 1 alloc | 254.2 ns/op, 255 B, 4 allocs |
 
 ## Quick Start
 
@@ -31,24 +33,25 @@ import (
 )
 
 func main() {
-    pool := redisgo.NewPool(
-        redisgo.Dialer("127.0.0.1:6379",
-            redisgo.WithPassword("secret"), // optional
-            redisgo.WithDB(0),
-            redisgo.WithTimeout(5*time.Second),
-        ),
-        redisgo.WithMaxIdle(10),
+    client, err := redisgo.Open("127.0.0.1:6379",
+        redisgo.WithPassword("secret"), // optional
+        redisgo.WithDB(0),
+        redisgo.WithTimeout(5*time.Second),
+        redisgo.WithMaxIdle(16),
         redisgo.WithMaxActive(100),
     )
-    defer pool.Close()
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer client.Close()
 
     ctx := context.Background()
 
-    if err := pool.DoNoReply(ctx, "SET", "greeting", "hello"); err != nil {
+    if err := client.Exec(ctx, "SET", "greeting", "hello"); err != nil {
         log.Fatal(err)
     }
 
-    val, err := pool.DoString(ctx, "GET", "greeting")
+    val, err := client.String(ctx, "GET", "greeting")
     if errors.Is(err, redisgo.ErrNil) {
         log.Println("key not found")
     } else if err != nil {
@@ -62,102 +65,113 @@ func main() {
 Or connect from a URL (`redis://`, `rediss://`, `unix://`):
 
 ```go
-dial, err := redisgo.DialerURL("redis://user:pass@127.0.0.1:6379/1",
+client, err := redisgo.OpenURL("redis://user:pass@127.0.0.1:6379/1",
     redisgo.WithTimeout(5*time.Second),
+    redisgo.WithMaxActive(100),
 )
 if err != nil {
     log.Fatal(err)
 }
-pool := redisgo.NewPool(dial)
-defer pool.Close()
+defer client.Close()
 ```
 
-For a single standalone connection (not safe for concurrent use), call `redisgo.Dial(ctx, addr, opts...)` or `redisgo.DialURL(ctx, url, opts...)`.
+For a standalone connection (not safe for concurrent use), call `redisgo.Dial(ctx, addr, opts...)`, `redisgo.DialURL(ctx, url, opts...)`, or `client.Dial(ctx, opts...)`.
+
+Options are stratified by scope at compile time (`ConnOption ⊂ DialOption ⊂ Option`), so shared options like `WithTimeout` work everywhere while `NewConn` rejects dial/pool-only options like `WithPassword` or `WithMaxActive` at compile time.
 
 ## Common Commands
 
-### Locks, Counters, Floats & Flags
+`Client` and `Conn` share identical command signatures (all taking `ctx context.Context`):
 
 ```go
 // SET NX -> true on "+OK", false on nil
-locked, err := pool.DoOK(ctx, "SET", "lock:order:42", "owner", "NX", "EX", 30)
+locked, err := client.OK(ctx, "SET", "lock:order:42", "owner", "NX", "EX", 30)
 
-// DoInt / DoInt64 / DoUint64 / DoFloat64 parse both RESP integers and bulk strings
-n, err := pool.DoInt64(ctx, "INCR", "hits")
-cached, err := pool.DoInt64(ctx, "GET", "hits")         // parses "$3\r\n123\r\n" with 0 allocs
-score, err := pool.DoFloat64(ctx, "ZSCORE", "rank", "u1")
-exists, err := pool.DoBool(ctx, "EXISTS", "greeting")   // non-zero int, "1"/"0", or "true"/"false"
+// Int / Int64 / Float64 / Bool parse both RESP integers and bulk strings (0 allocs)
+n, err := client.Int64(ctx, "INCR", "hits")
+cached, err := client.Int64(ctx, "GET", "hits")
+score, err := client.Float64(ctx, "ZSCORE", "rank", "u1")
+exists, err := client.Bool(ctx, "EXISTS", "greeting")
+
+// Safe copied bytes, or 0-alloc append into a reused buffer
+raw, err := client.Bytes(ctx, "GET", "blob")
+buf, err := client.AppendBytes(ctx, buf[:0], "GET", "blob")
 ```
 
-### Batch Arguments, Lists, Sets & Hashes
+### Batch Arguments, Slices & Maps
 
-Slices (`[]string`, `[][]byte`, `[]int`, `[]int64`, `[]uint64`, `[]float64`, `[]any`) and maps (`map[string]string`, `map[string][]byte`, `map[string]any`) are flattened automatically without extra allocations:
+Slices (`[]string`, `[][]byte`, `[]bool`, `[]int`, `[]int32`, `[]int64`, `[]uint32`, `[]uint64`, `[]float32`, `[]float64`, `[]any`), maps (`map[string]string`, `map[string][]byte`, `map[string]int`, `map[string]int64`, `map[string]float64`, `map[string]any`), `bool` (`"1"`/`"0"`), and `time.Time` (RFC3339Nano) are encoded directly with zero argument heap escapes:
 
 ```go
-// Batch DEL / SADD with []int64 or []string
-added, err := pool.DoInt64(ctx, "SADD", "online:users", []int64{101, 102, 103})
-members, err := pool.DoStrings(ctx, "SMEMBERS", "online:users")
-hits, err := pool.DoBools(ctx, "SMISMEMBER", "online:users", 101, 999)
+added, err := client.Int64(ctx, "SADD", "online:users", []int64{101, 102, 103})
+members, err := client.Strings(ctx, "SMEMBERS", "online:users")
 
-// HSET / MSET with maps
-err = pool.DoNoReply(ctx, "HSET", "user:1", map[string]any{
-    "name": "alice",
-    "age":  30,
+err = client.Exec(ctx, "HSET", "user:1", map[string]any{
+    "name":   "alice",
+    "age":    30,
+    "active": true,
+    "seen":   time.Now().UTC(),
 })
-user, err := pool.DoStringMap(ctx, "HGETALL", "user:1")
+user, err := client.StringMap(ctx, "HGETALL", "user:1")
 ```
 
-### Unpacking Mixed Replies with `RecvScan` & `Reply.Scan`
+### Unpacking Replies with `Scan` & `Optional[T]`
 
-Use `Pipeline.RecvScan` or `Conn.RecvScan` to unpack heterogeneous arrays like `MGET`, `HMGET`, `BLPOP`, or `EXEC` directly from the connection's scratch reply (no `Reply` pool round-trip, read buffer reused):
+Use `Scan` with `Cmd(...)` to unpack heterogeneous replies (`HMGET`, `MGET`, `BLPOP`) or typed collections (`SMEMBERS`, `HGETALL`, `SMISMEMBER`, `ZMSCORE`) directly with zero intermediate `Reply` allocations. Use `Optional[T]` to distinguish missing (`nil`) elements from zero values without per-element heap allocations:
 
 ```go
 var (
-    name    string
-    age     int
-    missing string // nil elements reset to zero value
+    name string
+    age  int
+    nick redisgo.Optional[string]
 )
-err := pool.Pipeline(ctx, func(p *redisgo.Pipeline) error {
-    p.Send("HMGET", "user:1", "name", "age", "missing")
-    return p.RecvScan(&name, &age, &missing)
-})
-if err != nil {
-    log.Fatal(err)
-}
+err := client.Scan(ctx,
+    redisgo.Cmd("HMGET", "user:1", "name", "age", "nick"),
+    &name, &age, &nick,
+)
+
+// Single-collection Scan unpacks top-level arrays directly:
+var scores []redisgo.Optional[float64]
+err = client.Scan(ctx, redisgo.Cmd("ZMSCORE", "rank", "u1", "missing"), &scores)
+
+var hits []bool
+err = client.Scan(ctx, redisgo.Cmd("SMISMEMBER", "online:users", 101, 999), &hits)
 ```
 
-When working with a raw `*Reply` from `Do` or `Recv`, call `Reply.Scan` with the same destinations:
+Pass `nil` to skip a positional element (`&name, nil, &nick`).
+
+### Scoped Zero-Copy with `WithReply`
+
+For zero-copy decoding (e.g. `json.Unmarshal`, `proto.Unmarshal`) or polymorphic replies, use `WithReply` and `r.RawBytes()`. The read buffer is automatically reclaimed when the callback returns — no manual `Free()` required:
 
 ```go
-r, err := pool.Do(ctx, "HMGET", "user:1", "name", "age", "missing")
-if err != nil {
-    log.Fatal(err)
-}
-defer r.Free()
-
-if err := r.Scan(&name, &age, &missing); err != nil {
-    log.Fatal(err)
-}
+var profile Profile
+err := client.WithReply(ctx, redisgo.Cmd("GET", "user:1:json"), func(r *redisgo.Reply) error {
+    raw, err := r.RawBytes() // valid only inside this callback
+    if err != nil {
+        return err
+    }
+    return json.Unmarshal(raw, &profile)
+})
 ```
 
-Pass `nil` to skip an element (`p.RecvScan(&name, nil, &missing)`). Byte slices scanned into `*[]byte` or `*[][]byte` are copied and safe to retain (a pre-allocated `*[]byte` reuses its backing capacity with 0 allocs).
+Top-level RESP errors (`-ERR ...`) are returned immediately as `RedisError` without invoking the callback; `nil` replies enter the callback so you can inspect `r.IsNil()`.
 
 ## Pipelining & Transactions
 
 ### Pipelining
 
-`Pool.Pipeline` borrows a connection, runs your callback with sticky error handling, automatically flushes and drains any unread replies when the callback returns `nil`, and returns the connection to the pool:
+`Client.Pipeline` borrows a connection, buffers commands with sticky error handling, automatically drains unread replies on `return nil` (and safely salvages healthy connections on non-fatal errors after flush with `<= 64` unread replies), and returns the connection to the pool:
 
 ```go
-// Read replies with typed RecvXxx (reuses read buffer)
 var count int64
 var ok bool
-err := pool.Pipeline(ctx, func(p *redisgo.Pipeline) error {
+err := client.Pipeline(ctx, func(p *redisgo.Pipeline) error {
     p.Send("SET", "k", "v")
     p.Send("INCR", "n")
     p.Send("EXPIRE", "n", 60)
 
-    if err := p.RecvNoReply(); err != nil {
+    if err := p.Skip(1); err != nil {
         return err
     }
     var err error
@@ -169,10 +183,10 @@ err := pool.Pipeline(ctx, func(p *redisgo.Pipeline) error {
 })
 ```
 
-Fire-and-forget pipelines only need `Send` — unread replies are drained on return, surfacing the first `RedisErr` if any:
+Fire-and-forget pipelines only need `Send` — unread replies are drained on return, surfacing the first `RedisError` if any:
 
 ```go
-err := pool.Pipeline(ctx, func(p *redisgo.Pipeline) error {
+err := client.Pipeline(ctx, func(p *redisgo.Pipeline) error {
     p.Send("SET", "a", 1)
     p.Send("SET", "b", 2)
     p.Send("EXPIRE", "a", 60)
@@ -180,124 +194,143 @@ err := pool.Pipeline(ctx, func(p *redisgo.Pipeline) error {
 })
 ```
 
-### Transactions (`MULTI` / `EXEC`)
+### Transactions (`Tx` & `Watch`)
 
-Use `Pool.WithConn` when you need a single connection across multiple calls (no `PoolConn` wrapper allocation):
+`Client.Tx` and `Conn.Tx` manage `MULTI`/`EXEC` with sticky error handling, automatic `QUEUED` draining, and safe rollback (dropping buffered commands locally or sending `DISCARD` if already flushed):
 
 ```go
-err := pool.WithConn(ctx, func(c *redisgo.Conn) error {
-    c.Send("MULTI")
-    c.Send("DECRBY", "balance:a", 50)
-    c.Send("INCRBY", "balance:b", 50)
-    r, err := c.Do("EXEC") // drains QUEUED replies
-    if err != nil {
-        return err
-    }
-    defer r.Free()
-
-    var balA, balB int64
-    return r.Scan(&balA, &balB) // returns ErrNil if WATCH aborted EXEC
+var balA, balB int64
+err := client.Tx(ctx, func(tx *redisgo.Tx) error {
+    tx.Send("DECRBY", "balance:a", 50)
+    tx.Send("INCRBY", "balance:b", 50)
+    return tx.ExecScan(&balA, &balB)
 })
 ```
 
-## Scanning Keys
-
-Iterate keys cleanly with Go range-over-func; `Pool.Scan` releases its connection between pages so you can issue other `pool.DoXxx` commands inside the loop without deadlocking:
+For optimistic locking, use `Client.Watch` (automatically runs `UNWATCH` if the callback returns early without committing, and returns `ErrTxAborted` when a watched key changed):
 
 ```go
-for key, err := range pool.Scan(ctx, "MATCH", "session:*", "COUNT", 200) {
+err := client.Watch(ctx, []string{"balance:a"}, func(c *redisgo.Conn) error {
+    bal, err := c.Int64(ctx, "GET", "balance:a")
+    if err != nil {
+        return err
+    }
+    if bal < 50 {
+        return ErrInsufficientFunds // auto-UNWATCH keeps conn pooled
+    }
+    return c.Tx(ctx, func(tx *redisgo.Tx) error {
+        tx.Send("DECRBY", "balance:a", 50)
+        tx.Send("INCRBY", "balance:b", 50)
+        return tx.Exec() // returns redisgo.ErrTxAborted on conflict
+    })
+})
+```
+
+## Scanning Keys, Sets, Hashes & Sorted Sets
+
+Iterate cleanly with Go range-over-func; `Client` iterators release their connection between pages so you can run other commands inside the loop without deadlocking:
+
+```go
+for key, err := range client.ScanKeys(ctx, redisgo.WithMatch("session:*"), redisgo.WithCount(200)) {
     if err != nil {
         log.Fatal(err)
     }
-    ttl, err := pool.DoInt64(ctx, "TTL", key)
+    ttl, err := client.Int64(ctx, "TTL", key)
     if err != nil {
         log.Fatal(err)
     }
     log.Printf("%s ttl=%d", key, ttl)
 }
-```
 
-For `HSCAN`, `SSCAN`, and `ZSCAN`, use `DoScan`:
-
-```go
-for cursor := uint64(0); ; {
-    next, items, err := pool.DoScan(ctx, "HSCAN", "user:1", cursor, "COUNT", 100)
+for fv, err := range client.HScan(ctx, "user:1", redisgo.WithCount(100)) {
     if err != nil {
         log.Fatal(err)
     }
-    _ = items
-    if cursor = next; cursor == 0 {
-        break
+    log.Printf("%s=%s", fv.Field, fv.Value)
+}
+
+for zm, err := range client.ZScan(ctx, "rank") {
+    if err != nil {
+        log.Fatal(err)
     }
+    log.Printf("%s=%.2f", zm.Member, zm.Score)
 }
 ```
 
+Use `SScan` for sets and `ScanPage(ctx, "SCAN", cursor, ...)` for stateless single-page pagination.
+
 ## Lua Scripts
 
-`NewScript` caches the SHA1 digest and runs `EVALSHA`, transparently falling back to `EVAL` if Redis responds with `NOSCRIPT`:
+`NewScript` precomputes the SHA1 digest and runs `EVALSHA` with automatic `NOSCRIPT` fallback to `EVAL` through `Run`, `Scan`, or `WithReply` on both `Client` and `Conn`:
 
 ```go
-var unlockScript = redisgo.NewScript(1, `
+var unlockScript = redisgo.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
     return redis.call("DEL", KEYS[1])
 end
 return 0`)
 
-released, err := unlockScript.DoBool(ctx, pool, "lock:order:42", "owner")
+var released bool
+err := client.Scan(ctx, unlockScript.Cmd([]string{"lock:order:42"}, "owner"), &released)
 ```
+
+In pipelines, use `p.SendEvalSHA(sc, keys, args...)` or `p.SendEval(sc, keys, args...)` (call `client.LoadScript(ctx, sc)` beforehand if using `SendEvalSHA`).
 
 ## Pub/Sub
 
-Commands where Redis pushes unsolicited replies (`SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE`, `MONITOR`) must use `Pool.Get` with `Send` and `Recv` (the pool closes push-mode connections instead of reusing them):
+Use `client.Dial(ctx, redisgo.WithReadTimeout(0))` to open a dedicated connection that does not consume a `MaxActive` pool slot, and read pushed messages with `RecvReply` (which reuses the read buffer with 0 buffer pinning and respects `ctx` cancellation):
 
 ```go
-c, err := pool.Get(ctx)
+conn, err := client.Dial(ctx, redisgo.WithReadTimeout(0))
 if err != nil {
     log.Fatal(err)
 }
-defer c.Close()
-c.SetReadTimeout(0) // wait indefinitely for messages
+defer conn.Close()
 
-if err := c.Send("SUBSCRIBE", "events"); err != nil {
+if err := conn.Send(ctx, "SUBSCRIBE", "events"); err != nil {
     log.Fatal(err)
 }
-r := redisgo.NewReply()
-defer r.Free()
 for {
-    if err := c.Recv(r); err != nil {
-        log.Fatal(err)
-    }
-    aa, err := r.Array()
+    err := conn.RecvReply(ctx, func(r *redisgo.Reply) error {
+        aa, err := r.Array()
+        if err != nil {
+            return err
+        }
+        kind, _ := aa[0].String()
+        log.Println("push:", kind)
+        return nil
+    })
     if err != nil {
-        log.Fatal(err)
+        break
     }
-    _ = aa
 }
 ```
 
 ## Performance & Zero-Copy Guide
 
-| API | Read Buffer | Notes |
+| API | Read Buffer | Allocation & Safety |
 | --- | --- | --- |
-| `DoNoReply`, `DoOK`, `DoInteger`, `DoInt`, `DoInt64`, `DoUint64`, `DoFloat64`, `DoBool` | **Reused** (up to 64KB) | **0 allocs** on valid replies; safe to reuse conn immediately |
-| `DoString`, `DoStrings`, `DoInt64s`, `DoFloat64s`, `DoBools`, `DoStringMap`, `DoInt64Map`, `DoScan`, `Scan` | **Reused** (up to 64KB) | Copies/parses result; `Strings`, maps, and `Scan` pack small elements (`<= 2KB`) into `<= 4KB` chunks (`+OK`/`+PONG`/`+QUEUED` and `<= 1B` strings allocate 0); `Scan` reuses its page slice |
-| `RecvNoReply`, `RecvOK`, `RecvString`, `RecvInt64`, `RecvStrings`, `RecvStringMap`, `RecvScan`, ... (`Conn` & `Pipeline`) | **Reused** (up to 64KB, compacted in-place) | Same as `DoXxx` for pipelines without `Reply` pool round-trips; `RecvScan` achieves **0 allocs** for numeric/bool/reused-`*[]byte` destinations and packs multiple `*string` destinations and `*[][]byte` elements (`<= 2KB`) into `<= 4KB` chunks |
-| `DoBytes`, `DoBytesSlice`, `RecvBytes`, `RecvBytesSlice` | **Exposed only if non-empty** | **Zero-copy** slice aliasing the read buffer (copy before long-term retention); `nil` and empty (`$0`) replies do not pin the buffer |
-| `Do` + `Reply.Free`, `Send` + `Recv` | **Exposed only if aliasing** | Full control over raw RESP replies; non-aliasing replies (integers, `nil`, empty strings/arrays) do not pin the read buffer; always call `Reply.Free()` once |
+| `Exec`, `Run`, `OK`, `Int`, `Int64`, `Float64`, `Bool` | **Reused** (up to 64KB) | **0 allocs/op** on valid replies; safe on both `Client` and `Conn` |
+| `AppendBytes`, `Pipeline.RecvAppendBytes` | **Reused** (up to 64KB) | **0 allocs/op** when appending into a reused `dst[:0]` buffer |
+| `WithReply`, `RecvReply`, `Pipeline.RecvReply`, `Tx.ExecReply` + `RawBytes()` | **Reused** (scoped, no pinning) | **0 allocs/op** zero-copy slice valid only inside the callback; no manual `Free()` |
+| `Bytes`, `BytesSlice`, `String`, `Strings`, `StringMap`, `ScanKeys`/`SScan`/`HScan`/`ZScan` | **Reused** (up to 64KB) | Safe copied results; `Strings`, `BytesSlice`, `StringMap`, and `Scan*` pack small elements (`<= 2KB`) into `<= 4KB` chunks (`+OK`/`+PONG`/`+QUEUED` and `<= 1B` strings allocate 0) |
+| `Scan`, `Pipeline.RecvScan`, `Tx.ExecScan` | **Reused** (up to 64KB) | **0 allocs/op** for numeric, `bool`, `Optional[T]`, and pre-allocated `*[]byte` targets; packs multiple `*string` / `*[][]byte` targets into `<= 4KB` chunks |
+| `Pipeline`, `Tx` | **Reused** (compacted in-place) | **0 allocs/op** for batching, draining, numeric `Recv*`, and `ExecScan` |
 
-Large commands (`> 64KB`) stream through a pooled 64KB chunk buffer without growing per-connection command buffers, and deep pipelines compact unread bytes in-place so replies straddling the read buffer boundary do not trigger buffer reallocations.
+Large commands (`> 64KB`) stream through a pooled 64KB chunk buffer without growing per-connection write buffers, and deep pipelines compact unread bytes in-place so replies straddling the read buffer boundary do not trigger buffer reallocations.
 
 ## Error Handling & Notes
 
-- **Nil replies**: Missing keys (`GET`) and nil arrays (`BLPOP` timeout, aborted `EXEC`) return `ErrNil` (`Reply.IsNil() == true`). Only `DoOK` / `RecvOK` return `(false, nil)` for nil.
-- **Server errors**: Redis `-ERR` replies return `RedisErr`, which aliases the read buffer (copy `err.Error()` if retaining long-term). Check prefixes with zero allocations:
+- **Nil replies**: Typed getters return `ErrNil` on nil bulk strings (`$-1`) and nil arrays (`*-1`). `Exec` and `Run` return `nil` on nil replies; `OK` returns `(false, nil)`; `Scan` into `*Optional[T]` sets `Valid: false` and returns `nil`; `Tx.Exec*` returns `ErrTxAborted` on nil `EXEC` arrays.
+- **Server errors**: Redis `-ERR` replies return comparable `RedisError` (`string`). Inspect error codes with zero allocations:
   ```go
-  var re redisgo.RedisErr
-  if errors.As(err, &re) && re.HasPrefix("WRONGTYPE") {
+  var re redisgo.RedisError
+  if errors.As(err, &re) && re.Code() == "WRONGTYPE" {
       // handle wrong key type
   }
   ```
-- **Context deadlines**: The `ctx` passed to `Pool.DoXxx`, `Pool.Pipeline`, `Pool.WithConn`, and `Script.DoXxx` bounds waiting for a conn and caps every read/write via `ctx.Deadline()`. Canceling a `ctx` without a deadline does not interrupt a command already sent.
-- **Session isolation**: `Pool` automatically closes connections whose session state was altered (`SELECT`, `AUTH`, `HELLO`, `RESET`, `CLIENT SETNAME`, `SUBSCRIBE`, `MONITOR`, or an unfinished `MULTI` / `WATCH`), so borrowed connections always start in the base state set by `Dialer`.
-- **Stale `PoolConn` safety**: `PoolConn.Close()` is idempotent and detaches the underlying `Conn`; subsequent calls on that `PoolConn` return `ErrClosed`.
+- **Context deadlines & cancellation**: `ctx.Deadline()` bounds pool wait and every read/write. `Conn.RecvReply` also interrupts blocking reads when a cancellable `ctx` is canceled.
+- **Session isolation**: `Client` automatically closes connections whose session state was altered (`SELECT`, `AUTH`, `HELLO`, `RESET`, `CLIENT SETNAME`, `SUBSCRIBE`, `MONITOR`, or unfinished `MULTI`/`WATCH`).
+- **Safe `Close()`**: Both `Client.Close()` and `Conn.Close()` are idempotent (returning `nil` on repeated calls), and `Conn.Close()` never flushes unsent buffered commands.
+- **Observability & Health Check**: Call `client.Stats()` (`Open`/`InUse`/`Idle`) and `client.Ping(ctx)`. Opt into idle connection probing via `WithHealthCheck(interval)`.
 - **Protocol limits**: Bulk strings and arrays larger than 512MB (`proto-max-bulk-len`) and array nesting deeper than 64 levels are rejected with `ErrProtocol`.

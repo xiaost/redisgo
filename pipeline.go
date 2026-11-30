@@ -1,14 +1,23 @@
 package redisgo
 
+import "context"
+
+// maxAutoDrain bounds how many unread in-flight replies Client.Pipeline will
+// automatically drain to salvage a healthy connection when the callback returns
+// a non-fatal error after commands were already flushed to the network.
+const maxAutoDrain = 64
+
 // Pipeline batches commands on a Conn and reads their replies with sticky
 // send/flush error handling and read-buffer reuse.
 //
 // A Pipeline is not safe for concurrent use and must not outlive the Conn or
-// Pool.Pipeline callback it was obtained from.
+// Client.Pipeline callback it was obtained from.
 type Pipeline struct {
-	c   *Conn
-	err error
-	n   int
+	c            *Conn
+	ctx          context.Context // non-nil only for standalone Conn.Pipeline(ctx)
+	err          error
+	n            int
+	writesBefore uint64
 }
 
 // Send buffers a command on the underlying connection. If an earlier Send or
@@ -21,26 +30,64 @@ func (p *Pipeline) Send(cmd string, args ...any) {
 		p.err = ErrClosed
 		return
 	}
-	if err := p.c.Send(cmd, args...); err != nil {
+	if p.ctx == nil {
+		if err := p.c.send(cmd, args, false); err != nil {
+			p.err = err
+			return
+		}
+		p.n++
+		return
+	}
+	scope, err := p.c.enterCtx(p.ctx)
+	if err != nil {
+		p.err = err
+		return
+	}
+	err = p.c.exitCtx(scope, p.c.send(cmd, args, false))
+	if err != nil {
 		p.err = err
 		return
 	}
 	p.n++
 }
 
-// Err returns the sticky Send/Flush error recorded by this Pipeline, or ErrClosed
-// if the Pipeline has no underlying connection.
+// SendEvalSHA buffers an EVALSHA command for sc with keys and args.
+// Unlike Run/Scan/WithReply, pipelined EVALSHA does not fall back to EVAL on
+// NOSCRIPT because subsequent commands are already in flight.
+func (p *Pipeline) SendEvalSHA(sc *Script, keys []string, args ...any) {
+	if p == nil || p.err != nil {
+		return
+	}
+	if sc == nil {
+		p.err = ErrInvalidArgType
+		return
+	}
+	p.Send("EVALSHA", sc.hash, len(keys), keys, flatArgs(args))
+}
+
+// SendEval buffers an EVAL command for sc with keys and args.
+func (p *Pipeline) SendEval(sc *Script, keys []string, args ...any) {
+	if p == nil || p.err != nil {
+		return
+	}
+	if sc == nil {
+		p.err = ErrInvalidArgType
+		return
+	}
+	p.Send("EVAL", sc.src, len(keys), keys, flatArgs(args))
+}
+
+// Err returns the sticky Send/Flush error recorded by this Pipeline, the
+// underlying connection's fatal error, or ErrClosed if the Pipeline has no
+// underlying connection.
 func (p *Pipeline) Err() error {
-	if p == nil {
+	if p == nil || p.c == nil {
 		return ErrClosed
 	}
 	if p.err != nil {
 		return p.err
 	}
-	if p.c == nil {
-		return ErrClosed
-	}
-	return nil
+	return p.c.Err()
 }
 
 // Len returns the number of commands sent through this Pipeline whose replies
@@ -60,188 +107,241 @@ func (p *Pipeline) Flush() error {
 	if p.err != nil {
 		return p.err
 	}
-	if err := p.c.Flush(); err != nil {
+	scope, err := p.c.enterCtx(p.ctx)
+	if err != nil {
+		p.err = err
+		return err
+	}
+	err = p.c.exitCtx(scope, p.c.flush())
+	if err != nil {
 		p.err = err
 		return err
 	}
 	return nil
 }
 
-func (p *Pipeline) prepareRecv() error {
+func (p *Pipeline) recvScratch() (*Reply, ctxScope, error) {
+	if p == nil || p.c == nil {
+		return nil, ctxScope{}, ErrClosed
+	}
+	if p.err != nil {
+		return nil, ctxScope{}, p.err
+	}
+	if p.n <= 0 {
+		return nil, ctxScope{}, ErrNoPending
+	}
+	if p.ctx == nil {
+		p.n--
+		r, err := p.c.recvScratch()
+		return r, ctxScope{}, err
+	}
+	scope, err := p.c.enterCtx(p.ctx)
+	if err != nil {
+		return nil, ctxScope{}, err
+	}
+	p.n--
+	r, err := p.c.recvScratch()
+	if err != nil {
+		return nil, ctxScope{}, p.c.exitCtx(scope, err)
+	}
+	return r, scope, nil
+}
+
+// Skip receives and discards the next n replies, returning the first
+// RedisError among them (after consuming all n replies) or any fatal error.
+func (p *Pipeline) Skip(n int) error {
 	if p == nil || p.c == nil {
 		return ErrClosed
 	}
 	if p.err != nil {
 		return p.err
 	}
-	if p.n <= 0 {
-		return errNoPending
+	if n < 0 {
+		return ErrInvalidArgType
 	}
-	p.n--
-	return nil
-}
-
-// Recv receives the next reply into reply.
-func (p *Pipeline) Recv(reply *Reply) error {
-	if err := p.prepareRecv(); err != nil {
+	if n == 0 {
+		return p.c.Err()
+	}
+	if n > p.n {
+		return ErrNoPending
+	}
+	scope, err := p.c.enterCtx(p.ctx)
+	if err != nil {
 		return err
 	}
-	return p.c.Recv(reply)
+	var firstErr error
+	for range n {
+		p.n--
+		r, err := p.c.recvScratch()
+		if err != nil {
+			return p.c.exitCtx(scope, err)
+		}
+		if firstErr == nil && r.t == ReplyError {
+			firstErr = RedisError(r.b)
+		}
+		p.c.done()
+	}
+	return p.c.exitCtx(scope, firstErr)
 }
 
-// RecvNoReply receives the next reply and returns Reply.Err().
-func (p *Pipeline) RecvNoReply() error {
-	if err := p.prepareRecv(); err != nil {
+// RecvReply receives the next reply and passes it to fn. If Redis replied with
+// a top-level RESP error, RecvReply returns RedisError without calling fn.
+// A nil reply is passed to fn so it can inspect r.IsNil() or call getters.
+func (p *Pipeline) RecvReply(fn func(r *Reply) error) error {
+	if fn == nil {
+		return ErrInvalidArgType
+	}
+	r, scope, err := p.recvScratch()
+	if err != nil {
 		return err
 	}
-	return p.c.RecvNoReply()
+	if r.t == ReplyError {
+		re := RedisError(r.b)
+		p.c.done()
+		return p.c.exitCtx(scope, re)
+	}
+	defer p.c.finishReply(scope)
+	return fn(r)
 }
 
 // RecvOK receives the next reply and reports whether Redis replied "+OK" (true)
 // or nil (false).
 func (p *Pipeline) RecvOK() (bool, error) {
-	if err := p.prepareRecv(); err != nil {
+	r, scope, err := p.recvScratch()
+	if err != nil {
 		return false, err
 	}
-	return p.c.RecvOK()
-}
-
-// RecvBytes receives the next reply and returns Reply.Bytes().
-// The returned slice aliases the read buffer of the connection.
-func (p *Pipeline) RecvBytes() ([]byte, error) {
-	if err := p.prepareRecv(); err != nil {
-		return nil, err
-	}
-	return p.c.RecvBytes()
+	v, err := r.OK()
+	p.c.done()
+	return v, p.c.exitCtx(scope, err)
 }
 
 // RecvString receives the next reply and copies it into a string.
 func (p *Pipeline) RecvString() (string, error) {
-	if err := p.prepareRecv(); err != nil {
+	r, scope, err := p.recvScratch()
+	if err != nil {
 		return "", err
 	}
-	return p.c.RecvString()
+	v, err := r.String()
+	p.c.done()
+	return v, p.c.exitCtx(scope, err)
 }
 
-// RecvInteger receives the next reply and returns Reply.Integer().
-func (p *Pipeline) RecvInteger() (int64, error) {
-	if err := p.prepareRecv(); err != nil {
-		return 0, err
+// RecvBytes receives the next reply and returns a copied byte slice.
+func (p *Pipeline) RecvBytes() ([]byte, error) {
+	r, scope, err := p.recvScratch()
+	if err != nil {
+		return nil, err
 	}
-	return p.c.RecvInteger()
+	v, err := r.Bytes()
+	p.c.done()
+	return v, p.c.exitCtx(scope, err)
+}
+
+// RecvAppendBytes receives the next reply and appends its bytes to dst.
+func (p *Pipeline) RecvAppendBytes(dst []byte) ([]byte, error) {
+	r, scope, err := p.recvScratch()
+	if err != nil {
+		return dst, err
+	}
+	v, err := r.AppendBytes(dst)
+	p.c.done()
+	return v, p.c.exitCtx(scope, err)
 }
 
 // RecvInt receives the next reply and returns Reply.Int().
 func (p *Pipeline) RecvInt() (int, error) {
-	if err := p.prepareRecv(); err != nil {
+	r, scope, err := p.recvScratch()
+	if err != nil {
 		return 0, err
 	}
-	return p.c.RecvInt()
+	v, err := r.Int()
+	p.c.done()
+	return v, p.c.exitCtx(scope, err)
 }
 
 // RecvInt64 receives the next reply and returns Reply.Int64().
 func (p *Pipeline) RecvInt64() (int64, error) {
-	if err := p.prepareRecv(); err != nil {
+	r, scope, err := p.recvScratch()
+	if err != nil {
 		return 0, err
 	}
-	return p.c.RecvInt64()
-}
-
-// RecvUint64 receives the next reply and returns Reply.Uint64().
-func (p *Pipeline) RecvUint64() (uint64, error) {
-	if err := p.prepareRecv(); err != nil {
-		return 0, err
-	}
-	return p.c.RecvUint64()
+	v, err := r.Int64()
+	p.c.done()
+	return v, p.c.exitCtx(scope, err)
 }
 
 // RecvFloat64 receives the next reply and returns Reply.Float64().
 func (p *Pipeline) RecvFloat64() (float64, error) {
-	if err := p.prepareRecv(); err != nil {
+	r, scope, err := p.recvScratch()
+	if err != nil {
 		return 0, err
 	}
-	return p.c.RecvFloat64()
+	v, err := r.Float64()
+	p.c.done()
+	return v, p.c.exitCtx(scope, err)
 }
 
 // RecvBool receives the next reply and returns Reply.Bool().
 func (p *Pipeline) RecvBool() (bool, error) {
-	if err := p.prepareRecv(); err != nil {
+	r, scope, err := p.recvScratch()
+	if err != nil {
 		return false, err
 	}
-	return p.c.RecvBool()
-}
-
-// RecvBytesSlice receives the next reply and returns Reply.BytesSlice().
-// The returned slices alias the read buffer of the connection.
-func (p *Pipeline) RecvBytesSlice() ([][]byte, error) {
-	if err := p.prepareRecv(); err != nil {
-		return nil, err
-	}
-	return p.c.RecvBytesSlice()
+	v, err := r.Bool()
+	p.c.done()
+	return v, p.c.exitCtx(scope, err)
 }
 
 // RecvStrings receives the next reply and returns Reply.Strings().
 func (p *Pipeline) RecvStrings() ([]string, error) {
-	if err := p.prepareRecv(); err != nil {
+	r, scope, err := p.recvScratch()
+	if err != nil {
 		return nil, err
 	}
-	return p.c.RecvStrings()
+	v, err := r.Strings()
+	p.c.done()
+	return v, p.c.exitCtx(scope, err)
 }
 
-// RecvInt64s receives the next reply and returns Reply.Int64s().
-func (p *Pipeline) RecvInt64s() ([]int64, error) {
-	if err := p.prepareRecv(); err != nil {
+// RecvBytesSlice receives the next reply and returns copied byte slices.
+func (p *Pipeline) RecvBytesSlice() ([][]byte, error) {
+	r, scope, err := p.recvScratch()
+	if err != nil {
 		return nil, err
 	}
-	return p.c.RecvInt64s()
-}
-
-// RecvFloat64s receives the next reply and returns Reply.Float64s().
-func (p *Pipeline) RecvFloat64s() ([]float64, error) {
-	if err := p.prepareRecv(); err != nil {
-		return nil, err
-	}
-	return p.c.RecvFloat64s()
-}
-
-// RecvBools receives the next reply and returns Reply.Bools().
-func (p *Pipeline) RecvBools() ([]bool, error) {
-	if err := p.prepareRecv(); err != nil {
-		return nil, err
-	}
-	return p.c.RecvBools()
+	v, err := r.BytesSlice()
+	p.c.done()
+	return v, p.c.exitCtx(scope, err)
 }
 
 // RecvStringMap receives the next reply and returns Reply.StringMap().
 func (p *Pipeline) RecvStringMap() (map[string]string, error) {
-	if err := p.prepareRecv(); err != nil {
+	r, scope, err := p.recvScratch()
+	if err != nil {
 		return nil, err
 	}
-	return p.c.RecvStringMap()
-}
-
-// RecvInt64Map receives the next reply and returns Reply.Int64Map().
-func (p *Pipeline) RecvInt64Map() (map[string]int64, error) {
-	if err := p.prepareRecv(); err != nil {
-		return nil, err
-	}
-	return p.c.RecvInt64Map()
+	v, err := r.StringMap()
+	p.c.done()
+	return v, p.c.exitCtx(scope, err)
 }
 
 // RecvScan receives the next reply and unpacks it into dest using Reply.Scan.
-// Byte slices scanned into *[]byte and *[][]byte are copied and safe to retain.
 func (p *Pipeline) RecvScan(dest ...any) error {
-	if err := p.prepareRecv(); err != nil {
+	r, scope, err := p.recvScratch()
+	if err != nil {
 		return err
 	}
-	return p.c.RecvScan(dest...)
+	err = r.Scan(dest...)
+	p.c.done()
+	return p.c.exitCtx(scope, err)
 }
 
 // Drain flushes and receives all unread replies sent through this Pipeline.
 // If any Send or Flush failed, Drain still consumes replies for the commands
 // already sent so the connection stays in sync, then returns the Send/Flush
-// error; otherwise it returns the first RedisErr among the drained replies, or
-// any fatal connection error encountered.
+// error; otherwise it returns the first RedisError among the drained replies,
+// or any fatal connection error encountered.
 func (p *Pipeline) Drain() error {
 	if p == nil || p.c == nil {
 		return ErrClosed
@@ -252,22 +352,27 @@ func (p *Pipeline) Drain() error {
 		}
 		return err
 	}
+	scope, err := p.c.enterCtx(p.ctx)
+	if err != nil {
+		if p.err != nil {
+			return p.err
+		}
+		return err
+	}
 	var pending error
 	for p.n > 0 {
 		p.n--
 		r, err := p.c.recvScratch()
 		if err != nil {
-			return err
+			return p.c.exitCtx(scope, err)
 		}
-		if pending == nil && r.t == typeError {
-			pending = RedisErr(r.b)
-			p.c.done(len(r.b) > 0, pending)
-		} else {
-			p.c.done(false, nil)
+		if pending == nil && r.t == ReplyError {
+			pending = RedisError(r.b)
 		}
+		p.c.done()
 	}
 	if p.err != nil {
-		return p.err
+		return p.c.exitCtx(scope, p.err)
 	}
-	return pending
+	return p.c.exitCtx(scope, pending)
 }

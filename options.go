@@ -1,17 +1,60 @@
 package redisgo
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
+	"net"
 	"time"
 )
 
-type Option func(opt options) options
+// NetDialFunc establishes a raw network connection for Dial, DialURL, Open, and OpenURL.
+type NetDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
-type options struct {
-	rbuf        int
-	wbuf        int
-	rtimeout    time.Duration
-	wtimeout    time.Duration
+// DialFunc creates a Redis Conn for a Client pool.
+type DialFunc func(ctx context.Context) (*Conn, error)
+
+// Option configures Open and OpenURL.
+type Option interface {
+	applyClient(*clientOptions)
+}
+
+// DialOption configures Dial, DialURL, Open, and OpenURL.
+type DialOption interface {
+	Option
+	applyDial(*dialOptions)
+}
+
+// ConnOption configures NewConn, Client.Dial, Dial, DialURL, Open, and OpenURL.
+type ConnOption interface {
+	DialOption
+	applyConn(*connOptions)
+}
+
+type connOptionFunc func(*connOptions)
+
+func (f connOptionFunc) applyConn(o *connOptions)     { f(o) }
+func (f connOptionFunc) applyDial(o *dialOptions)     { f(&o.conn) }
+func (f connOptionFunc) applyClient(o *clientOptions) { f(&o.dial.conn) }
+
+type dialOptionFunc func(*dialOptions)
+
+func (f dialOptionFunc) applyDial(o *dialOptions)     { f(o) }
+func (f dialOptionFunc) applyClient(o *clientOptions) { f(&o.dial) }
+
+type clientOptionFunc func(*clientOptions)
+
+func (f clientOptionFunc) applyClient(o *clientOptions) { f(o) }
+
+type connOptions struct {
+	rbuf     int
+	wbuf     int
+	rtimeout time.Duration
+	wtimeout time.Duration
+}
+
+type dialOptions struct {
+	conn        connOptions
 	network     string
 	dialTimeout time.Duration
 	username    string
@@ -19,118 +62,256 @@ type options struct {
 	db          int
 	clientName  string
 	tlsConfig   *tls.Config
+	netDialer   NetDialFunc
 }
 
-var defaultoptions = options{
-	rbuf:        2048,
-	wbuf:        2048,
-	rtimeout:    30 * time.Second,
-	wtimeout:    30 * time.Second,
+type clientOptions struct {
+	dial        dialOptions
+	dialFunc    DialFunc
+	maxIdle     int
+	maxActive   int64
+	maxIdleTime time.Duration
+	maxConnTime time.Duration
+	healthCheck time.Duration
+}
+
+var defaultConnOptions = connOptions{
+	rbuf:     2048,
+	wbuf:     2048,
+	rtimeout: 30 * time.Second,
+	wtimeout: 30 * time.Second,
+}
+
+var defaultDialOptions = dialOptions{
+	conn:        defaultConnOptions,
 	network:     "tcp",
 	dialTimeout: 5 * time.Second,
 }
 
-func applyOptions(ops []Option) options {
-	o := defaultoptions
+var defaultClientOptions = clientOptions{
+	dial:    defaultDialOptions,
+	maxIdle: 16,
+}
+
+func applyConnOptions(base connOptions, ops []ConnOption) (connOptions, error) {
+	o := base
 	for _, op := range ops {
-		o = op(o)
+		if op != nil {
+			op.applyConn(&o)
+		}
 	}
-	return o
+	if err := validateConnOptions(&o); err != nil {
+		return connOptions{}, err
+	}
+	return o, nil
 }
 
-// WithReadBuffer set read buffer size of connection
-func WithReadBuffer(sz int) Option {
-	return func(opt options) options {
-		opt.rbuf = sz
-		return opt
+func applyDialOptions(base dialOptions, ops []DialOption) (dialOptions, error) {
+	o := base
+	for _, op := range ops {
+		if op != nil {
+			op.applyDial(&o)
+		}
 	}
+	if err := validateDialOptions(&o); err != nil {
+		return dialOptions{}, err
+	}
+	return o, nil
 }
 
-// WithWriteBuffer set write buffer size of connection
-func WithWriteBuffer(sz int) Option {
-	return func(opt options) options {
-		opt.wbuf = sz
-		return opt
+func applyClientOptions(base clientOptions, ops []Option) (clientOptions, error) {
+	o := base
+	for _, op := range ops {
+		if op != nil {
+			op.applyClient(&o)
+		}
 	}
+	if err := validateClientOptions(&o); err != nil {
+		return clientOptions{}, err
+	}
+	return o, nil
 }
 
-// WithReadTimeout set read timeout of Conn.Recv
-func WithReadTimeout(t time.Duration) Option {
-	return func(opt options) options {
-		opt.rtimeout = t
-		return opt
+func validateConnOptions(o *connOptions) error {
+	if o.rbuf < 0 || o.wbuf < 0 {
+		return errors.New("redisgo: negative buffer size")
 	}
+	if o.rtimeout < 0 || o.wtimeout < 0 {
+		return errors.New("redisgo: negative timeout")
+	}
+	return nil
 }
 
-// WithWriteTimeout set write timeout of Conn.Send
-func WithWriteTimeout(t time.Duration) Option {
-	return func(opt options) options {
-		opt.wtimeout = t
-		return opt
+func validateDialOptions(o *dialOptions) error {
+	if err := validateConnOptions(&o.conn); err != nil {
+		return err
 	}
+	if o.dialTimeout < 0 {
+		return errors.New("redisgo: negative dial timeout")
+	}
+	if o.db < 0 {
+		return errors.New("redisgo: negative database index")
+	}
+	return nil
 }
 
-// WithTimeout sets both the read and write timeouts of the connection.
-func WithTimeout(t time.Duration) Option {
-	return func(opt options) options {
-		opt.rtimeout = t
-		opt.wtimeout = t
-		return opt
+func validateClientOptions(o *clientOptions) error {
+	if err := validateDialOptions(&o.dial); err != nil {
+		return err
 	}
+	if o.maxIdleTime < 0 || o.maxConnTime < 0 || o.healthCheck < 0 {
+		return errors.New("redisgo: negative pool duration")
+	}
+	if o.maxIdle < 0 {
+		o.maxIdle = 0
+	}
+	if o.maxActive < 0 {
+		o.maxActive = 0
+	}
+	if o.maxActive > 0 && int64(o.maxIdle) > o.maxActive {
+		o.maxIdle = int(o.maxActive)
+	}
+	return nil
 }
 
-// WithNetwork sets the network passed to net.Dialer (default "tcp").
-func WithNetwork(network string) Option {
-	return func(opt options) options {
-		opt.network = network
-		return opt
-	}
+// WithReadBuffer sets the read buffer size of a connection (default 2048).
+func WithReadBuffer(sz int) ConnOption {
+	return connOptionFunc(func(o *connOptions) {
+		o.rbuf = sz
+	})
 }
 
-// WithDialTimeout sets the timeout for dialing a connection (default 5s).
-func WithDialTimeout(t time.Duration) Option {
-	return func(opt options) options {
-		opt.dialTimeout = t
-		return opt
-	}
+// WithWriteBuffer sets the write buffer size of a connection (default 2048).
+func WithWriteBuffer(sz int) ConnOption {
+	return connOptionFunc(func(o *connOptions) {
+		o.wbuf = sz
+	})
 }
 
-// WithUsername sets the ACL username used by Dial and Dialer.
-func WithUsername(username string) Option {
-	return func(opt options) options {
-		opt.username = username
-		return opt
-	}
+// WithReadTimeout sets the per-reply read timeout of a connection (default 30s).
+// Zero disables the read timeout.
+func WithReadTimeout(t time.Duration) ConnOption {
+	return connOptionFunc(func(o *connOptions) {
+		o.rtimeout = t
+	})
 }
 
-// WithPassword sets the password used by Dial and Dialer.
-func WithPassword(password string) Option {
-	return func(opt options) options {
-		opt.password = password
-		return opt
-	}
+// WithWriteTimeout sets the write timeout of a connection (default 30s).
+// Zero disables the write timeout.
+func WithWriteTimeout(t time.Duration) ConnOption {
+	return connOptionFunc(func(o *connOptions) {
+		o.wtimeout = t
+	})
 }
 
-// WithDB sets the Redis database selected by Dial and Dialer.
-func WithDB(db int) Option {
-	return func(opt options) options {
-		opt.db = db
-		return opt
-	}
+// WithTimeout sets both the read and write timeouts of a connection.
+func WithTimeout(t time.Duration) ConnOption {
+	return connOptionFunc(func(o *connOptions) {
+		o.rtimeout = t
+		o.wtimeout = t
+	})
 }
 
-// WithClientName sets the CLIENT SETNAME executed by Dial and Dialer.
-func WithClientName(name string) Option {
-	return func(opt options) options {
-		opt.clientName = name
-		return opt
-	}
+// WithNetwork sets the network passed to the dialer (default "tcp").
+func WithNetwork(network string) DialOption {
+	return dialOptionFunc(func(o *dialOptions) {
+		o.network = network
+	})
 }
 
-// WithTLSConfig enables TLS with cfg in Dial and Dialer.
-func WithTLSConfig(cfg *tls.Config) Option {
-	return func(opt options) options {
-		opt.tlsConfig = cfg
-		return opt
-	}
+// WithDialTimeout sets the timeout for dialing and handshake (default 5s).
+func WithDialTimeout(t time.Duration) DialOption {
+	return dialOptionFunc(func(o *dialOptions) {
+		o.dialTimeout = t
+	})
+}
+
+// WithUsername sets the ACL username sent during handshake.
+func WithUsername(username string) DialOption {
+	return dialOptionFunc(func(o *dialOptions) {
+		o.username = username
+	})
+}
+
+// WithPassword sets the password sent during handshake.
+func WithPassword(password string) DialOption {
+	return dialOptionFunc(func(o *dialOptions) {
+		o.password = password
+	})
+}
+
+// WithDB sets the Redis database selected during handshake.
+func WithDB(db int) DialOption {
+	return dialOptionFunc(func(o *dialOptions) {
+		o.db = db
+	})
+}
+
+// WithClientName sets the CLIENT SETNAME executed during handshake.
+func WithClientName(name string) DialOption {
+	return dialOptionFunc(func(o *dialOptions) {
+		o.clientName = name
+	})
+}
+
+// WithTLSConfig enables TLS with cfg for Dial and Open.
+func WithTLSConfig(cfg *tls.Config) DialOption {
+	return dialOptionFunc(func(o *dialOptions) {
+		o.tlsConfig = cfg
+	})
+}
+
+// WithNetDialer sets a custom network dialer used before TLS and Redis handshake.
+func WithNetDialer(fn NetDialFunc) DialOption {
+	return dialOptionFunc(func(o *dialOptions) {
+		o.netDialer = fn
+	})
+}
+
+// WithDialer overrides Client connection creation with a custom DialFunc.
+func WithDialer(fn DialFunc) Option {
+	return clientOptionFunc(func(o *clientOptions) {
+		o.dialFunc = fn
+	})
+}
+
+// WithMaxIdle limits the number of idle connections kept in the pool (default 16).
+// When n <= 0, connections are never kept idle.
+func WithMaxIdle(n int) Option {
+	return clientOptionFunc(func(o *clientOptions) {
+		o.maxIdle = max(n, 0)
+	})
+}
+
+// WithMaxActive limits the total number of connections owned by the pool,
+// including idle ones. When n <= 0 (default), the number of connections is unlimited.
+func WithMaxActive(n int) Option {
+	return clientOptionFunc(func(o *clientOptions) {
+		o.maxActive = int64(max(n, 0))
+	})
+}
+
+// WithMaxIdleTime sets the maximum duration a connection may stay idle in the pool.
+// Zero (default) disables idle expiration and avoids reading the clock on the hot path.
+func WithMaxIdleTime(t time.Duration) Option {
+	return clientOptionFunc(func(o *clientOptions) {
+		o.maxIdleTime = t
+	})
+}
+
+// WithMaxConnTime sets the maximum lifetime of a pooled connection since creation.
+// Zero (default) disables lifetime expiration.
+func WithMaxConnTime(t time.Duration) Option {
+	return clientOptionFunc(func(o *clientOptions) {
+		o.maxConnTime = t
+	})
+}
+
+// WithHealthCheck probes pooled connections with PING when borrowed after having
+// been idle for at least interval. Zero (default) disables health checking and
+// avoids reading the clock on the hot path.
+func WithHealthCheck(interval time.Duration) Option {
+	return clientOptionFunc(func(o *clientOptions) {
+		o.healthCheck = interval
+	})
 }

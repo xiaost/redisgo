@@ -14,59 +14,40 @@ import (
 
 // Dial connects to Redis at addr and runs any configured handshake commands
 // (AUTH, SELECT, CLIENT SETNAME) pipelined in a single round-trip.
-func Dial(ctx context.Context, addr string, ops ...Option) (*Conn, error) {
-	return dialWithOptions(ctx, addr, applyOptions(ops))
-}
-
-// Dialer returns a DialFunc for NewPool that connects to addr with ops.
-func Dialer(addr string, ops ...Option) DialFunc {
-	o := applyOptions(ops)
-	if o.tlsConfig != nil {
-		o.tlsConfig = o.tlsConfig.Clone()
-	}
-	return func(ctx context.Context) (*Conn, error) {
-		return dialWithOptions(ctx, addr, o)
-	}
-}
-
-// DialURL parses a Redis URL ("redis://", "rediss://", or "unix://") and
-// connects to it. Explicit ops override settings parsed from the URL.
-func DialURL(ctx context.Context, rawurl string, ops ...Option) (*Conn, error) {
-	addr, o, err := parseDialURL(rawurl, ops...)
+func Dial(ctx context.Context, addr string, ops ...DialOption) (*Conn, error) {
+	o, err := applyDialOptions(defaultDialOptions, ops)
 	if err != nil {
 		return nil, err
 	}
 	return dialWithOptions(ctx, addr, o)
 }
 
-// DialerURL parses a Redis URL ("redis://", "rediss://", or "unix://") and
-// returns a DialFunc for NewPool. Explicit ops override settings parsed from
-// the URL.
-func DialerURL(rawurl string, ops ...Option) (DialFunc, error) {
-	addr, o, err := parseDialURL(rawurl, ops...)
+// DialURL parses a Redis URL ("redis://", "rediss://", or "unix://") and
+// connects to it. Explicit ops override settings parsed from the URL.
+func DialURL(ctx context.Context, rawurl string, ops ...DialOption) (*Conn, error) {
+	addr, base, err := parseDialURL(rawurl)
 	if err != nil {
 		return nil, err
 	}
-	if o.tlsConfig != nil {
-		o.tlsConfig = o.tlsConfig.Clone()
+	o, err := applyDialOptions(base, ops)
+	if err != nil {
+		return nil, err
 	}
-	return func(ctx context.Context) (*Conn, error) {
-		return dialWithOptions(ctx, addr, o)
-	}, nil
+	return dialWithOptions(ctx, addr, o)
 }
 
-func parseDialURL(rawurl string, ops ...Option) (string, options, error) {
+func parseDialURL(rawurl string) (string, dialOptions, error) {
 	u, err := url.Parse(rawurl)
 	if err != nil {
-		return "", options{}, err
+		return "", dialOptions{}, err
 	}
-	o := defaultoptions
+	o := defaultDialOptions
 	var addr string
 	switch u.Scheme {
 	case "redis", "rediss":
 		host := u.Hostname()
 		if host == "" {
-			return "", options{}, errors.New("redisgo: missing host in URL")
+			return "", dialOptions{}, errors.New("redisgo: missing host in URL")
 		}
 		port := u.Port()
 		if port == "" {
@@ -80,25 +61,18 @@ func parseDialURL(rawurl string, ops ...Option) (string, options, error) {
 			p := strings.TrimPrefix(u.Path, "/")
 			db, err := parseNonNegInt(p)
 			if err != nil {
-				return "", options{}, fmt.Errorf("redisgo: invalid database %q in URL", p)
+				return "", dialOptions{}, fmt.Errorf("redisgo: invalid database %q in URL", p)
 			}
 			o.db = db
 		}
 	case "unix":
 		if u.Path == "" {
-			return "", options{}, errors.New("redisgo: missing socket path in URL")
+			return "", dialOptions{}, errors.New("redisgo: missing socket path in URL")
 		}
 		o.network = "unix"
 		addr = u.Path
-		if rawDB := u.Query().Get("db"); rawDB != "" {
-			db, err := parseNonNegInt(rawDB)
-			if err != nil {
-				return "", options{}, fmt.Errorf("redisgo: invalid database %q in URL", rawDB)
-			}
-			o.db = db
-		}
 	default:
-		return "", options{}, fmt.Errorf("redisgo: unsupported URL scheme %q", u.Scheme)
+		return "", dialOptions{}, fmt.Errorf("redisgo: unsupported URL scheme %q", u.Scheme)
 	}
 	if u.User != nil {
 		o.username = u.User.Username()
@@ -106,19 +80,25 @@ func parseDialURL(rawurl string, ops ...Option) (string, options, error) {
 			o.password = pw
 		}
 	}
-	if q := u.Query(); u.Scheme != "unix" && q.Has("db") {
-		if u.Path != "" && u.Path != "/" {
-			return "", options{}, errors.New("redisgo: database specified in both path and query")
+	q := u.Query()
+	for k, vals := range q {
+		if k != "db" {
+			return "", dialOptions{}, fmt.Errorf("redisgo: unsupported URL query parameter %q", k)
+		}
+		if len(vals) > 1 {
+			return "", dialOptions{}, errors.New("redisgo: duplicate db query parameter in URL")
+		}
+	}
+	if q.Has("db") {
+		if u.Scheme != "unix" && u.Path != "" && u.Path != "/" {
+			return "", dialOptions{}, errors.New("redisgo: database specified in both path and query")
 		}
 		rawDB := q.Get("db")
 		db, err := parseNonNegInt(rawDB)
 		if err != nil {
-			return "", options{}, fmt.Errorf("redisgo: invalid database %q in URL", rawDB)
+			return "", dialOptions{}, fmt.Errorf("redisgo: invalid database %q in URL", rawDB)
 		}
 		o.db = db
-	}
-	for _, op := range ops {
-		o = op(o)
 	}
 	return addr, o, nil
 }
@@ -139,7 +119,10 @@ func parseNonNegInt(s string) (int, error) {
 	return n, nil
 }
 
-func dialWithOptions(ctx context.Context, addr string, o options) (*Conn, error) {
+func dialWithOptions(ctx context.Context, addr string, o dialOptions) (*Conn, error) {
+	if addr == "" {
+		return nil, errors.New("redisgo: empty address")
+	}
 	if o.network == "" {
 		o.network = "tcp"
 	}
@@ -147,9 +130,41 @@ func dialWithOptions(ctx context.Context, addr string, o options) (*Conn, error)
 		nc  net.Conn
 		err error
 	)
-	if o.tlsConfig != nil {
-		td := tls.Dialer{NetDialer: &net.Dialer{Timeout: o.dialTimeout}, Config: o.tlsConfig}
-		nc, err = td.DialContext(ctx, o.network, addr)
+	if o.netDialer != nil || o.tlsConfig != nil {
+		dialCtx := ctx
+		if o.dialTimeout > 0 {
+			if d, ok := ctx.Deadline(); !ok || time.Until(d) > o.dialTimeout {
+				var cancel context.CancelFunc
+				dialCtx, cancel = context.WithTimeout(ctx, o.dialTimeout)
+				defer cancel()
+			}
+		}
+		if o.netDialer != nil {
+			nc, err = o.netDialer(dialCtx, o.network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if nc == nil {
+				return nil, errors.New("redisgo: net dialer returned nil conn")
+			}
+			if o.tlsConfig != nil {
+				cfg := o.tlsConfig.Clone()
+				if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
+					if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+						cfg.ServerName = host
+					}
+				}
+				tc := tls.Client(nc, cfg)
+				if err := tc.HandshakeContext(dialCtx); err != nil {
+					nc.Close()
+					return nil, err
+				}
+				nc = tc
+			}
+		} else {
+			td := tls.Dialer{NetDialer: &net.Dialer{Timeout: o.dialTimeout}, Config: o.tlsConfig}
+			nc, err = td.DialContext(dialCtx, o.network, addr)
+		}
 	} else {
 		var d net.Dialer
 		d.Timeout = o.dialTimeout
@@ -161,8 +176,8 @@ func dialWithOptions(ctx context.Context, addr string, o options) (*Conn, error)
 	return initConn(ctx, nc, o)
 }
 
-func initConn(ctx context.Context, nc net.Conn, o options) (*Conn, error) {
-	c := newConn(nc, o)
+func initConn(ctx context.Context, nc net.Conn, o dialOptions) (*Conn, error) {
+	c := newConn(nc, o.conn)
 	if err := ctx.Err(); err != nil {
 		c.Close()
 		return nil, err
@@ -194,28 +209,35 @@ func initConn(ctx context.Context, nc net.Conn, o options) (*Conn, error) {
 	if needAuth {
 		count++
 		if o.username != "" {
-			err = c.Send("AUTH", o.username, o.password)
+			err = c.send("AUTH", []any{o.username, o.password}, false)
 		} else {
-			err = c.Send("AUTH", o.password)
+			err = c.send("AUTH", []any{o.password}, false)
 		}
 	}
 	if err == nil && needDB {
 		count++
-		err = c.Send("SELECT", o.db)
+		err = c.send("SELECT", []any{o.db}, false)
 	}
 	if err == nil && needName {
 		count++
-		err = c.Send("CLIENT", "SETNAME", o.clientName)
+		err = c.send("CLIENT", []any{"SETNAME", o.clientName}, false)
 	}
 	if err == nil {
 		for range count {
-			if err = c.RecvNoReply(); err != nil {
+			r, rerr := c.recvScratch()
+			if rerr != nil {
+				err = rerr
+				break
+			}
+			err = r.Err()
+			c.done()
+			if err != nil {
 				break
 			}
 		}
 	}
 	if err != nil {
-		if byCtx && c.br.hasLimit && c.timedOutByLimit(err) {
+		if byCtx && c.br.hasLimit && c.Err() != nil && c.timedOutByLimit(err) {
 			err = context.DeadlineExceeded
 		}
 		c.setLimit(time.Time{})

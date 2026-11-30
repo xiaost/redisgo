@@ -4,20 +4,26 @@ import (
 	"bufio"
 	"strconv"
 	"sync"
+	"time"
 )
 
 const (
 	// maxNumLen is the longest text produced for a numeric arg:
 	// "-1.7976931348623157e+308" is 24 bytes, int64 and uint64 need at most 20.
 	maxNumLen = 24
+	// maxTimeLen is the longest text produced by time.RFC3339Nano
+	// ("2006-01-02T15:04:05.999999999-07:00" = 35 bytes; 48 leaves headroom for >4-digit years).
+	maxTimeLen = 48
 	// argOverhead is the RESP framing of one bulk string whose length has at
 	// most 20 digits: '$' + len + CRLF + CRLF. The '*' header of a command
 	// fits in it as well.
 	argOverhead = 1 + 20 + 2 + 2
-	// Tight upper bounds for encoded numeric bulk strings: "$<len>\r\n<digits>\r\n".
-	maxInt32Bulk = 1 + 2 + 2 + 11 + 2 // "-2147483648"
-	maxIntBulk   = 1 + 2 + 2 + 20 + 2 // "-9223372036854775808" / max uint64
-	maxFloatBulk = 1 + 2 + 2 + 24 + 2 // "-1.7976931348623157e+308"
+	// Tight upper bounds for encoded scalar bulk strings: "$<len>\r\n<payload>\r\n".
+	maxBoolBulk  = 1 + 1 + 2 + 1 + 2          // "$1\r\n1\r\n"
+	maxInt32Bulk = 1 + 2 + 2 + 11 + 2         // "-2147483648"
+	maxIntBulk   = 1 + 2 + 2 + 20 + 2         // "-9223372036854775808" / max uint64
+	maxFloatBulk = 1 + 2 + 2 + 24 + 2         // "-1.7976931348623157e+308"
+	maxTimeBulk  = 1 + 2 + 2 + maxTimeLen + 2 // RFC3339Nano
 	// maxCmdBuf bounds the scratch buffer a Conn keeps for commands that do
 	// not fit into its bufio.Writer.
 	maxCmdBuf = 64 << 10
@@ -38,13 +44,13 @@ func bulkSize(n int) int {
 // argsInfo validates args and returns the number of bulk strings they
 // expand to and an upper bound of their encoded size.
 //
-// Supported types:
-//   - string, []byte
+// Supported types (all strictly concrete and non-escaping so args never escape to heap):
+//   - string, []byte, bool ("1"/"0"), time.Time (RFC3339Nano)
 //   - int, int8, int16, int32, int64
 //   - uint, uint8, uint16, uint32, uint64
 //   - float32, float64
-//   - []string, [][]byte, []int, []int64, []uint64, []float64, []any
-//   - map[string]string, map[string][]byte, map[string]any (scalar values)
+//   - []string, [][]byte, []bool, []int, []int32, []int64, []uint32, []uint64, []float32, []float64, []any
+//   - map[string]string, map[string][]byte, map[string]int, map[string]int64, map[string]float64, map[string]any (scalar values)
 func argsInfo(args []any) (n, size int, err error) {
 	for _, a := range args {
 		switch v := a.(type) {
@@ -68,6 +74,9 @@ func argsInfo(args []any) (n, size int, err error) {
 		case float32, float64:
 			n++
 			size += maxFloatBulk
+		case bool:
+			n++
+			size += maxBoolBulk
 		default:
 			cn, cs, err := argInfoExtra(a, 0)
 			if err != nil {
@@ -81,28 +90,42 @@ func argsInfo(args []any) (n, size int, err error) {
 }
 
 // flatArgs wraps a caller's []any slice so internal wrappers (such as
-// Conn.scanPage and Script) can prepend fixed arguments in a stack-allocated
-// []any without adding an extra []any nesting level or escaping the slice.
+// Script) can prepend fixed arguments in a stack-allocated []any without
+// adding an extra []any nesting level or escaping the slice.
 type flatArgs []any
 
 func argInfoExtra(a any, depth int) (n, size int, err error) {
 	switch v := a.(type) {
 	case flatArgs:
 		return argsInfo(v)
+	case time.Time:
+		return 1, maxTimeBulk, nil
 	case [][]byte:
 		n = len(v)
 		for _, x := range v {
 			size += bulkSize(len(x))
 		}
+	case []bool:
+		n = len(v)
+		size = maxBoolBulk * len(v)
 	case []int:
 		n = len(v)
 		size = maxIntBulk * len(v)
+	case []int32:
+		n = len(v)
+		size = maxInt32Bulk * len(v)
 	case []int64:
 		n = len(v)
 		size = maxIntBulk * len(v)
+	case []uint32:
+		n = len(v)
+		size = maxInt32Bulk * len(v)
 	case []uint64:
 		n = len(v)
 		size = maxIntBulk * len(v)
+	case []float32:
+		n = len(v)
+		size = maxFloatBulk * len(v)
 	case []float64:
 		n = len(v)
 		size = maxFloatBulk * len(v)
@@ -127,6 +150,21 @@ func argInfoExtra(a any, depth int) (n, size int, err error) {
 		n = 2 * len(v)
 		for k, val := range v {
 			size += bulkSize(len(k)) + bulkSize(len(val))
+		}
+	case map[string]int:
+		n = 2 * len(v)
+		for k := range v {
+			size += bulkSize(len(k)) + maxIntBulk
+		}
+	case map[string]int64:
+		n = 2 * len(v)
+		for k := range v {
+			size += bulkSize(len(k)) + maxIntBulk
+		}
+	case map[string]float64:
+		n = 2 * len(v)
+		for k := range v {
+			size += bulkSize(len(k)) + maxFloatBulk
 		}
 	case map[string]any:
 		n = 2 * len(v)
@@ -163,12 +201,16 @@ func scalarArgSize(a any) (int, error) {
 		return bulkSize(len(v)), nil
 	case []byte:
 		return bulkSize(len(v)), nil
+	case bool:
+		return maxBoolBulk, nil
 	case int, int64, uint, uint64:
 		return maxIntBulk, nil
 	case int8, int16, int32, uint8, uint16, uint32:
 		return maxInt32Bulk, nil
 	case float32, float64:
 		return maxFloatBulk, nil
+	case time.Time:
+		return maxTimeBulk, nil
 	default:
 		return 0, ErrInvalidArgType
 	}
@@ -186,7 +228,7 @@ func cmdSize(cmd string, argsize int) int {
 func appendCommand(b []byte, cmd string, n int, args []any) []byte {
 	b = append(b, '*')
 	b = strconv.AppendInt(b, int64(n+1), 10)
-	b = append(b, CR, LF)
+	b = append(b, cr, lf)
 	b = appendBulkString(b, cmd)
 	return appendArgs(b, args)
 }
@@ -226,6 +268,8 @@ func appendArgs(b []byte, args []any) []byte {
 			b = appendBulkFloat(b, float64(v), 32)
 		case float64:
 			b = appendBulkFloat(b, v, 64)
+		case bool:
+			b = appendBulkBool(b, v)
 		default:
 			b = appendArgExtra(b, a)
 		}
@@ -237,11 +281,21 @@ func appendArgExtra(b []byte, a any) []byte {
 	switch v := a.(type) {
 	case flatArgs:
 		return appendArgs(b, v)
+	case time.Time:
+		return appendBulkTime(b, v)
 	case [][]byte:
 		for _, x := range v {
 			b = appendBulkString(b, ss(x))
 		}
+	case []bool:
+		for _, x := range v {
+			b = appendBulkBool(b, x)
+		}
 	case []int:
+		for _, x := range v {
+			b = appendBulkInt(b, int64(x))
+		}
+	case []int32:
 		for _, x := range v {
 			b = appendBulkInt(b, int64(x))
 		}
@@ -249,9 +303,17 @@ func appendArgExtra(b []byte, a any) []byte {
 		for _, x := range v {
 			b = appendBulkInt(b, x)
 		}
+	case []uint32:
+		for _, x := range v {
+			b = appendBulkUint(b, uint64(x))
+		}
 	case []uint64:
 		for _, x := range v {
 			b = appendBulkUint(b, x)
+		}
+	case []float32:
+		for _, x := range v {
+			b = appendBulkFloat(b, float64(x), 32)
 		}
 	case []float64:
 		for _, x := range v {
@@ -269,6 +331,21 @@ func appendArgExtra(b []byte, a any) []byte {
 			b = appendBulkString(b, k)
 			b = appendBulkString(b, ss(val))
 		}
+	case map[string]int:
+		for k, val := range v {
+			b = appendBulkString(b, k)
+			b = appendBulkInt(b, int64(val))
+		}
+	case map[string]int64:
+		for k, val := range v {
+			b = appendBulkString(b, k)
+			b = appendBulkInt(b, val)
+		}
+	case map[string]float64:
+		for k, val := range v {
+			b = appendBulkString(b, k)
+			b = appendBulkFloat(b, val, 64)
+		}
 	case map[string]any:
 		for k, val := range v {
 			b = appendBulkString(b, k)
@@ -284,6 +361,8 @@ func appendScalarArg(b []byte, a any) []byte {
 		return appendBulkString(b, v)
 	case []byte:
 		return appendBulkString(b, ss(v))
+	case bool:
+		return appendBulkBool(b, v)
 	case int:
 		return appendBulkInt(b, int64(v))
 	case int8:
@@ -308,16 +387,25 @@ func appendScalarArg(b []byte, a any) []byte {
 		return appendBulkFloat(b, float64(v), 32)
 	case float64:
 		return appendBulkFloat(b, v, 64)
+	case time.Time:
+		return appendBulkTime(b, v)
 	}
 	return b
+}
+
+func appendBulkBool(b []byte, v bool) []byte {
+	if v {
+		return append(b, "$1\r\n1\r\n"...)
+	}
+	return append(b, "$1\r\n0\r\n"...)
 }
 
 func appendBulkString(b []byte, s string) []byte {
 	b = append(b, '$')
 	b = strconv.AppendInt(b, int64(len(s)), 10)
-	b = append(b, CR, LF)
+	b = append(b, cr, lf)
 	b = append(b, s...)
-	return append(b, CR, LF)
+	return append(b, cr, lf)
 }
 
 func appendBulkInt(b []byte, i int64) []byte {
@@ -335,6 +423,11 @@ func appendBulkFloat(b []byte, f float64, bits int) []byte {
 	return appendBulkString(b, ss(strconv.AppendFloat(tmp[:0], f, 'g', -1, bits)))
 }
 
+func appendBulkTime(b []byte, t time.Time) []byte {
+	var tmp [maxTimeLen]byte
+	return appendBulkString(b, ss(t.AppendFormat(tmp[:0], time.RFC3339Nano)))
+}
+
 var cmdChunkPool = sync.Pool{
 	New: func() any {
 		return new([maxCmdBuf]byte)
@@ -342,18 +435,12 @@ var cmdChunkPool = sync.Pool{
 }
 
 // cmdWriter streams the RESP encoding of commands larger than maxCmdBuf.
-// When bw's own buffer is smaller than maxCmdBuf, it batches output through a
-// pooled maxCmdBuf chunk so large commands do not turn into many small writes
-// on the underlying net.Conn, while keeping args non-escaping and c.cmd nil.
 type cmdWriter struct {
 	bw  *bufio.Writer
 	buf []byte
 	n   int
 }
 
-// writeCommand streams the RESP encoding of cmd and args through bw without
-// retaining a scratch buffer on Conn. All argument bytes are copied into bw or
-// a pooled chunk buffer so args never escape.
 func writeCommand(bw *bufio.Writer, cmd string, n int, args []any) error {
 	var cw cmdWriter
 	cw.bw = bw
@@ -373,7 +460,7 @@ func (w *cmdWriter) writeCommand(cmd string, n int, args []any) error {
 	var hdr [argOverhead]byte
 	b := append(hdr[:0], '*')
 	b = strconv.AppendInt(b, int64(n+1), 10)
-	b = append(b, CR, LF)
+	b = append(b, cr, lf)
 	if err := w.write(ss(b)); err != nil {
 		return err
 	}
@@ -429,6 +516,13 @@ func writeRaw(bw *bufio.Writer, s string) error {
 	return nil
 }
 
+func (w *cmdWriter) writeBulkBool(v bool) error {
+	if v {
+		return w.write("$1\r\n1\r\n")
+	}
+	return w.write("$1\r\n0\r\n")
+}
+
 func (w *cmdWriter) writeBulkString(s string) error {
 	if w.buf != nil && len(s) <= len(w.buf)-w.n-argOverhead {
 		w.n = len(appendBulkString(w.buf[:w.n], s))
@@ -437,14 +531,14 @@ func (w *cmdWriter) writeBulkString(s string) error {
 	var hdr [argOverhead]byte
 	b := append(hdr[:0], '$')
 	b = strconv.AppendInt(b, int64(len(s)), 10)
-	b = append(b, CR, LF)
+	b = append(b, cr, lf)
 	if err := w.write(ss(b)); err != nil {
 		return err
 	}
 	if err := w.write(s); err != nil {
 		return err
 	}
-	return w.write(CRLF)
+	return w.write(crlf)
 }
 
 func (w *cmdWriter) writeBulkInt(i int64) error {
@@ -472,6 +566,15 @@ func (w *cmdWriter) writeBulkFloat(f float64, bits int) error {
 	}
 	var tmp [maxFloatBulk]byte
 	return w.write(ss(appendBulkFloat(tmp[:0], f, bits)))
+}
+
+func (w *cmdWriter) writeBulkTime(t time.Time) error {
+	if w.buf != nil && len(w.buf)-w.n >= maxTimeBulk {
+		w.n = len(appendBulkTime(w.buf[:w.n], t))
+		return nil
+	}
+	var tmp [maxTimeBulk]byte
+	return w.write(ss(appendBulkTime(tmp[:0], t)))
 }
 
 func (w *cmdWriter) writeArgs(args []any) error {
@@ -512,6 +615,8 @@ func (w *cmdWriter) writeArgs(args []any) error {
 			err = w.writeBulkFloat(float64(v), 32)
 		case float64:
 			err = w.writeBulkFloat(v, 64)
+		case bool:
+			err = w.writeBulkBool(v)
 		default:
 			err = w.writeArgExtra(a)
 		}
@@ -526,13 +631,27 @@ func (w *cmdWriter) writeArgExtra(a any) error {
 	switch v := a.(type) {
 	case flatArgs:
 		return w.writeArgs(v)
+	case time.Time:
+		return w.writeBulkTime(v)
 	case [][]byte:
 		for _, x := range v {
 			if err := w.writeBulkString(ss(x)); err != nil {
 				return err
 			}
 		}
+	case []bool:
+		for _, x := range v {
+			if err := w.writeBulkBool(x); err != nil {
+				return err
+			}
+		}
 	case []int:
+		for _, x := range v {
+			if err := w.writeBulkInt(int64(x)); err != nil {
+				return err
+			}
+		}
+	case []int32:
 		for _, x := range v {
 			if err := w.writeBulkInt(int64(x)); err != nil {
 				return err
@@ -544,9 +663,21 @@ func (w *cmdWriter) writeArgExtra(a any) error {
 				return err
 			}
 		}
+	case []uint32:
+		for _, x := range v {
+			if err := w.writeBulkUint(uint64(x)); err != nil {
+				return err
+			}
+		}
 	case []uint64:
 		for _, x := range v {
 			if err := w.writeBulkUint(x); err != nil {
+				return err
+			}
+		}
+	case []float32:
+		for _, x := range v {
+			if err := w.writeBulkFloat(float64(x), 32); err != nil {
 				return err
 			}
 		}
@@ -576,6 +707,33 @@ func (w *cmdWriter) writeArgExtra(a any) error {
 				return err
 			}
 		}
+	case map[string]int:
+		for k, val := range v {
+			if err := w.writeBulkString(k); err != nil {
+				return err
+			}
+			if err := w.writeBulkInt(int64(val)); err != nil {
+				return err
+			}
+		}
+	case map[string]int64:
+		for k, val := range v {
+			if err := w.writeBulkString(k); err != nil {
+				return err
+			}
+			if err := w.writeBulkInt(val); err != nil {
+				return err
+			}
+		}
+	case map[string]float64:
+		for k, val := range v {
+			if err := w.writeBulkString(k); err != nil {
+				return err
+			}
+			if err := w.writeBulkFloat(val, 64); err != nil {
+				return err
+			}
+		}
 	case map[string]any:
 		for k, val := range v {
 			if err := w.writeBulkString(k); err != nil {
@@ -595,6 +753,8 @@ func (w *cmdWriter) writeScalarArg(a any) error {
 		return w.writeBulkString(v)
 	case []byte:
 		return w.writeBulkString(ss(v))
+	case bool:
+		return w.writeBulkBool(v)
 	case int:
 		return w.writeBulkInt(int64(v))
 	case int8:
@@ -619,6 +779,8 @@ func (w *cmdWriter) writeScalarArg(a any) error {
 		return w.writeBulkFloat(float64(v), 32)
 	case float64:
 		return w.writeBulkFloat(v, 64)
+	case time.Time:
+		return w.writeBulkTime(v)
 	}
 	return nil
 }

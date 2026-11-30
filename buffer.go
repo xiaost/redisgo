@@ -3,6 +3,7 @@ package redisgo
 import (
 	"bytes"
 	"io"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,21 +22,18 @@ type readDeadliner interface {
 	SetReadDeadline(t time.Time) error
 }
 
-// reader is an append-only buffered reader. Slices handed out by Read and
-// Readline alias the buffer, so memory that may still be referenced is never
-// overwritten: when the buffer runs out of room a new one is allocated and
-// the old one is left to whatever still references it.
-//
-// Bytes that have been consumed but never exposed to the user are the
-// exception, see reclaim and expose.
+// reader is a buffered reader tailored for scoped RESP decoding.
+// Slices handed out during a single reply remain valid until reclaim is called
+// before the next reply: when the buffer runs out of room mid-reply, grow
+// allocates a new buffer so earlier elements of the in-flight array reply are
+// never overwritten. Between replies, reclaim reuses the buffer from offset 0.
 type reader struct {
 	rd   io.Reader
 	b    []byte
 	r    int
 	w    int
 	sz   int
-	pin  int // b[:pin] may be referenced by exposed replies, pin <= r
-	safe int // >= 0: no in-flight slice references b[pin:safe]; < 0: standalone/exposed
+	safe int // >= 0: no in-flight slice references b[:safe]; < 0: standalone (never compact)
 
 	// A read deadline of now+timeout, or limit if earlier, is set before
 	// the first read from rd after disarm, so replies already buffered cost
@@ -47,6 +45,7 @@ type reader struct {
 	armed    bool
 	dlset    bool // a read deadline is set on dl
 	byLimit  bool // the last deadline set, read or write, is limit
+	canceled atomic.Bool
 }
 
 func (r *reader) init(rd io.Reader, sz int) {
@@ -71,66 +70,56 @@ func (r *reader) disarm() {
 	r.armed = false
 }
 
-// expose marks every byte consumed so far as possibly referenced by the
-// user, so it is never overwritten.
-func (r *reader) expose() {
-	r.pin = r.r
-	r.safe = -1
-}
-
 // drop lets go of a drained buffer larger than reclaim reuses, so the conn
-// does not keep the memory of one large reply until its next read. Slices
-// handed out keep the buffer alive as long as they need it.
+// does not keep the memory of one large reply until its next read.
 func (r *reader) drop() {
 	if r.r == r.w && len(r.b) > max(r.sz, maxReuseBuf) {
-		r.b, r.r, r.w, r.pin = nil, 0, 0, 0
+		r.b, r.r, r.w = nil, 0, 0
 		if r.safe >= 0 {
 			r.safe = 0
 		}
 	}
 }
 
-// reclaim makes the space of the bytes consumed since the last expose
-// reusable. It must only be called between replies, after everything that
-// referenced those bytes has been copied or dropped. When unread pipelined
-// bytes remain and the tail is nearly full, it shifts them down to pin once
-// enough dead space has accumulated to amortize the copy.
+// reclaim makes consumed buffer space reusable before reading the next reply.
+// When unread pipelined bytes remain and the tail is nearly full, it shifts
+// them down to 0 once enough dead space has accumulated to amortize the copy.
 func (r *reader) reclaim() {
 	if r.r == r.w {
 		if len(r.b) <= max(r.sz, maxReuseBuf) {
-			r.r, r.w = r.pin, r.pin
+			r.r, r.w = 0, 0
 		}
-	} else if r.r > r.pin {
+	} else if r.r > 0 {
 		r.reclaimShift()
 	}
 	r.safe = r.r
 }
 
 func (r *reader) reclaimShift() {
-	if len(r.b) <= max(r.sz, maxReuseBuf) && len(r.b)-r.w < minReadBufferSize && r.r-r.pin >= r.w-r.r {
-		n := copy(r.b[r.pin:], r.b[r.r:r.w])
-		r.r = r.pin
-		r.w = r.pin + n
+	if len(r.b) <= max(r.sz, maxReuseBuf) && len(r.b)-r.w < minReadBufferSize && r.r >= r.w-r.r {
+		n := copy(r.b, r.b[r.r:r.w])
+		r.r = 0
+		r.w = n
 	}
 }
 
-// compact shifts unread bytes down to pin when nothing in the current reply
-// references b[pin:r] and doing so provides at least need free bytes in a
+// compact shifts unread bytes down to 0 when nothing in the current reply
+// references b[:r] and doing so provides at least need free bytes in a
 // reusable buffer.
 func (r *reader) compact(need int) bool {
-	if r.safe < 0 || r.r != r.safe || r.r <= r.pin {
+	if r.safe < 0 || r.r != r.safe || r.r <= 0 {
 		return false
 	}
 	if len(r.b) > max(r.sz, maxReuseBuf) {
 		return false
 	}
-	if len(r.b)-r.pin-r.buffered() < need {
+	if len(r.b)-r.buffered() < need {
 		return false
 	}
-	n := copy(r.b[r.pin:], r.b[r.r:r.w])
-	r.r = r.pin
-	r.w = r.pin + n
-	r.safe = r.pin
+	n := copy(r.b, r.b[r.r:r.w])
+	r.r = 0
+	r.w = n
+	r.safe = 0
 	return true
 }
 
@@ -151,11 +140,11 @@ func (r *reader) buf() []byte {
 }
 
 // grow replaces the buffer with a new one of at least sz bytes holding the
-// buffered data. The old buffer stays intact for slices handed out earlier.
+// buffered data. The old buffer stays intact for slices handed out during the
+// current in-flight reply.
 func (r *reader) grow(sz int) {
-	if limit := max(r.sz, maxReuseBuf); r.safe >= 0 && r.r > r.safe && len(r.b) <= limit && (r.pin == 0 || r.r-r.safe >= r.sz) {
-		// Mid-reply growth on a buffer when unpinned or when the current reply
-		// already exceeded r.sz (e.g. a multi-bulk array larger than r.b): grow
+	if limit := max(r.sz, maxReuseBuf); r.safe >= 0 && r.r > r.safe && len(r.b) <= limit {
+		// Mid-reply growth (e.g. a multi-bulk array larger than r.b): grow
 		// geometrically up to the reuse limit so subsequent replies of the same
 		// size fit in one buffer and read.
 		cap2 := limit
@@ -173,7 +162,6 @@ func (r *reader) grow(sz int) {
 	r.b = make([]byte, sz)
 	r.r = 0
 	r.w = copy(r.b, b)
-	r.pin = 0
 	if r.safe >= 0 {
 		r.safe = 0
 	}
@@ -199,6 +187,12 @@ func (r *reader) arm() error {
 		return err
 	}
 	r.dlset = !t.IsZero()
+	if r.canceled.Load() {
+		// Context cancellation raced before SetReadDeadline; restore the past
+		// deadline so the subsequent Read unblocks immediately.
+		_ = r.dl.SetReadDeadline(time.Unix(1, 0))
+		r.dlset = true
+	}
 	return nil
 }
 
@@ -246,7 +240,7 @@ func (r *reader) readmore(n int) error {
 	return nil
 }
 
-// Read reads n bytes from underlying reader
+// Read reads n bytes from underlying reader.
 func (r *reader) Read(n int) (b []byte, err error) {
 	if bn := r.buffered(); bn < n {
 		if err = r.readmore(n - bn); err != nil {
@@ -282,7 +276,7 @@ func (r *reader) fillmore() error {
 	}
 }
 
-// Readline reads line ending with CRLF
+// Readline reads line ending with CRLF.
 func (r *reader) Readline() (b []byte, err error) {
 	if r.buffered() == 0 {
 		err = r.fillmore()
@@ -290,8 +284,8 @@ func (r *reader) Readline() (b []byte, err error) {
 	start := 0
 	for err == nil {
 		p := r.bytes()
-		pos := bytes.IndexByte(p[start:], LF)
-		if pos > 0 && p[start+pos-1] == CR {
+		pos := bytes.IndexByte(p[start:], lf)
+		if pos > 0 && p[start+pos-1] == cr {
 			b = p[: start+pos+1 : start+pos+1]
 			r.r += (start + pos + 1)
 			return

@@ -16,10 +16,10 @@ func TestReader(t *testing.T) {
 		}
 		buf = append(buf, b...)
 		if i%100 == 0 {
-			buf = append(buf, CR, LF)
+			buf = append(buf, cr, lf)
 		}
 	}
-	buf = append(buf, CR, LF)
+	buf = append(buf, cr, lf)
 
 	r0 := newReader(bytes.NewReader(buf), 10)
 	buf0 := make([]byte, 0, 1<<20)
@@ -45,14 +45,12 @@ func TestReader(t *testing.T) {
 		buf1 = append(buf1, b...)
 	}
 	if !bytes.Equal(buf, buf1) {
-		t.Fatal("not equal", len(buf), len(buf1), "\n", buf, "\n", buf1)
+		t.Fatal("not equal", len(buf), len(buf1))
 	}
 }
 
-// TestReaderLongLineGrowth checks that a long line arriving in small chunks
-// grows the buffer geometrically instead of reallocating on every read.
 func TestReaderLongLineGrowth(t *testing.T) {
-	line := append(bytes.Repeat([]byte{'a'}, 20000), CR, LF)
+	line := append(bytes.Repeat([]byte{'a'}, 20000), cr, lf)
 	allocs := testing.AllocsPerRun(1, func() {
 		r := newReader(&chunkConn{data: line, chunk: 100}, 2048)
 		b, err := r.Readline()
@@ -60,15 +58,12 @@ func TestReaderLongLineGrowth(t *testing.T) {
 			t.Fatal(len(b), err)
 		}
 	})
-	// newReader allocates twice, then about log2(20000/2048) grows.
 	if allocs > 8 {
 		t.Fatalf("expect a handful of allocs, got %v", allocs)
 	}
 }
 
-// TestReaderKeepsHandedOutBytes checks that growing never overwrites slices
-// returned earlier, which Reply relies on for zero-copy results.
-func TestReaderKeepsHandedOutBytes(t *testing.T) {
+func TestReaderKeepsHandedOutBytesInFlight(t *testing.T) {
 	var data []byte
 	for i := 0; i < 500; i++ {
 		data = append(data, "+hello\r\n"...)

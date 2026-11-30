@@ -3,24 +3,69 @@ package redisgo
 import (
 	"math"
 	"strconv"
-	"sync"
 )
 
-type replyType uint8
+// ReplyType identifies the RESP type of a Reply.
+type ReplyType uint8
 
 const (
-	typeUnset replyType = iota
-	typeNil
-	typeError
-	typeInteger
-	typeSString
-	typeBString
-	typeArray
+	typeUnset ReplyType = iota
+	// ReplyNil represents a RESP null bulk string ($-1) or null array (*-1).
+	ReplyNil
+	// ReplyError represents a RESP error (-ERR ...).
+	ReplyError
+	// ReplyInteger represents a RESP integer (:123).
+	ReplyInteger
+	// ReplySimpleString represents a RESP simple string (+OK).
+	ReplySimpleString
+	// ReplyBulkString represents a RESP bulk string ($3\r\nfoo\r\n).
+	ReplyBulkString
+	// ReplyArray represents a RESP array (*2\r\n...).
+	ReplyArray
 )
 
+// String returns a human-readable name for t.
+func (t ReplyType) String() string {
+	switch t {
+	case ReplyNil:
+		return "nil"
+	case ReplyError:
+		return "error"
+	case ReplyInteger:
+		return "integer"
+	case ReplySimpleString:
+		return "simple-string"
+	case ReplyBulkString:
+		return "bulk-string"
+	case ReplyArray:
+		return "array"
+	default:
+		return "unset"
+	}
+}
+
+// Optional represents a nullable Redis value for Scan and ScanElements
+// destinations without per-element heap allocations.
+type Optional[T any] struct {
+	Value T
+	Valid bool
+}
+
+// FieldValue is a field/value pair yielded by HScan.
+type FieldValue struct {
+	Field string
+	Value string
+}
+
+// ZMember is a member/score pair yielded by ZScan.
+type ZMember struct {
+	Member string
+	Score  float64
+}
+
 // maxPackBytes bounds the size of each backing buffer allocated when packing
-// strings or byte slices in Strings, StringMap, Int64Map, and Scan so
-// retaining one element never pins more than 4KB.
+// strings or byte slices in Strings, BytesSlice, StringMap, Int64Map, and Scan
+// so retaining one element never pins more than 4KB.
 const maxPackBytes = 4 << 10
 
 // maxPackElem bounds an individual element eligible for chunk packing; larger
@@ -29,30 +74,18 @@ const maxPackBytes = 4 << 10
 const maxPackElem = maxPackBytes / 2
 
 // emptyBytes is a non-nil, zero-capacity slice returned for empty bulk/simple
-// strings so callers do not pin the Conn read buffer and append never aliases.
+// strings so append never aliases shared memory.
 var emptyBytes = []byte{}
 
-// Reply represents a reply of redis
+// Reply represents a parsed RESP reply passed to WithReply, RecvReply, or
+// Tx.ExecReply callbacks. A Reply is reused once its callback returns; do not
+// retain *Reply or slices returned by RawBytes beyond the callback.
 type Reply struct {
-	t     replyType
-	p     bool   // from replyPool
+	t     ReplyType
 	hide  uint32 // array[:hide] may keep nested arrays, see unhide
-	b     []byte // text of simple strings, bulk strings and errors
+	b     []byte // text of simple strings, bulk strings and errors (aliases Conn read buffer)
 	i     int64
 	array []Reply
-}
-
-var replyPool = sync.Pool{
-	New: func() any {
-		r := new(Reply)
-		r.p = true
-		return r
-	},
-}
-
-// NewReply creates Reply instance from pool
-func NewReply() *Reply {
-	return replyPool.Get().(*Reply)
 }
 
 // maxNested bounds the elements kept by the arrays nested in a reply for
@@ -60,51 +93,93 @@ func NewReply() *Reply {
 // do not pin a huge reply either.
 const maxNested = 4 * maxArrayPrealloc
 
-// Reset resets fields of Reply. It keeps the array for reuse, and the
-// arrays nested in it, except the ones larger than maxArrayPrealloc, or
-// all of them if together they keep more than maxNested elements.
-func (r *Reply) Reset() {
-	r.reset(false)
+// Type returns the RESP type of r.
+func (r *Reply) Type() ReplyType {
+	if r == nil {
+		return typeUnset
+	}
+	return r.t
 }
 
-// queued reports whether r is the QUEUED status of a command in a
-// transaction.
+// queued reports whether r is the QUEUED status of a command in a transaction.
 func (r *Reply) queued() bool {
-	return r.t == typeSString && string(r.b) == "QUEUED"
+	return r.t == ReplySimpleString && ss(r.b) == "QUEUED"
 }
 
-// IsNil returns true if redis replied a "Null Bulk String" or a "Null Array",
-// such as GET of a missing key, BLPOP on timeout or EXEC of an aborted
-// transaction. The getters return ErrNil for both.
+// IsNil reports whether Redis replied with a nil bulk string or nil array,
+// such as GET of a missing key, BLPOP on timeout, or EXEC of an aborted transaction.
 func (r *Reply) IsNil() bool {
-	return r.t == typeNil
+	return r.t == ReplyNil
 }
 
-// IsOK returns true if redis reply "+OK"
+// IsOK reports whether Redis replied "+OK".
 func (r *Reply) IsOK() bool {
-	return r.t == typeSString && len(r.b) == 2 && r.b[0] == 'O' && r.b[1] == 'K'
+	return r.t == ReplySimpleString && len(r.b) == 2 && r.b[0] == 'O' && r.b[1] == 'K'
 }
 
-func (r *Reply) ok() (bool, error) {
+// OK reports whether Redis replied "+OK" (true) or nil (false).
+func (r *Reply) OK() (bool, error) {
 	if r.IsOK() {
 		return true, nil
 	}
-	if r.t == typeNil {
+	if r.t == ReplyNil {
 		return false, nil
 	}
 	return false, r.mismatch()
 }
 
-// Bytes returns bytes of "Simple Strings" and "Bulk Strings" protocol:
-// https://redis.io/topics/protocol#resp-simple-strings and
-// https://redis.io/topics/protocol#resp-bulk-strings
-//
-// The returned slice aliases the read buffer of the Conn, see Conn.
-func (r *Reply) Bytes() ([]byte, error) {
-	if r.t != typeSString && r.t != typeBString {
+// Err returns RedisError if r is a RESP error reply, or nil otherwise.
+// Use IsNil to check for nil replies.
+func (r *Reply) Err() error {
+	if r.t == ReplyError {
+		return RedisError(r.b)
+	}
+	return nil
+}
+
+// mismatch returns the error of a typed getter called on a reply of another type.
+func (r *Reply) mismatch() error {
+	switch r.t {
+	case ReplyError:
+		return RedisError(r.b)
+	case ReplyNil:
+		return ErrNil
+	}
+	return ErrTypeMismatch
+}
+
+// RawBytes returns a zero-copy view of a simple or bulk string aliasing the
+// connection read buffer. The returned slice is only valid until the enclosing
+// WithReply, RecvReply, or ExecReply callback returns and must not be mutated
+// or retained beyond that scope.
+func (r *Reply) RawBytes() ([]byte, error) {
+	if r.t != ReplySimpleString && r.t != ReplyBulkString {
 		return nil, r.mismatch()
 	}
 	return r.b, nil
+}
+
+// Bytes returns a copied byte slice of a simple or bulk string, safe to retain
+// and mutate after the callback returns.
+func (r *Reply) Bytes() ([]byte, error) {
+	if r.t != ReplySimpleString && r.t != ReplyBulkString {
+		return nil, r.mismatch()
+	}
+	if len(r.b) == 0 {
+		return emptyBytes, nil
+	}
+	b := make([]byte, len(r.b))
+	copy(b, r.b)
+	return b, nil
+}
+
+// AppendBytes appends the bytes of a simple or bulk string to dst and returns
+// the extended slice. Reusing a pre-allocated dst achieves zero allocations.
+func (r *Reply) AppendBytes(dst []byte) ([]byte, error) {
+	if r.t != ReplySimpleString && r.t != ReplyBulkString {
+		return dst, r.mismatch()
+	}
+	return append(dst, r.b...), nil
 }
 
 func constSimpleString(b []byte) (string, bool) {
@@ -119,33 +194,12 @@ func constSimpleString(b []byte) (string, bool) {
 	return "", false
 }
 
-// aliasesBuf reports whether any field of r holds non-empty bytes aliasing
-// the Conn read buffer.
-func (r *Reply) aliasesBuf() bool {
-	switch r.t {
-	case typeSString, typeBString, typeError:
-		return len(r.b) > 0
-	case typeArray:
-		return r.arrayAliasesBuf()
-	}
-	return false
-}
-
-func (r *Reply) arrayAliasesBuf() bool {
-	for i := range r.array {
-		if r.array[i].aliasesBuf() {
-			return true
-		}
-	}
-	return false
-}
-
-// String returns a copy of "Simple Strings" or "Bulk Strings" as a string.
+// String returns a copy of a simple or bulk string as a Go string.
 func (r *Reply) String() (string, error) {
 	switch r.t {
-	case typeBString:
+	case ReplyBulkString:
 		return string(r.b), nil
-	case typeSString:
+	case ReplySimpleString:
 		if s, ok := constSimpleString(r.b); ok {
 			return s, nil
 		}
@@ -154,22 +208,13 @@ func (r *Reply) String() (string, error) {
 	return "", r.mismatch()
 }
 
-// Integer returns int64 of integer protocol:
-// https://redis.io/topics/protocol#resp-integers
-func (r *Reply) Integer() (int64, error) {
-	if r.t != typeInteger {
-		return 0, r.mismatch()
-	}
-	return r.i, nil
-}
-
 // Int64 returns the reply as an int64, accepting RESP integers as well as
 // simple and bulk strings formatted as base-10 integers.
 func (r *Reply) Int64() (int64, error) {
 	switch r.t {
-	case typeInteger:
+	case ReplyInteger:
 		return r.i, nil
-	case typeSString, typeBString:
+	case ReplySimpleString, ReplyBulkString:
 		if n, err := parseInt(r.b); err == nil {
 			return n, nil
 		}
@@ -196,12 +241,12 @@ func (r *Reply) Int() (int, error) {
 // as well as simple and bulk strings formatted as unsigned base-10 integers.
 func (r *Reply) Uint64() (uint64, error) {
 	switch r.t {
-	case typeInteger:
+	case ReplyInteger:
 		if r.i < 0 {
 			return 0, &strconv.NumError{Func: "ParseUint", Num: strconv.FormatInt(r.i, 10), Err: strconv.ErrRange}
 		}
 		return uint64(r.i), nil
-	case typeSString, typeBString:
+	case ReplySimpleString, ReplyBulkString:
 		u, err := strconv.ParseUint(ss(r.b), 10, 64)
 		if err != nil {
 			return strconv.ParseUint(string(r.b), 10, 64)
@@ -215,13 +260,13 @@ func (r *Reply) Uint64() (uint64, error) {
 // simple and bulk strings parsed by strconv.ParseFloat.
 func (r *Reply) Float64() (float64, error) {
 	switch r.t {
-	case typeSString, typeBString:
+	case ReplySimpleString, ReplyBulkString:
 		f, err := strconv.ParseFloat(ss(r.b), 64)
 		if err != nil {
 			return strconv.ParseFloat(string(r.b), 64)
 		}
 		return f, nil
-	case typeInteger:
+	case ReplyInteger:
 		return float64(r.i), nil
 	}
 	return 0, r.mismatch()
@@ -231,9 +276,9 @@ func (r *Reply) Float64() (float64, error) {
 // as well as simple and bulk strings parsed by strconv.ParseBool.
 func (r *Reply) Bool() (bool, error) {
 	switch r.t {
-	case typeInteger:
+	case ReplyInteger:
 		return r.i != 0, nil
-	case typeSString, typeBString:
+	case ReplySimpleString, ReplyBulkString:
 		v, err := strconv.ParseBool(ss(r.b))
 		if err != nil {
 			return strconv.ParseBool(string(r.b))
@@ -243,62 +288,13 @@ func (r *Reply) Bool() (bool, error) {
 	return false, r.mismatch()
 }
 
-// Array returns []Reply of array protocol:
-// https://redis.io/topics/protocol#resp-arrays
+// Array returns the elements of a RESP array reply. The returned slice is only
+// valid until the enclosing callback returns.
 func (r *Reply) Array() ([]Reply, error) {
-	if r.t != typeArray {
+	if r.t != ReplyArray {
 		return nil, r.mismatch()
 	}
 	return r.array, nil
-}
-
-// Err returns ErrNil or RedisErr or nil
-func (r *Reply) Err() error {
-	switch r.t {
-	case typeError:
-		return RedisErr(r.b)
-	case typeNil:
-		return ErrNil
-	}
-	return nil
-}
-
-// mismatch returns the error of a getter called on a reply of another type.
-func (r *Reply) mismatch() error {
-	if err := r.Err(); err != nil {
-		return err
-	}
-	return ErrTypeMismatch
-}
-
-// BytesSlice returns the elements of an array of strings, with nil for
-// nil elements. The returned slices alias the read buffer of the Conn, see Conn.
-func (r *Reply) BytesSlice() ([][]byte, error) {
-	bb, _, err := r.bytesSlice()
-	return bb, err
-}
-
-func (r *Reply) bytesSlice() ([][]byte, bool, error) {
-	aa, err := r.Array()
-	if err != nil {
-		return nil, false, err
-	}
-	ret := make([][]byte, len(aa))
-	exposed := false
-	for i := range aa {
-		if aa[i].t == typeNil {
-			continue
-		}
-		b, err := aa[i].Bytes()
-		if err != nil {
-			return nil, false, err
-		}
-		if len(b) > 0 {
-			exposed = true
-		}
-		ret[i] = b
-	}
-	return ret, exposed, nil
 }
 
 // stringPacker packs small strings (length in [2, maxPackElem]) into <= maxPackBytes
@@ -311,7 +307,7 @@ type stringPacker struct {
 }
 
 func (p *stringPacker) add(r *Reply) {
-	if r.t == typeSString {
+	if r.t == ReplySimpleString {
 		if _, ok := constSimpleString(r.b); ok {
 			return
 		}
@@ -349,7 +345,7 @@ func (p *stringPacker) nextSimple(b []byte) string {
 }
 
 func (p *stringPacker) nextReply(r *Reply) string {
-	if r.t == typeBString {
+	if r.t == ReplyBulkString {
 		return p.next(r.b)
 	}
 	return p.nextSimple(r.b)
@@ -384,17 +380,19 @@ func (p *bytesPacker) next(b []byte) []byte {
 	return dst
 }
 
-func (r *Reply) bytesSliceCopy() ([][]byte, error) {
+// BytesSlice returns copied byte slices for an array of strings, with nil for
+// nil elements. Elements are safe to retain and mutate.
+func (r *Reply) BytesSlice() ([][]byte, error) {
 	aa, err := r.Array()
 	if err != nil {
 		return nil, err
 	}
 	var bp bytesPacker
 	for i := range aa {
-		if aa[i].t == typeNil {
+		if aa[i].t == ReplyNil {
 			continue
 		}
-		b, err := aa[i].Bytes()
+		b, err := aa[i].RawBytes()
 		if err != nil {
 			return nil, err
 		}
@@ -404,7 +402,7 @@ func (r *Reply) bytesSliceCopy() ([][]byte, error) {
 	}
 	ret := make([][]byte, len(aa))
 	for i := range aa {
-		if aa[i].t == typeNil {
+		if aa[i].t == ReplyNil {
 			continue
 		}
 		ret[i] = bp.next(aa[i].b)
@@ -424,10 +422,10 @@ func (r *Reply) appendStrings(dst []string) ([]string, error) {
 	}
 	var sp stringPacker
 	for i := range aa {
-		if aa[i].t == typeNil {
+		if aa[i].t == ReplyNil {
 			continue
 		}
-		if _, err := aa[i].Bytes(); err != nil {
+		if _, err := aa[i].RawBytes(); err != nil {
 			return nil, err
 		}
 		sp.add(&aa[i])
@@ -444,15 +442,11 @@ func (r *Reply) appendStrings(dst []string) ([]string, error) {
 		dst = dst[:len(aa)]
 	}
 	for i := range aa {
-		if aa[i].t == typeNil {
+		if aa[i].t == ReplyNil {
 			dst[i] = ""
 			continue
 		}
-		if aa[i].t == typeBString {
-			dst[i] = sp.next(aa[i].b)
-		} else {
-			dst[i] = sp.nextSimple(aa[i].b)
-		}
+		dst[i] = sp.nextReply(&aa[i])
 	}
 	return dst, nil
 }
@@ -473,6 +467,78 @@ func parseSlice[T any](r *Reply, fn func(*Reply) (T, error)) ([]T, error) {
 	return ret, nil
 }
 
+func parseOptionalSlice[T any](r *Reply, fn func(*Reply) (T, error)) ([]Optional[T], error) {
+	aa, err := r.Array()
+	if err != nil {
+		return nil, err
+	}
+	ret := make([]Optional[T], len(aa))
+	for i := range aa {
+		if aa[i].t == ReplyNil {
+			continue
+		}
+		v, err := fn(&aa[i])
+		if err != nil {
+			return nil, err
+		}
+		ret[i] = Optional[T]{Value: v, Valid: true}
+	}
+	return ret, nil
+}
+
+func (r *Reply) optionalStrings() ([]Optional[string], error) {
+	aa, err := r.Array()
+	if err != nil {
+		return nil, err
+	}
+	var sp stringPacker
+	for i := range aa {
+		if aa[i].t == ReplyNil {
+			continue
+		}
+		if _, err := aa[i].RawBytes(); err != nil {
+			return nil, err
+		}
+		sp.add(&aa[i])
+	}
+	ret := make([]Optional[string], len(aa))
+	for i := range aa {
+		if aa[i].t == ReplyNil {
+			continue
+		}
+		ret[i] = Optional[string]{Value: sp.nextReply(&aa[i]), Valid: true}
+	}
+	return ret, nil
+}
+
+func (r *Reply) optionalBytesSlice() ([]Optional[[]byte], error) {
+	aa, err := r.Array()
+	if err != nil {
+		return nil, err
+	}
+	var bp bytesPacker
+	for i := range aa {
+		if aa[i].t == ReplyNil {
+			continue
+		}
+		b, err := aa[i].RawBytes()
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > 0 && len(b) <= maxPackElem {
+			bp.rem += len(b)
+		}
+	}
+	ret := make([]Optional[[]byte], len(aa))
+	for i := range aa {
+		if aa[i].t == ReplyNil {
+			continue
+		}
+		ret[i] = Optional[[]byte]{Value: bp.next(aa[i].b), Valid: true}
+	}
+	return ret, nil
+}
+
 // Ints returns the elements of an array parsed with Int.
 func (r *Reply) Ints() ([]int, error) {
 	return parseSlice(r, (*Reply).Int)
@@ -481,6 +547,11 @@ func (r *Reply) Ints() ([]int, error) {
 // Int64s returns the elements of an array parsed with Int64.
 func (r *Reply) Int64s() ([]int64, error) {
 	return parseSlice(r, (*Reply).Int64)
+}
+
+// Uint64s returns the elements of an array parsed with Uint64.
+func (r *Reply) Uint64s() ([]uint64, error) {
+	return parseSlice(r, (*Reply).Uint64)
 }
 
 // Float64s returns the elements of an array parsed with Float64.
@@ -505,12 +576,12 @@ func (r *Reply) StringMap() (map[string]string, error) {
 	}
 	var sp stringPacker
 	for i := 0; i < len(aa); i += 2 {
-		if _, err := aa[i].Bytes(); err != nil {
+		if _, err := aa[i].RawBytes(); err != nil {
 			return nil, err
 		}
 		sp.add(&aa[i])
-		if aa[i+1].t != typeNil {
-			if _, err := aa[i+1].Bytes(); err != nil {
+		if aa[i+1].t != ReplyNil {
+			if _, err := aa[i+1].RawBytes(); err != nil {
 				return nil, err
 			}
 			sp.add(&aa[i+1])
@@ -518,16 +589,10 @@ func (r *Reply) StringMap() (map[string]string, error) {
 	}
 	m := make(map[string]string, len(aa)/2)
 	for i := 0; i < len(aa); i += 2 {
-		var ks, vs string
-		if aa[i].t == typeBString {
-			ks = sp.next(aa[i].b)
-		} else {
-			ks = sp.nextSimple(aa[i].b)
-		}
-		if aa[i+1].t == typeBString {
-			vs = sp.next(aa[i+1].b)
-		} else if aa[i+1].t != typeNil {
-			vs = sp.nextSimple(aa[i+1].b)
+		ks := sp.nextReply(&aa[i])
+		var vs string
+		if aa[i+1].t != ReplyNil {
+			vs = sp.nextReply(&aa[i+1])
 		}
 		m[ks] = vs
 	}
@@ -545,11 +610,11 @@ func (r *Reply) Int64Map() (map[string]int64, error) {
 	}
 	var sp stringPacker
 	for i := 0; i < len(aa); i += 2 {
-		if _, err := aa[i].Bytes(); err != nil {
+		if _, err := aa[i].RawBytes(); err != nil {
 			return nil, err
 		}
 		vt := aa[i+1].t
-		if vt != typeInteger && vt != typeSString && vt != typeBString {
+		if vt != ReplyInteger && vt != ReplySimpleString && vt != ReplyBulkString {
 			return nil, aa[i+1].mismatch()
 		}
 		sp.add(&aa[i])
@@ -560,13 +625,38 @@ func (r *Reply) Int64Map() (map[string]int64, error) {
 		if err != nil {
 			return nil, err
 		}
-		var ks string
-		if aa[i].t == typeBString {
-			ks = sp.next(aa[i].b)
-		} else {
-			ks = sp.nextSimple(aa[i].b)
+		m[sp.nextReply(&aa[i])] = v
+	}
+	return m, nil
+}
+
+// Float64Map returns a flat field/value array reply as a map[string]float64.
+func (r *Reply) Float64Map() (map[string]float64, error) {
+	aa, err := r.Array()
+	if err != nil {
+		return nil, err
+	}
+	if len(aa)%2 != 0 {
+		return nil, ErrTypeMismatch
+	}
+	var sp stringPacker
+	for i := 0; i < len(aa); i += 2 {
+		if _, err := aa[i].RawBytes(); err != nil {
+			return nil, err
 		}
-		m[ks] = v
+		vt := aa[i+1].t
+		if vt != ReplyInteger && vt != ReplySimpleString && vt != ReplyBulkString {
+			return nil, aa[i+1].mismatch()
+		}
+		sp.add(&aa[i])
+	}
+	m := make(map[string]float64, len(aa)/2)
+	for i := 0; i < len(aa); i += 2 {
+		v, err := aa[i+1].Float64()
+		if err != nil {
+			return nil, err
+		}
+		m[sp.nextReply(&aa[i])] = v
 	}
 	return m, nil
 }
@@ -594,53 +684,157 @@ func (r *Reply) scanResultInto(dst []string) (uint64, []string, error) {
 	return cursor, items, nil
 }
 
+func (r *Reply) scanHScanInto(dst []FieldValue) (uint64, []FieldValue, error) {
+	aa, err := r.Array()
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(aa) != 2 {
+		return 0, nil, ErrTypeMismatch
+	}
+	cursor, err := aa[0].Uint64()
+	if err != nil {
+		return 0, nil, err
+	}
+	elems, err := aa[1].Array()
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(elems)%2 != 0 {
+		return 0, nil, ErrTypeMismatch
+	}
+	var sp stringPacker
+	for i := 0; i < len(elems); i += 2 {
+		if _, err := elems[i].RawBytes(); err != nil {
+			return 0, nil, err
+		}
+		sp.add(&elems[i])
+		if elems[i+1].t != ReplyNil {
+			if _, err := elems[i+1].RawBytes(); err != nil {
+				return 0, nil, err
+			}
+			sp.add(&elems[i+1])
+		}
+	}
+	n := len(elems) / 2
+	if n == 0 {
+		return cursor, dst[:0], nil
+	}
+	if cap(dst) < n {
+		dst = make([]FieldValue, n)
+	} else {
+		dst = dst[:n]
+	}
+	for i := range n {
+		k := sp.nextReply(&elems[2*i])
+		var v string
+		if elems[2*i+1].t != ReplyNil {
+			v = sp.nextReply(&elems[2*i+1])
+		}
+		dst[i] = FieldValue{Field: k, Value: v}
+	}
+	return cursor, dst, nil
+}
+
+func (r *Reply) scanZScanInto(dst []ZMember) (uint64, []ZMember, error) {
+	aa, err := r.Array()
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(aa) != 2 {
+		return 0, nil, ErrTypeMismatch
+	}
+	cursor, err := aa[0].Uint64()
+	if err != nil {
+		return 0, nil, err
+	}
+	elems, err := aa[1].Array()
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(elems)%2 != 0 {
+		return 0, nil, ErrTypeMismatch
+	}
+	var sp stringPacker
+	for i := 0; i < len(elems); i += 2 {
+		if _, err := elems[i].RawBytes(); err != nil {
+			return 0, nil, err
+		}
+		sp.add(&elems[i])
+	}
+	n := len(elems) / 2
+	if n == 0 {
+		return cursor, dst[:0], nil
+	}
+	if cap(dst) < n {
+		dst = make([]ZMember, n)
+	} else {
+		dst = dst[:n]
+	}
+	for i := range n {
+		score, err := elems[2*i+1].Float64()
+		if err != nil {
+			return 0, nil, err
+		}
+		dst[i] = ZMember{Member: sp.nextReply(&elems[2*i]), Score: score}
+	}
+	return cursor, dst, nil
+}
+
+func isCollectionDest(dst any) bool {
+	switch dst.(type) {
+	case *[]string, *[][]byte, *[]int, *[]int64, *[]uint64, *[]float64, *[]bool,
+		*[]Optional[string], *[]Optional[[]byte], *[]Optional[int],
+		*[]Optional[int64], *[]Optional[uint64], *[]Optional[float64], *[]Optional[bool],
+		*map[string]string, *map[string]int64, *map[string]float64:
+		return true
+	}
+	return false
+}
+
+func isOptionalScalarDest(dst any) bool {
+	switch dst.(type) {
+	case *Optional[string], *Optional[[]byte], *Optional[int],
+		*Optional[int64], *Optional[uint64], *Optional[float64], *Optional[bool]:
+		return true
+	}
+	return false
+}
+
 // Scan unpacks a scalar or array reply into pointer destinations dest.
 //
-// Supported destination types are *string, *[]byte, *int, *int64, *uint64,
-// *float64, *bool, *[]string, *[][]byte, *[]int, *[]int64, *[]float64,
-// *[]bool, *map[string]string, and *map[string]int64. Passing nil skips the
-// corresponding array element (after checking for a server error).
+// Supported destination types are:
+//   - Scalars: *string, *[]byte, *int, *int64, *uint64, *float64, *bool
+//   - Optional scalars: *Optional[T] for each scalar T above (0 allocs)
+//   - Slices: *[]string, *[][]byte, *[]int, *[]int64, *[]uint64, *[]float64,
+//     *[]bool, and *[]Optional[T] for each scalar T
+//   - Maps: *map[string]string, *map[string]int64, *map[string]float64
+//   - nil: skips an array element (after checking for a server error)
 //
-// For array replies, nil elements set the destination to its zero value;
-// if len(dest) < len(array), only the first len(dest) elements are scanned.
-// A top-level nil reply returns ErrNil. Byte slices copied into *[]byte and
-// *[][]byte do not alias the connection read buffer.
+// When r is an array and len(dest) == 1 with a slice or map destination, Scan
+// unpacks r itself into that collection (ideal for SMEMBERS, HGETALL, MGET,
+// SMISMEMBER, ZMSCORE). Otherwise array replies are unpacked positionally into
+// dest[0..len(dest)-1] (for HMGET, MGET, BLPOP). Use ScanElements (or
+// Tx.ExecScan) when unpacking an array of nested command replies such as EXEC.
+//
+// A top-level nil reply sets Valid=false when len(dest) == 1 and dest[0] is an
+// *Optional[T]; otherwise it returns ErrNil.
 func (r *Reply) Scan(dest ...any) error {
-	if err := r.Err(); err != nil {
-		return err
-	}
-	if r.t == typeUnset {
+	switch r.t {
+	case ReplyError:
+		return RedisError(r.b)
+	case ReplyNil:
+		if len(dest) == 1 && isOptionalScalarDest(dest[0]) {
+			return scanValue(r, dest[0], true, nil)
+		}
+		return ErrNil
+	case typeUnset:
 		return ErrTypeMismatch
-	}
-	if r.t == typeArray {
-		if len(dest) > len(r.array) {
-			return ErrTypeMismatch
+	case ReplyArray:
+		if len(dest) == 1 && isCollectionDest(dest[0]) {
+			return scanValue(r, dest[0], false, nil)
 		}
-		var sp stringPacker
-		if len(dest) >= 2 {
-			strCount := 0
-			for i, dst := range dest {
-				if d, ok := dst.(*string); ok && d != nil {
-					elem := &r.array[i]
-					if elem.t == typeBString || elem.t == typeSString {
-						prev := sp.rem
-						sp.add(elem)
-						if sp.rem != prev {
-							strCount++
-						}
-					}
-				}
-			}
-			if strCount < 2 {
-				sp.rem = 0
-			}
-		}
-		for i, dst := range dest {
-			if err := scanValue(&r.array[i], dst, true, &sp); err != nil {
-				return err
-			}
-		}
-		return nil
+		return r.scanElements(dest)
 	}
 	if len(dest) != 1 {
 		return ErrTypeMismatch
@@ -648,14 +842,85 @@ func (r *Reply) Scan(dest ...any) error {
 	return scanValue(r, dest[0], false, nil)
 }
 
+// ScanElements unpacks a RESP array reply strictly positionally into dest,
+// matching r.array[i] to dest[i] even when len(dest) == 1 and dest[0] is a
+// slice or map pointer (for example, unpacking a single-command EXEC reply).
+func (r *Reply) ScanElements(dest ...any) error {
+	switch r.t {
+	case ReplyError:
+		return RedisError(r.b)
+	case ReplyNil:
+		return ErrNil
+	case ReplyArray:
+		return r.scanElements(dest)
+	default:
+		return ErrTypeMismatch
+	}
+}
+
+func (r *Reply) scanElements(dest []any) error {
+	if len(dest) > len(r.array) {
+		return ErrTypeMismatch
+	}
+	var sp stringPacker
+	if len(dest) >= 2 {
+		strCount := 0
+		for i, dst := range dest {
+			var want bool
+			switch d := dst.(type) {
+			case *string:
+				want = d != nil
+			case *Optional[string]:
+				want = d != nil
+			}
+			if want {
+				elem := &r.array[i]
+				if elem.t == ReplyBulkString || elem.t == ReplySimpleString {
+					prev := sp.rem
+					sp.add(elem)
+					if sp.rem != prev {
+						strCount++
+					}
+				}
+			}
+		}
+		if strCount < 2 {
+			sp.rem = 0
+		}
+	}
+	for i, dst := range dest {
+		if err := scanValue(&r.array[i], dst, true, &sp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyBytesInto(dst *[]byte, b []byte) {
+	if len(b) == 0 {
+		if *dst == nil {
+			*dst = emptyBytes
+		} else {
+			*dst = (*dst)[:0]
+		}
+		return
+	}
+	if cap(*dst) >= len(b) {
+		*dst = (*dst)[:len(b)]
+		copy(*dst, b)
+	} else {
+		*dst = append([]byte(nil), b...)
+	}
+}
+
 func scanValue(r *Reply, dst any, allowNil bool, sp *stringPacker) error {
 	if dst == nil {
-		if r.t == typeError {
-			return RedisErr(r.b)
+		if r.t == ReplyError {
+			return RedisError(r.b)
 		}
 		return nil
 	}
-	isNil := allowNil && r.t == typeNil
+	isNil := allowNil && r.t == ReplyNil
 	switch d := dst.(type) {
 	case *string:
 		if d == nil {
@@ -665,7 +930,7 @@ func scanValue(r *Reply, dst any, allowNil bool, sp *stringPacker) error {
 			*d = ""
 			return nil
 		}
-		if sp != nil && sp.rem > 0 && (r.t == typeBString || r.t == typeSString) {
+		if sp != nil && sp.rem > 0 && (r.t == ReplyBulkString || r.t == ReplySimpleString) {
 			*d = sp.nextReply(r)
 			return nil
 		}
@@ -682,24 +947,11 @@ func scanValue(r *Reply, dst any, allowNil bool, sp *stringPacker) error {
 			*d = nil
 			return nil
 		}
-		b, err := r.Bytes()
+		b, err := r.RawBytes()
 		if err != nil {
 			return err
 		}
-		if len(b) == 0 {
-			if *d == nil {
-				*d = emptyBytes
-			} else {
-				*d = (*d)[:0]
-			}
-			return nil
-		}
-		if cap(*d) >= len(b) {
-			*d = (*d)[:len(b)]
-			copy(*d, b)
-		} else {
-			*d = append([]byte(nil), b...)
-		}
+		copyBytesInto(d, b)
 	case *int:
 		if d == nil {
 			return ErrInvalidArgType
@@ -765,6 +1017,105 @@ func scanValue(r *Reply, dst any, allowNil bool, sp *stringPacker) error {
 			return err
 		}
 		*d = v
+	case *Optional[string]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = Optional[string]{}
+			return nil
+		}
+		if sp != nil && sp.rem > 0 && (r.t == ReplyBulkString || r.t == ReplySimpleString) {
+			*d = Optional[string]{Value: sp.nextReply(r), Valid: true}
+			return nil
+		}
+		v, err := r.String()
+		if err != nil {
+			return err
+		}
+		*d = Optional[string]{Value: v, Valid: true}
+	case *Optional[[]byte]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			d.Valid = false
+			if d.Value != nil {
+				d.Value = d.Value[:0]
+			}
+			return nil
+		}
+		b, err := r.RawBytes()
+		if err != nil {
+			return err
+		}
+		copyBytesInto(&d.Value, b)
+		d.Valid = true
+	case *Optional[int]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = Optional[int]{}
+			return nil
+		}
+		v, err := r.Int()
+		if err != nil {
+			return err
+		}
+		*d = Optional[int]{Value: v, Valid: true}
+	case *Optional[int64]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = Optional[int64]{}
+			return nil
+		}
+		v, err := r.Int64()
+		if err != nil {
+			return err
+		}
+		*d = Optional[int64]{Value: v, Valid: true}
+	case *Optional[uint64]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = Optional[uint64]{}
+			return nil
+		}
+		v, err := r.Uint64()
+		if err != nil {
+			return err
+		}
+		*d = Optional[uint64]{Value: v, Valid: true}
+	case *Optional[float64]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = Optional[float64]{}
+			return nil
+		}
+		v, err := r.Float64()
+		if err != nil {
+			return err
+		}
+		*d = Optional[float64]{Value: v, Valid: true}
+	case *Optional[bool]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = Optional[bool]{}
+			return nil
+		}
+		v, err := r.Bool()
+		if err != nil {
+			return err
+		}
+		*d = Optional[bool]{Value: v, Valid: true}
 	case *[]string:
 		if d == nil {
 			return ErrInvalidArgType
@@ -786,7 +1137,7 @@ func scanValue(r *Reply, dst any, allowNil bool, sp *stringPacker) error {
 			*d = nil
 			return nil
 		}
-		bb, err := r.bytesSliceCopy()
+		bb, err := r.BytesSlice()
 		if err != nil {
 			return err
 		}
@@ -817,6 +1168,19 @@ func scanValue(r *Reply, dst any, allowNil bool, sp *stringPacker) error {
 			return err
 		}
 		*d = v
+	case *[]uint64:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = nil
+			return nil
+		}
+		v, err := r.Uint64s()
+		if err != nil {
+			return err
+		}
+		*d = v
 	case *[]float64:
 		if d == nil {
 			return ErrInvalidArgType
@@ -839,6 +1203,97 @@ func scanValue(r *Reply, dst any, allowNil bool, sp *stringPacker) error {
 			return nil
 		}
 		v, err := r.Bools()
+		if err != nil {
+			return err
+		}
+		*d = v
+	case *[]Optional[string]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = nil
+			return nil
+		}
+		v, err := r.optionalStrings()
+		if err != nil {
+			return err
+		}
+		*d = v
+	case *[]Optional[[]byte]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = nil
+			return nil
+		}
+		v, err := r.optionalBytesSlice()
+		if err != nil {
+			return err
+		}
+		*d = v
+	case *[]Optional[int]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = nil
+			return nil
+		}
+		v, err := parseOptionalSlice(r, (*Reply).Int)
+		if err != nil {
+			return err
+		}
+		*d = v
+	case *[]Optional[int64]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = nil
+			return nil
+		}
+		v, err := parseOptionalSlice(r, (*Reply).Int64)
+		if err != nil {
+			return err
+		}
+		*d = v
+	case *[]Optional[uint64]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = nil
+			return nil
+		}
+		v, err := parseOptionalSlice(r, (*Reply).Uint64)
+		if err != nil {
+			return err
+		}
+		*d = v
+	case *[]Optional[float64]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = nil
+			return nil
+		}
+		v, err := parseOptionalSlice(r, (*Reply).Float64)
+		if err != nil {
+			return err
+		}
+		*d = v
+	case *[]Optional[bool]:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = nil
+			return nil
+		}
+		v, err := parseOptionalSlice(r, (*Reply).Bool)
 		if err != nil {
 			return err
 		}
@@ -869,43 +1324,39 @@ func scanValue(r *Reply, dst any, allowNil bool, sp *stringPacker) error {
 			return err
 		}
 		*d = v
+	case *map[string]float64:
+		if d == nil {
+			return ErrInvalidArgType
+		}
+		if isNil {
+			*d = nil
+			return nil
+		}
+		v, err := r.Float64Map()
+		if err != nil {
+			return err
+		}
+		*d = v
 	default:
 		return ErrInvalidArgType
 	}
 	return nil
 }
 
-// Free resets Reply and put it back to memory pool.
-// A Reply must not be used, or freed again, after Free.
-func (r *Reply) Free() {
-	if r == nil {
-		return
-	}
-	r.release()
-	if r.p {
-		replyPool.Put(r)
-	}
-}
-
-// release is Reset for a reply the package keeps for reuse, which also
-// drops the array of r if it is larger than maxArrayPrealloc, so the reply
-// does not pin the memory of one huge reply.
+// release resets r for reuse, trimming oversized arrays so one large reply
+// does not pin memory on Conn.
 func (r *Reply) release() {
 	r.reset(true)
 }
 
-// reset clears r, dropping its array as Reset or release describe, and
-// returns the number of elements its arrays keep, nested ones included.
-// The elements leave r.array[:len] here, where a later reset cannot see
-// them, so their arrays are trimmed now.
+// reset clears r, dropping arrays as described by release, and returns the
+// number of elements retained across nested arrays.
 func (r *Reply) reset(trim bool) int {
 	prev := r.t
 	r.t = typeUnset
 	r.b = nil // never reuse it, it aliases the read buffer
 	r.i = 0
 	if len(r.array) < int(r.hide) && prev != typeUnset {
-		// a reply that is not an array was read since the last reset,
-		// which reset twice in a row, as the helpers do, leaves alone
 		r.unhide(len(r.array))
 	}
 	nested := 0
@@ -920,11 +1371,8 @@ func (r *Reply) reset(trim bool) int {
 	return cap(r.array) + nested
 }
 
-// unhide drops the nested arrays of the elements of r from n on, which the
-// reply read into r does not reuse, as reset no longer sees them: so a Reply
-// reused for many replies does not keep the arrays of each beyond maxNested.
-// The array of r has been reset, so they are within its capacity, which is
-// below hide if reading an array failed before it was filled.
+// unhide drops the nested arrays of elements from n on that are not reused by
+// the current array reply.
 func (r *Reply) unhide(n int) {
 	if h := min(int(r.hide), cap(r.array)); h > n {
 		hidden := r.array[n:h]

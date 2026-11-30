@@ -3,19 +3,21 @@ package redisgo
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"math"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func tstr(s string) string {
 	b := make([]byte, 0, 30+len(s))
 	b = append(b, '$')
 	b = strconv.AppendInt(b, int64(len(s)), 10)
-	b = append(b, CRLF...)
+	b = append(b, crlf...)
 	b = append(b, s...)
-	b = append(b, CRLF...)
+	b = append(b, crlf...)
 	return string(b)
 }
 
@@ -24,12 +26,11 @@ func tcmd(aa ...string) string {
 	b := make([]byte, 0, 30+len(s))
 	b = append(b, '*')
 	b = strconv.AppendInt(b, int64(len(aa)), 10)
-	b = append(b, CRLF...)
+	b = append(b, crlf...)
 	b = append(b, s...)
 	return string(b)
 }
 
-// encode encodes a command the way Conn.Send does and checks the size bound.
 func encode(t *testing.T, cmd string, args ...any) string {
 	t.Helper()
 	n, size, err := argsInfo(args)
@@ -46,13 +47,33 @@ func encode(t *testing.T, cmd string, args ...any) string {
 	return string(b)
 }
 
+func TestCommandTimeZeroAlloc(t *testing.T) {
+	ctx := context.Background()
+	ts := time.Date(2026, 11, 29, 2, 30, 0, 123456789, time.UTC)
+	c, err := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := c.Exec(ctx, "SET", "ts", ts); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("time.Time arg expect 0 allocs, got %v", allocs)
+	}
+}
+
 func TestCommand(t *testing.T) {
+	ts := time.Date(2026, 11, 29, 2, 30, 0, 0, time.UTC)
 	cases := []struct {
 		cmd  string
 		args []any
 		want string
 	}{
 		{"CMD", []any{"a0", []byte("a1"), uint(1)}, tcmd(tstr("CMD"), tstr("a0"), tstr("a1"), tstr("1"))},
+		{"CMD", []any{true, false}, tcmd(tstr("CMD"), tstr("1"), tstr("0"))},
+		{"CMD", []any{[]bool{true, false, true}}, tcmd(tstr("CMD"), tstr("1"), tstr("0"), tstr("1"))},
 		{"CMD", []any{[]string{"a0", "a1"}, uint(1)}, tcmd(tstr("CMD"), tstr("a0"), tstr("a1"), tstr("1"))},
 		{"CMD", []any{[]string{}}, tcmd(tstr("CMD"))},
 		{"CMD", []any{"", []byte(nil)}, tcmd(tstr("CMD"), tstr(""), tstr(""))},
@@ -64,14 +85,21 @@ func TestCommand(t *testing.T) {
 			tcmd(tstr("CMD"), tstr("0.1"), tstr("0.1"), tstr("-1.7976931348623157e+308"), tstr("5e-324"), tstr("-3.4028235e+38"))},
 		{"CMD", []any{[][]byte{[]byte("a"), nil, []byte("b")}}, tcmd(tstr("CMD"), tstr("a"), tstr(""), tstr("b"))},
 		{"CMD", []any{[]int{1, -2}}, tcmd(tstr("CMD"), tstr("1"), tstr("-2"))},
+		{"CMD", []any{[]int32{3, -4}}, tcmd(tstr("CMD"), tstr("3"), tstr("-4"))},
 		{"CMD", []any{[]int64{10, -20}}, tcmd(tstr("CMD"), tstr("10"), tstr("-20"))},
+		{"CMD", []any{[]uint32{5, 6}}, tcmd(tstr("CMD"), tstr("5"), tstr("6"))},
 		{"CMD", []any{[]uint64{10, 20}}, tcmd(tstr("CMD"), tstr("10"), tstr("20"))},
+		{"CMD", []any{[]float32{0.5, -1.5}}, tcmd(tstr("CMD"), tstr("0.5"), tstr("-1.5"))},
 		{"CMD", []any{[]float64{1.5, -2.5}}, tcmd(tstr("CMD"), tstr("1.5"), tstr("-2.5"))},
-		{"CMD", []any{[]any{"x", []any{1, []string{"y"}}}}, tcmd(tstr("CMD"), tstr("x"), tstr("1"), tstr("y"))},
+		{"CMD", []any{[]any{"x", []any{1, []string{"y"}, true}}}, tcmd(tstr("CMD"), tstr("x"), tstr("1"), tstr("y"), tstr("1"))},
 		{"CMD", []any{map[string]string{"f1": "v1"}}, tcmd(tstr("CMD"), tstr("f1"), tstr("v1"))},
 		{"CMD", []any{map[string][]byte{"f1": []byte("v1")}}, tcmd(tstr("CMD"), tstr("f1"), tstr("v1"))},
-		{"CMD", []any{map[string]any{"f1": int64(42)}}, tcmd(tstr("CMD"), tstr("f1"), tstr("42"))},
+		{"CMD", []any{map[string]int{"f1": 7}}, tcmd(tstr("CMD"), tstr("f1"), tstr("7"))},
+		{"CMD", []any{map[string]int64{"f1": 42}}, tcmd(tstr("CMD"), tstr("f1"), tstr("42"))},
+		{"CMD", []any{map[string]float64{"f1": 2.5}}, tcmd(tstr("CMD"), tstr("f1"), tstr("2.5"))},
+		{"CMD", []any{map[string]any{"f1": true}}, tcmd(tstr("CMD"), tstr("f1"), tstr("1"))},
 		{"CMD", []any{map[string]string{}}, tcmd(tstr("CMD"))},
+		{"SET", []any{"ts", ts}, tcmd(tstr("SET"), tstr("ts"), tstr("2026-11-29T02:30:00Z"))},
 	}
 	for _, c := range cases {
 		if got := encode(t, c.cmd, c.args...); got != c.want {
@@ -86,9 +114,9 @@ func TestCommandMapMultiKeys(t *testing.T) {
 		"b": []byte("bin"),
 		"i": 7,
 		"f": 2.5,
+		"t": true,
 	})
-	// Map order is unspecified; verify exact header count and all key-value pairs appear.
-	if !strings.HasPrefix(got, "*10\r\n$4\r\nHSET\r\n$1\r\nk\r\n") {
+	if !strings.HasPrefix(got, "*12\r\n$4\r\nHSET\r\n$1\r\nk\r\n") {
 		t.Fatalf("unexpected HSET header: %q", got)
 	}
 	for _, pair := range []string{
@@ -96,6 +124,7 @@ func TestCommandMapMultiKeys(t *testing.T) {
 		tstr("b") + tstr("bin"),
 		tstr("i") + tstr("7"),
 		tstr("f") + tstr("2.5"),
+		tstr("t") + tstr("1"),
 	} {
 		if !strings.Contains(got, pair) {
 			t.Fatalf("missing pair %q in %q", pair, got)
@@ -111,10 +140,9 @@ func TestCommandInvalidArg(t *testing.T) {
 		deep = []any{deep}
 	}
 	for _, a := range []any{
-		true, nil, 1i, struct{}{}, []struct{}{}, &struct{}{},
+		nil, 1i, struct{}{}, []struct{}{}, &struct{}{},
 		map[string][]int{"k": {1}},
 		map[string]any{"k": []int{1}},
-		map[string]any{"k": true},
 		cyc,
 		deep,
 	} {
@@ -125,29 +153,33 @@ func TestCommandInvalidArg(t *testing.T) {
 }
 
 func TestSendInvalidArgKeepsConn(t *testing.T) {
+	ctx := context.Background()
 	c := newTestConn("+PONG\r\n", 0)
-	if err := c.Send("SET", "k", true); err != ErrInvalidArgType {
+	if err := c.Send(ctx, "SET", "k", struct{}{}); err != ErrInvalidArgType {
 		t.Fatal(err)
 	}
 	if c.Err() != nil || c.pd != 0 || c.bw.Buffered() != 0 {
 		t.Fatalf("conn poisoned: err=%v pd=%d buffered=%d", c.Err(), c.pd, c.bw.Buffered())
 	}
-	if b, err := c.DoBytes("PING"); err != nil || string(b) != "PONG" {
+	if b, err := c.Bytes(ctx, "PING"); err != nil || string(b) != "PONG" {
 		t.Fatal(b, err)
 	}
 }
 
-// TestSendLargeCommand exercises the slow path through the scratch buffer.
 func TestSendLargeCommand(t *testing.T) {
+	ctx := context.Background()
 	sink := new(bytes.Buffer)
 	fc := &chunkConn{data: []byte("+OK\r\n"), FakeConn: FakeConn{}}
-	c := NewConn(fc, WithWriteBuffer(256), WithReadTimeout(0), WithWriteTimeout(0))
-	c.bw.Reset(sink)
-	val := strings.Repeat("v", 1<<20)
-	if err := c.Send("SET", "k", val); err != nil {
+	c, err := NewConn(fc, WithWriteBuffer(256), WithReadTimeout(0), WithWriteTimeout(0))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Flush(); err != nil {
+	c.bw.Reset(sink)
+	val := strings.Repeat("v", 1<<20)
+	if err := c.Send(ctx, "SET", "k", val); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if sink.String() != tcmd(tstr("SET"), tstr("k"), tstr(val)) {
@@ -157,10 +189,10 @@ func TestSendLargeCommand(t *testing.T) {
 		t.Fatalf("scratch buffer of %d bytes kept alive", cap(c.cmd))
 	}
 	sink.Reset()
-	if err := c.Send("SET", "k", strings.Repeat("v", 300)); err != nil {
+	if err := c.Send(ctx, "SET", "k", strings.Repeat("v", 300)); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Flush(); err != nil {
+	if err := c.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if cap(c.cmd) == 0 || cap(c.cmd) > maxCmdBuf {
@@ -175,22 +207,29 @@ func TestWriteCommandMatchesAppendCommand(t *testing.T) {
 		cmd  string
 		args []any
 	}{
-		{"scalars", "CMD", []any{"", "abc", []byte("def"), []byte(nil),
+		{"scalars", "CMD", []any{"", "abc", []byte("def"), []byte(nil), true, false,
 			int8(-8), int16(-16), int32(-32), int64(math.MinInt64), math.MaxInt,
 			uint8(8), uint16(16), uint32(32), uint64(math.MaxUint64), uint(math.MaxUint),
 			float32(0.1), -math.MaxFloat64, math.SmallestNonzeroFloat64}},
 		{"slices", "CMD", []any{
 			[]string{"s1", "", "s2"},
 			[][]byte{[]byte("b1"), nil, []byte("b2")},
+			[]bool{true, false},
 			[]int{-1, 0, 1},
+			[]int32{-3, 3},
 			[]int64{math.MinInt64, math.MaxInt64},
+			[]uint32{0, 7},
 			[]uint64{0, math.MaxUint64},
+			[]float32{0.5, -0.5},
 			[]float64{1.5, -2.5},
 			[]any{"nested", []any{int32(7), []string{"deep"}}},
 		}},
 		{"maps_single", "HSET", []any{"k",
 			map[string]string{"f1": "v1"},
 			map[string][]byte{"f2": []byte("v2")},
+			map[string]int{"f2a": 10},
+			map[string]int64{"f2b": -20},
+			map[string]float64{"f2c": 3.5},
 			map[string]any{"f3": int8(-1)},
 			map[string]any{"f4": int16(-2)},
 			map[string]any{"f5": int32(-3)},
@@ -204,6 +243,7 @@ func TestWriteCommandMatchesAppendCommand(t *testing.T) {
 			map[string]any{"f13": float64(2.5)},
 			map[string]any{"f14": []byte("bytes")},
 			map[string]any{"f15": "str"},
+			map[string]any{"f16": true},
 		}},
 		{"large", "SET", []any{"k", big}},
 	}
@@ -246,11 +286,14 @@ func TestBulkSizeBoundaries(t *testing.T) {
 }
 
 func TestSendStreamingAndFlushNoAlloc(t *testing.T) {
-	// 128KB SET streams directly through bw with 0 allocs and keeps c.cmd nil.
+	ctx := context.Background()
 	big := strings.Repeat("b", 128<<10)
-	c := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
+	c, err := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
+	if err != nil {
+		t.Fatal(err)
+	}
 	allocs := testing.AllocsPerRun(50, func() {
-		if err := c.DoNoReply("SET", "k", big); err != nil {
+		if err := c.Exec(ctx, "SET", "k", big); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -261,43 +304,40 @@ func TestSendStreamingAndFlushNoAlloc(t *testing.T) {
 		t.Fatalf("128KB SET should not allocate c.cmd, got cap=%d", cap(c.cmd))
 	}
 
-	// 50-int SADD fits in default 2KB write buffer with tight argsInfo (no c.cmd).
 	ints := make([]int64, 50)
 	for i := range ints {
 		ints[i] = int64(i + 1000)
 	}
-	cInts := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
-	if err := cInts.DoNoReply("SADD", "k", ints); err != nil {
+	cInts, _ := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
+	if err := cInts.Exec(ctx, "SADD", "k", ints); err != nil {
 		t.Fatal(err)
 	}
 	if cap(cInts.cmd) != 0 {
 		t.Fatalf("50-int SADD should fit in default wbuf without c.cmd, got cap=%d", cap(cInts.cmd))
 	}
 
-	// Pipelining >2KB flushes bw instead of allocating c.cmd.
-	cPipe := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
+	cPipe, _ := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
 	allocs = testing.AllocsPerRun(50, func() {
-		for range 200 {
-			if err := cPipe.Send("SET", "key", "value"); err != nil {
-				t.Fatal(err)
-			}
+		pipe, err := cPipe.Pipeline(ctx)
+		if err != nil {
+			t.Fatal(err)
 		}
 		for range 200 {
-			if err := cPipe.RecvNoReply(); err != nil {
-				t.Fatal(err)
-			}
+			pipe.Send("SET", "key", "value")
+		}
+		if err := pipe.Skip(200); err != nil {
+			t.Fatal(err)
 		}
 	})
 	if allocs != 0 {
-		t.Fatalf("200-cmd pipeline send/recv: expect 0 allocs, got %v", allocs)
+		t.Fatalf("200-cmd pipeline send/skip: expect 0 allocs, got %v", allocs)
 	}
 	if cap(cPipe.cmd) != 0 {
 		t.Fatalf("pipelining small commands should not allocate c.cmd, got cap=%d", cap(cPipe.cmd))
 	}
 
-	// Write error during streaming fails and closes conn cleanly.
-	cf := NewConn(&failConn{}, WithReadTimeout(0), WithWriteTimeout(0))
-	if err := cf.Send("SET", "k", big); err == nil || cf.Err() != err || !cf.closed {
+	cf, _ := NewConn(&failConn{}, WithReadTimeout(0), WithWriteTimeout(0))
+	if err := cf.Send(ctx, "SET", "k", big); err == nil || cf.Err() != err || !cf.closed {
 		t.Fatalf("expected fatal write error on streaming fail, err=%v cerr=%v closed=%v", err, cf.Err(), cf.closed)
 	}
 }
@@ -314,6 +354,7 @@ func (c *captureWriteConn) Write(b []byte) (int, error) {
 }
 
 func TestSendLargeCommandWriteCalls(t *testing.T) {
+	ctx := context.Background()
 	val128K := strings.Repeat("a", 128<<10)
 	val1M := strings.Repeat("b", 1<<20)
 	ints4000 := make([]int, 4000)
@@ -340,18 +381,21 @@ func TestSendLargeCommandWriteCalls(t *testing.T) {
 
 	for _, tc := range cases {
 		wc := &captureWriteConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
-		c := NewConn(wc, WithWriteBuffer(tc.wbuf), WithReadTimeout(0), WithWriteTimeout(0))
+		c, err := NewConn(wc, WithWriteBuffer(tc.wbuf), WithReadTimeout(0), WithWriteTimeout(0))
+		if err != nil {
+			t.Fatal(err)
+		}
 		var want bytes.Buffer
 		if tc.preSend {
-			if err := c.Send("PING"); err != nil {
+			if err := c.Send(ctx, "PING"); err != nil {
 				t.Fatalf("%s: preSend: %v", tc.name, err)
 			}
 			want.Write(appendCommand(nil, "PING", 0, nil))
 		}
-		if err := c.Send(tc.cmd, tc.args...); err != nil {
+		if err := c.Send(ctx, tc.cmd, tc.args...); err != nil {
 			t.Fatalf("%s: Send: %v", tc.name, err)
 		}
-		if err := c.Flush(); err != nil {
+		if err := c.Flush(ctx); err != nil {
 			t.Fatalf("%s: Flush: %v", tc.name, err)
 		}
 		n, _, err := argsInfo(tc.args)
@@ -374,7 +418,7 @@ func TestSendLargeCommandWriteCalls(t *testing.T) {
 func BenchmarkCommand(b *testing.B) {
 	b.ReportAllocs()
 	buf := make([]byte, 0, 1024)
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		cmd := "GET"
 		a1 := "key"
 		a2 := 1

@@ -11,24 +11,29 @@ import (
 )
 
 func benchConn(reply string) *Conn {
-	return NewConn(&FakeConn{reply: []byte(reply)}, WithReadTimeout(0), WithWriteTimeout(0))
+	c, err := NewConn(&FakeConn{reply: []byte(reply)}, WithReadTimeout(0), WithWriteTimeout(0))
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
+func benchClient(reply string) *Client {
+	cli, err := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+		return benchConn(reply), nil
+	}))
+	if err != nil {
+		panic(err)
+	}
+	return cli
 }
 
 func BenchmarkDoNoReply(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn("+OK\r\n")
+	ctx := context.Background()
 	for b.Loop() {
-		if err := c.DoNoReply("SET", "key", "value"); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkDoInteger(b *testing.B) {
-	b.ReportAllocs()
-	c := benchConn(":12345\r\n")
-	for b.Loop() {
-		if _, err := c.DoInteger("INCR", "key"); err != nil {
+		if err := c.Exec(ctx, "SET", "key", "value"); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -39,9 +44,39 @@ var value100 = strings.Repeat("v", 100)
 func BenchmarkDoBytes(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn(tstr(value100))
+	ctx := context.Background()
 	for b.Loop() {
-		if _, err := c.DoBytes("GET", "key"); err != nil {
+		if _, err := c.Bytes(ctx, "GET", "key"); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkAppendBytes(b *testing.B) {
+	b.ReportAllocs()
+	c := benchConn(tstr(value100))
+	ctx := context.Background()
+	dst := make([]byte, 0, 128)
+	for b.Loop() {
+		var err error
+		if dst, err = c.AppendBytes(ctx, dst[:0], "GET", "key"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkWithReplyRawBytes(b *testing.B) {
+	b.ReportAllocs()
+	c := benchConn(tstr(value100))
+	ctx := context.Background()
+	for b.Loop() {
+		var n int
+		if err := c.WithReply(ctx, Cmd("GET", "key"), func(r *Reply) error {
+			raw, err := r.RawBytes()
+			n = len(raw)
+			return err
+		}); err != nil || n != 100 {
+			b.Fatal(n, err)
 		}
 	}
 }
@@ -49,22 +84,11 @@ func BenchmarkDoBytes(b *testing.B) {
 func BenchmarkDoString(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn(tstr(value100))
+	ctx := context.Background()
 	for b.Loop() {
-		if _, err := c.DoString("GET", "key"); err != nil {
+		if _, err := c.String(ctx, "GET", "key"); err != nil {
 			b.Fatal(err)
 		}
-	}
-}
-
-func BenchmarkDoFree(b *testing.B) {
-	b.ReportAllocs()
-	c := benchConn(tstr(value100))
-	for b.Loop() {
-		r, err := c.Do("GET", "key")
-		if err != nil {
-			b.Fatal(err)
-		}
-		r.Free()
 	}
 }
 
@@ -79,8 +103,9 @@ func mgetReply(n int) string {
 func BenchmarkDoBytesSlice(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn(mgetReply(10))
+	ctx := context.Background()
 	for b.Loop() {
-		if _, err := c.DoBytesSlice("MGET", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"); err != nil {
+		if _, err := c.BytesSlice(ctx, "MGET", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -89,43 +114,26 @@ func BenchmarkDoBytesSlice(b *testing.B) {
 func BenchmarkRecvArray100(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn(mgetReply(100))
-	var r Reply
-	for b.Loop() {
-		if err := c.Send("MGET", "k"); err != nil {
-			b.Fatal(err)
-		}
-		if err := c.Recv(&r); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkPoolGetDoClose(b *testing.B) {
-	b.ReportAllocs()
-	p := NewPool(func(ctx context.Context) (*Conn, error) {
-		return benchConn("+OK\r\n"), nil
-	})
 	ctx := context.Background()
 	for b.Loop() {
-		c, err := p.Get(ctx)
-		if err != nil {
+		if err := c.Send(ctx, "MGET", "k"); err != nil {
 			b.Fatal(err)
 		}
-		if err := c.DoNoReply("SET", "key", "value"); err != nil {
+		if err := c.RecvReply(ctx, func(r *Reply) error {
+			_, err := r.Array()
+			return err
+		}); err != nil {
 			b.Fatal(err)
 		}
-		c.Close()
 	}
 }
 
 func BenchmarkPoolDoNoReply(b *testing.B) {
 	b.ReportAllocs()
-	p := NewPool(func(ctx context.Context) (*Conn, error) {
-		return benchConn("+OK\r\n"), nil
-	})
+	cli := benchClient("+OK\r\n")
 	ctx := context.Background()
 	for b.Loop() {
-		if err := p.DoNoReply(ctx, "SET", "key", "value"); err != nil {
+		if err := cli.Exec(ctx, "SET", "key", "value"); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -134,8 +142,9 @@ func BenchmarkPoolDoNoReply(b *testing.B) {
 func BenchmarkDoOK(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn("+OK\r\n")
+	ctx := context.Background()
 	for b.Loop() {
-		if _, err := c.DoOK("SET", "key", "value", "NX"); err != nil {
+		if _, err := c.OK(ctx, "SET", "key", "value", "NX"); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -144,8 +153,9 @@ func BenchmarkDoOK(b *testing.B) {
 func BenchmarkDoInt64(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn("$5\r\n12345\r\n")
+	ctx := context.Background()
 	for b.Loop() {
-		if _, err := c.DoInt64("GET", "counter"); err != nil {
+		if _, err := c.Int64(ctx, "GET", "counter"); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -154,8 +164,9 @@ func BenchmarkDoInt64(b *testing.B) {
 func BenchmarkDoFloat64(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn("$6\r\n123.45\r\n")
+	ctx := context.Background()
 	for b.Loop() {
-		if _, err := c.DoFloat64("ZSCORE", "z", "m"); err != nil {
+		if _, err := c.Float64(ctx, "ZSCORE", "z", "m"); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -164,8 +175,9 @@ func BenchmarkDoFloat64(b *testing.B) {
 func BenchmarkDoBool(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn(":1\r\n")
+	ctx := context.Background()
 	for b.Loop() {
-		if _, err := c.DoBool("EXISTS", "key"); err != nil {
+		if _, err := c.Bool(ctx, "EXISTS", "key"); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -174,8 +186,9 @@ func BenchmarkDoBool(b *testing.B) {
 func BenchmarkDoStrings(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn(mgetReply(10))
+	ctx := context.Background()
 	for b.Loop() {
-		if _, err := c.DoStrings("MGET", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"); err != nil {
+		if _, err := c.Strings(ctx, "MGET", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -184,21 +197,9 @@ func BenchmarkDoStrings(b *testing.B) {
 func BenchmarkDoStringMap(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn(mgetReply(20))
+	ctx := context.Background()
 	for b.Loop() {
-		if _, err := c.DoStringMap("HGETALL", "hash"); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkRecvInt64(b *testing.B) {
-	b.ReportAllocs()
-	c := benchConn("$5\r\n12345\r\n")
-	for b.Loop() {
-		if err := c.Send("GET", "counter"); err != nil {
-			b.Fatal(err)
-		}
-		if _, err := c.RecvInt64(); err != nil {
+		if _, err := c.StringMap(ctx, "HGETALL", "hash"); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -206,13 +207,11 @@ func BenchmarkRecvInt64(b *testing.B) {
 
 func BenchmarkPoolWithConn(b *testing.B) {
 	b.ReportAllocs()
-	p := NewPool(func(ctx context.Context) (*Conn, error) {
-		return benchConn("+OK\r\n"), nil
-	})
+	cli := benchClient("+OK\r\n")
 	ctx := context.Background()
 	for b.Loop() {
-		err := p.WithConn(ctx, func(c *Conn) error {
-			return c.DoNoReply("SET", "key", "value")
+		err := cli.WithConn(ctx, func(c *Conn) error {
+			return c.Exec(ctx, "SET", "key", "value")
 		})
 		if err != nil {
 			b.Fatal(err)
@@ -222,16 +221,14 @@ func BenchmarkPoolWithConn(b *testing.B) {
 
 func BenchmarkPoolPipeline(b *testing.B) {
 	b.ReportAllocs()
-	p := NewPool(func(ctx context.Context) (*Conn, error) {
-		return benchConn("+OK\r\n:1\r\n$3\r\n100\r\n"), nil
-	})
+	cli := benchClient("+OK\r\n:1\r\n$3\r\n100\r\n")
 	ctx := context.Background()
 	for b.Loop() {
-		err := p.Pipeline(ctx, func(pipe *Pipeline) error {
+		err := cli.Pipeline(ctx, func(pipe *Pipeline) error {
 			pipe.Send("SET", "k", "v")
 			pipe.Send("INCR", "n")
 			pipe.Send("GET", "n")
-			if err := pipe.RecvNoReply(); err != nil {
+			if err := pipe.Skip(1); err != nil {
 				return err
 			}
 			if _, err := pipe.RecvInt64(); err != nil {
@@ -248,15 +245,32 @@ func BenchmarkPoolPipeline(b *testing.B) {
 	}
 }
 
-func BenchmarkScriptDoInt64(b *testing.B) {
+func BenchmarkClientTx(b *testing.B) {
 	b.ReportAllocs()
-	p := NewPool(func(ctx context.Context) (*Conn, error) {
-		return benchConn(":42\r\n"), nil
-	})
-	sc := NewScript(1, "return redis.call('INCR', KEYS[1])")
+	cli := benchClient("+OK\r\n+QUEUED\r\n+QUEUED\r\n" + tcmd(":950\r\n", ":1050\r\n"))
 	ctx := context.Background()
 	for b.Loop() {
-		if _, err := sc.DoInt64(ctx, p, "counter"); err != nil {
+		var balA, balB int64
+		err := cli.Tx(ctx, func(tx *Tx) error {
+			tx.Send("DECRBY", "a", 50)
+			tx.Send("INCRBY", "b", 50)
+			return tx.ExecScan(&balA, &balB)
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkScriptDoInt64(b *testing.B) {
+	b.ReportAllocs()
+	cli := benchClient(":42\r\n")
+	sc := NewScript("return redis.call('INCR', KEYS[1])")
+	keys := []string{"counter"}
+	ctx := context.Background()
+	for b.Loop() {
+		var n int64
+		if err := cli.Scan(ctx, sc.Cmd(keys), &n); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -269,8 +283,9 @@ func BenchmarkDoStringsLarge(b *testing.B) {
 		keys[i] = tstr("session:01234567-89ab-cdef-0123-456789ab" + strconv.Itoa(1000+i))
 	}
 	c := benchConn(tcmd(keys...))
+	ctx := context.Background()
 	for b.Loop() {
-		if _, err := c.DoStrings("SMEMBERS", "sessions"); err != nil {
+		if _, err := c.Strings(ctx, "SMEMBERS", "sessions"); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -284,8 +299,9 @@ func BenchmarkDoStringMapLarge(b *testing.B) {
 		pairs[2*i+1] = tstr("field_value_payload_data_long_" + strconv.Itoa(1000+i))
 	}
 	c := benchConn(tcmd(pairs...))
+	ctx := context.Background()
 	for b.Loop() {
-		if _, err := c.DoStringMap("HGETALL", "hash"); err != nil {
+		if _, err := c.StringMap(ctx, "HGETALL", "hash"); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -295,8 +311,9 @@ func BenchmarkSendLarge128KB(b *testing.B) {
 	b.ReportAllocs()
 	val := strings.Repeat("b", 128<<10)
 	c := benchConn("+OK\r\n")
+	ctx := context.Background()
 	for b.Loop() {
-		if err := c.DoNoReply("SET", "bigkey", val); err != nil {
+		if err := c.Exec(ctx, "SET", "bigkey", val); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -313,12 +330,10 @@ func BenchmarkPoolScan(b *testing.B) {
 		tcmd(tstr("3003"), tcmd(keys[10:20]...)) +
 		tcmd(tstr("4004"), "*0\r\n") +
 		tcmd(tstr("0"), tcmd(keys[20:30]...))
-	p := NewPool(func(ctx context.Context) (*Conn, error) {
-		return benchConn(scanResp), nil
-	})
+	cli := benchClient(scanResp)
 	ctx := context.Background()
 	for b.Loop() {
-		for _, err := range p.Scan(ctx, "MATCH", "session:*", "COUNT", 10) {
+		for _, err := range cli.ScanKeys(ctx, WithMatch("session:*"), WithCount(10)) {
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -326,16 +341,16 @@ func BenchmarkPoolScan(b *testing.B) {
 	}
 }
 
-func BenchmarkReplyScanStrings(b *testing.B) {
+func BenchmarkClientScan(b *testing.B) {
 	b.ReportAllocs()
-	c := benchConn(tcmd(tstr("alice"), tstr("alice@example.com"), tstr("admin"), tstr("us-west"), tstr("active")))
-	var r Reply
-	if err := c.Recv(&r); err != nil {
-		b.Fatal(err)
-	}
+	cli := benchClient(tcmd(":42\r\n", tstr("12.5"), ":1\r\n", tstr("token")))
+	ctx := context.Background()
+	raw := make([]byte, 0, 16)
 	for b.Loop() {
-		var s1, s2, s3, s4, s5 string
-		if err := r.Scan(&s1, &s2, &s3, &s4, &s5); err != nil {
+		var n int64
+		var f float64
+		var ok bool
+		if err := cli.Scan(ctx, Cmd("HMGET", "k", "n", "f", "ok", "tok"), &n, &f, &ok, &raw); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -344,15 +359,13 @@ func BenchmarkReplyScanStrings(b *testing.B) {
 func BenchmarkRecvScan(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn(tcmd(":42\r\n", tstr("12.5"), ":1\r\n", tstr("token")))
+	ctx := context.Background()
 	raw := make([]byte, 0, 16)
 	for b.Loop() {
 		var n int64
 		var f float64
 		var ok bool
-		if err := c.Send("HMGET", "k", "n", "f", "ok", "tok"); err != nil {
-			b.Fatal(err)
-		}
-		if err := c.RecvScan(&n, &f, &ok, &raw); err != nil {
+		if err := c.Scan(ctx, Cmd("HMGET", "k", "n", "f", "ok", "tok"), &n, &f, &ok, &raw); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -361,12 +374,10 @@ func BenchmarkRecvScan(b *testing.B) {
 func BenchmarkRecvScanStrings(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn(tcmd(tstr("alice"), tstr("alice@example.com"), tstr("admin"), tstr("us-west"), tstr("active")))
+	ctx := context.Background()
 	for b.Loop() {
 		var s1, s2, s3, s4, s5 string
-		if err := c.Send("HMGET", "user:1", "name", "email", "role", "region", "status"); err != nil {
-			b.Fatal(err)
-		}
-		if err := c.RecvScan(&s1, &s2, &s3, &s4, &s5); err != nil {
+		if err := c.Scan(ctx, Cmd("HMGET", "user:1", "name", "email", "role", "region", "status"), &s1, &s2, &s3, &s4, &s5); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -374,18 +385,16 @@ func BenchmarkRecvScanStrings(b *testing.B) {
 
 func BenchmarkPoolPipelineRecvScan(b *testing.B) {
 	b.ReportAllocs()
-	p := NewPool(func(ctx context.Context) (*Conn, error) {
-		return benchConn("+OK\r\n" + tcmd(":42\r\n", tstr("12.5"), ":1\r\n")), nil
-	})
+	cli := benchClient("+OK\r\n" + tcmd(":42\r\n", tstr("12.5"), ":1\r\n"))
 	ctx := context.Background()
 	for b.Loop() {
 		var n int64
 		var f float64
 		var ok bool
-		err := p.Pipeline(ctx, func(pipe *Pipeline) error {
+		err := cli.Pipeline(ctx, func(pipe *Pipeline) error {
 			pipe.Send("SET", "k", "v")
 			pipe.Send("HMGET", "h", "n", "f", "ok")
-			if err := pipe.RecvNoReply(); err != nil {
+			if err := pipe.Skip(1); err != nil {
 				return err
 			}
 			return pipe.RecvScan(&n, &f, &ok)
@@ -400,12 +409,30 @@ func BenchmarkNewConn(b *testing.B) {
 	b.ReportAllocs()
 	fc := &FakeConn{}
 	for b.Loop() {
-		_ = NewConn(fc)
+		_, _ = NewConn(fc)
 	}
 }
 
-// serveOK runs a fake server on loopback that answers every command with
-// +OK, so benchmarks pay for real deadlines and syscalls.
+func BenchmarkCmdSetRedisgo(b *testing.B) {
+	b.ReportAllocs()
+	c := benchConn("+OK\r\n")
+	ctx := context.Background()
+	for i := 0; b.Loop(); i++ {
+		if err := c.Send(ctx, "SET", "key", "value", "EX", i); err != nil {
+			b.Fatal(err)
+		}
+		if err := c.Flush(ctx); err != nil {
+			b.Fatal(err)
+		}
+		if err := c.RecvReply(ctx, func(r *Reply) error {
+			_, err := r.RawBytes()
+			return err
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func serveOK(b *testing.B) net.Conn {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -425,7 +452,7 @@ func serveOK(b *testing.B) net.Conn {
 			if err != nil {
 				return
 			}
-			if line[0] == '*' { // one reply per command
+			if line[0] == '*' {
 				w.WriteString("+OK\r\n")
 			}
 			if r.Buffered() == 0 {
@@ -437,29 +464,30 @@ func serveOK(b *testing.B) net.Conn {
 	}()
 	nc, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
-		b.Fatal(err)
+		b.Skip(err)
 	}
 	b.Cleanup(func() { nc.Close() })
 	return nc
 }
 
-// BenchmarkPipelineTCP sends 64 commands and then receives 64 replies over a
-// loopback socket with timeouts enabled.
 func BenchmarkPipelineTCP(b *testing.B) {
 	b.ReportAllocs()
-	c := NewConn(serveOK(b), WithReadTimeout(time.Second), WithWriteTimeout(time.Second))
-	var r Reply
+	c, err := NewConn(serveOK(b), WithReadTimeout(time.Second), WithWriteTimeout(time.Second))
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
 	const depth = 64
 	for b.Loop() {
-		for range depth {
-			if err := c.Send("SET", "key", "value"); err != nil {
-				b.Fatal(err)
-			}
+		pipe, err := c.Pipeline(ctx)
+		if err != nil {
+			b.Fatal(err)
 		}
 		for range depth {
-			if err := c.Recv(&r); err != nil {
-				b.Fatal(err)
-			}
+			pipe.Send("SET", "key", "value")
+		}
+		if err := pipe.Skip(depth); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

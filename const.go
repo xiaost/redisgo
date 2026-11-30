@@ -1,8 +1,7 @@
 package redisgo
 
 const (
-	CR = '\r'
-	LF = '\n'
-
-	CRLF = "\r\n"
+	cr   = '\r'
+	lf   = '\n'
+	crlf = "\r\n"
 )
