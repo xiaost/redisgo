@@ -3,6 +3,8 @@ package benchmarks
 import (
 	"context"
 	"errors"
+	"flag"
+	"net"
 	"os"
 	"runtime"
 	"strconv"
@@ -15,6 +17,34 @@ import (
 	"github.com/redis/rueidis"
 	"github.com/xiaost/redisgo"
 )
+
+const defaultBallastMB = 100
+
+// gcBallast holds a pointer-free allocation during benchmark runs so every
+// client faces the same Go GC target (~200 MiB under default GOGC=100),
+// matching a realistic service heap and preventing clients with large
+// pre-allocated buffers from gaining an incidental GC-frequency advantage over
+// lightweight clients. Set BENCH_BALLAST_MB=0 to disable.
+var gcBallast []byte
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	if f := flag.Lookup("test.bench"); f != nil && f.Value.String() != "" {
+		mb := defaultBallastMB
+		if v := os.Getenv("BENCH_BALLAST_MB"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				mb = n
+			}
+		}
+		if mb > 0 {
+			gcBallast = make([]byte, mb<<20)
+			runtime.GC()
+		}
+	}
+	code := m.Run()
+	runtime.KeepAlive(gcBallast)
+	os.Exit(code)
+}
 
 type hmgetUser struct {
 	Name   string  `redis:"name"`
@@ -85,7 +115,7 @@ func TestMockConnZeroAlloc(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newMockConn()
+			c := newMockConn(&connCounters{})
 			defer c.Close()
 			if tc.resp3 {
 				if _, err := c.Write(hello3); err != nil {
@@ -106,7 +136,7 @@ func TestMockConnZeroAlloc(t *testing.T) {
 		})
 	}
 
-	c := newMockConn()
+	c := newMockConn(&connCounters{})
 	defer c.Close()
 	future := time.Now().Add(time.Hour)
 	allocs := testing.AllocsPerRun(100, func() {
@@ -140,7 +170,7 @@ func TestAllClientsCompatibility(t *testing.T) {
 	ctx := context.Background()
 
 	// redisgo
-	rg := openRedisgo(t)
+	rg, rgIO := openRedisgo(t)
 	if err := rg.Exec(ctx, "SET", keySet, "value", "EX", 60); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +215,7 @@ func TestAllClientsCompatibility(t *testing.T) {
 	}
 
 	// redigo
-	rp := openRedigo(t)
+	rp, rpIO := openRedigo(t)
 	rc := rp.Get()
 	if _, err := rc.Do("SET", keySet, "value", "EX", 60); err != nil {
 		t.Fatalf("redigo SET: %v", err)
@@ -235,7 +265,7 @@ func TestAllClientsCompatibility(t *testing.T) {
 	rc.Close()
 
 	// go-redis
-	gr := openGoRedis(t)
+	gr, grIO := openGoRedis(t)
 	if err := gr.Set(ctx, keySet, "value", 60*time.Second).Err(); err != nil {
 		t.Fatalf("go-redis SET: %v", err)
 	}
@@ -276,7 +306,7 @@ func TestAllClientsCompatibility(t *testing.T) {
 	}
 
 	// rueidis
-	ru := openRueidis(t)
+	ru, ruIO := openRueidis(t)
 	if err := ru.Do(ctx, ru.B().Set().Key(keySet).Value("value").ExSeconds(60).Build()).Error(); err != nil {
 		t.Fatalf("rueidis SET: %v", err)
 	}
@@ -337,6 +367,28 @@ func TestAllClientsCompatibility(t *testing.T) {
 	if ints, err := resps[3].AsIntSlice(); err != nil || len(ints) != 2 || ints[0] <= 0 || ints[1] <= 0 {
 		t.Fatalf("rueidis Tx: %v err=%v", ints, err)
 	}
+	for name, tr := range map[string]*ioTracker{"redisgo": rgIO, "redigo": rpIO, "go-redis": grIO, "rueidis": ruIO} {
+		r, w := tr.totals()
+		if r == 0 || w == 0 {
+			t.Fatalf("%s ioTracker recorded reads=%d writes=%d, want >0", name, r, w)
+		}
+	}
+}
+
+func TestMockTCPServerCompatibility(t *testing.T) {
+	srv, err := startMockTCPServer()
+	if err != nil {
+		t.Skip("loopback TCP listen unavailable:", err)
+	}
+	nc, err := net.Dial("tcp", srv.addr())
+	if err != nil {
+		srv.close()
+		t.Skip("loopback TCP connect unavailable:", err)
+	}
+	nc.Close()
+	srv.close()
+	t.Setenv("MOCK_TCP", "1")
+	TestAllClientsCompatibility(t)
 }
 
 // 1. Pooled SET key value EX 60
@@ -344,20 +396,22 @@ func BenchmarkSet(b *testing.B) {
 	ctx := context.Background()
 
 	b.Run("redisgo", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		if err := cli.Exec(ctx, "SET", keySet, "value", "EX", 60); err != nil {
 			b.Fatal(err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			if err := cli.Exec(ctx, "SET", keySet, "value", "EX", 60); err != nil {
 				b.Fatal(err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redigo", func(b *testing.B) {
-		pool := openRedigo(b)
+		pool, tr := openRedigo(b)
 		{
 			c := pool.Get()
 			_, err := c.Do("SET", keySet, "value", "EX", 60)
@@ -366,6 +420,7 @@ func BenchmarkSet(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			c := pool.Get()
@@ -375,32 +430,37 @@ func BenchmarkSet(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("go-redis", func(b *testing.B) {
-		cli := openGoRedis(b)
+		cli, tr := openGoRedis(b)
 		if err := cli.Set(ctx, keySet, "value", 60*time.Second).Err(); err != nil {
 			b.Fatal(err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			if err := cli.Set(ctx, keySet, "value", 60*time.Second).Err(); err != nil {
 				b.Fatal(err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("rueidis", func(b *testing.B) {
-		cli := openRueidis(b)
+		cli, tr := openRueidis(b)
 		if err := cli.Do(ctx, cli.B().Set().Key(keySet).Value("value").ExSeconds(60).Build()).Error(); err != nil {
 			b.Fatal(err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			if err := cli.Do(ctx, cli.B().Set().Key(keySet).Value("value").ExSeconds(60).Build()).Error(); err != nil {
 				b.Fatal(err)
 			}
 		}
+		tr.report(b)
 	})
 }
 
@@ -409,10 +469,11 @@ func BenchmarkGetString(b *testing.B) {
 	ctx := context.Background()
 
 	b.Run("redisgo", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		if s, err := cli.String(ctx, "GET", keySmall); err != nil || len(s) != len(valSmall) {
 			b.Fatal(len(s), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			s, err := cli.String(ctx, "GET", keySmall)
@@ -420,16 +481,18 @@ func BenchmarkGetString(b *testing.B) {
 				b.Fatal(len(s), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redisgo-append", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		buf := make([]byte, 0, len(valSmall))
 		var err error
 		buf, err = cli.AppendBytes(ctx, buf[:0], "GET", keySmall)
 		if err != nil || len(buf) != len(valSmall) {
 			b.Fatal(len(buf), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			buf, err = cli.AppendBytes(ctx, buf[:0], "GET", keySmall)
@@ -437,10 +500,11 @@ func BenchmarkGetString(b *testing.B) {
 				b.Fatal(len(buf), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redisgo-zerocopy", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		if err := cli.WithReply(ctx, redisgo.Cmd("GET", keySmall), func(r *redisgo.Reply) error {
 			raw, err := r.RawBytes()
 			if err != nil || len(raw) != len(valSmall) {
@@ -450,6 +514,7 @@ func BenchmarkGetString(b *testing.B) {
 		}); err != nil {
 			b.Fatal(err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			var n int
@@ -465,10 +530,11 @@ func BenchmarkGetString(b *testing.B) {
 				b.Fatal(n, err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redigo", func(b *testing.B) {
-		pool := openRedigo(b)
+		pool, tr := openRedigo(b)
 		{
 			c := pool.Get()
 			s, err := redigo.String(c.Do("GET", keySmall))
@@ -477,6 +543,7 @@ func BenchmarkGetString(b *testing.B) {
 				b.Fatal(len(s), err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			c := pool.Get()
@@ -486,13 +553,15 @@ func BenchmarkGetString(b *testing.B) {
 				b.Fatal(len(s), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("go-redis", func(b *testing.B) {
-		cli := openGoRedis(b)
+		cli, tr := openGoRedis(b)
 		if s, err := cli.Get(ctx, keySmall).Result(); err != nil || len(s) != len(valSmall) {
 			b.Fatal(len(s), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			s, err := cli.Get(ctx, keySmall).Result()
@@ -500,13 +569,15 @@ func BenchmarkGetString(b *testing.B) {
 				b.Fatal(len(s), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("rueidis", func(b *testing.B) {
-		cli := openRueidis(b)
+		cli, tr := openRueidis(b)
 		if s, err := cli.Do(ctx, cli.B().Get().Key(keySmall).Build()).ToString(); err != nil || len(s) != len(valSmall) {
 			b.Fatal(len(s), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			s, err := cli.Do(ctx, cli.B().Get().Key(keySmall).Build()).ToString()
@@ -514,6 +585,7 @@ func BenchmarkGetString(b *testing.B) {
 				b.Fatal(len(s), err)
 			}
 		}
+		tr.report(b)
 	})
 }
 
@@ -522,10 +594,11 @@ func BenchmarkGetLarge16KB(b *testing.B) {
 	ctx := context.Background()
 
 	b.Run("redisgo-bytes", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		if raw, err := cli.Bytes(ctx, "GET", keyLarge); err != nil || len(raw) != len(valLarge) {
 			b.Fatal(len(raw), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			raw, err := cli.Bytes(ctx, "GET", keyLarge)
@@ -533,16 +606,18 @@ func BenchmarkGetLarge16KB(b *testing.B) {
 				b.Fatal(len(raw), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redisgo-append", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		buf := make([]byte, 0, len(valLarge))
 		var err error
 		buf, err = cli.AppendBytes(ctx, buf[:0], "GET", keyLarge)
 		if err != nil || len(buf) != len(valLarge) {
 			b.Fatal(len(buf), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			buf, err = cli.AppendBytes(ctx, buf[:0], "GET", keyLarge)
@@ -550,10 +625,11 @@ func BenchmarkGetLarge16KB(b *testing.B) {
 				b.Fatal(len(buf), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redisgo-zerocopy", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		if err := cli.WithReply(ctx, redisgo.Cmd("GET", keyLarge), func(r *redisgo.Reply) error {
 			raw, err := r.RawBytes()
 			if err != nil || len(raw) != len(valLarge) {
@@ -563,6 +639,7 @@ func BenchmarkGetLarge16KB(b *testing.B) {
 		}); err != nil {
 			b.Fatal(err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			var n int
@@ -578,10 +655,11 @@ func BenchmarkGetLarge16KB(b *testing.B) {
 				b.Fatal(n, err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redigo", func(b *testing.B) {
-		pool := openRedigo(b)
+		pool, tr := openRedigo(b)
 		{
 			c := pool.Get()
 			raw, err := redigo.Bytes(c.Do("GET", keyLarge))
@@ -590,6 +668,7 @@ func BenchmarkGetLarge16KB(b *testing.B) {
 				b.Fatal(len(raw), err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			c := pool.Get()
@@ -599,13 +678,15 @@ func BenchmarkGetLarge16KB(b *testing.B) {
 				b.Fatal(len(raw), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("go-redis", func(b *testing.B) {
-		cli := openGoRedis(b)
+		cli, tr := openGoRedis(b)
 		if raw, err := cli.Get(ctx, keyLarge).Bytes(); err != nil || len(raw) != len(valLarge) {
 			b.Fatal(len(raw), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			raw, err := cli.Get(ctx, keyLarge).Bytes()
@@ -613,13 +694,15 @@ func BenchmarkGetLarge16KB(b *testing.B) {
 				b.Fatal(len(raw), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("rueidis", func(b *testing.B) {
-		cli := openRueidis(b)
+		cli, tr := openRueidis(b)
 		if raw, err := cli.Do(ctx, cli.B().Get().Key(keyLarge).Build()).AsBytes(); err != nil || len(raw) != len(valLarge) {
 			b.Fatal(len(raw), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			raw, err := cli.Do(ctx, cli.B().Get().Key(keyLarge).Build()).AsBytes()
@@ -627,6 +710,7 @@ func BenchmarkGetLarge16KB(b *testing.B) {
 				b.Fatal(len(raw), err)
 			}
 		}
+		tr.report(b)
 	})
 }
 
@@ -635,10 +719,11 @@ func BenchmarkIncr(b *testing.B) {
 	ctx := context.Background()
 
 	b.Run("redisgo", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		if n, err := cli.Int64(ctx, "INCR", keyCounter); err != nil || n <= 0 {
 			b.Fatal(n, err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			n, err := cli.Int64(ctx, "INCR", keyCounter)
@@ -646,10 +731,11 @@ func BenchmarkIncr(b *testing.B) {
 				b.Fatal(n, err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redigo", func(b *testing.B) {
-		pool := openRedigo(b)
+		pool, tr := openRedigo(b)
 		{
 			c := pool.Get()
 			n, err := redigo.Int64(c.Do("INCR", keyCounter))
@@ -658,6 +744,7 @@ func BenchmarkIncr(b *testing.B) {
 				b.Fatal(n, err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			c := pool.Get()
@@ -667,13 +754,15 @@ func BenchmarkIncr(b *testing.B) {
 				b.Fatal(n, err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("go-redis", func(b *testing.B) {
-		cli := openGoRedis(b)
+		cli, tr := openGoRedis(b)
 		if n, err := cli.Incr(ctx, keyCounter).Result(); err != nil || n <= 0 {
 			b.Fatal(n, err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			n, err := cli.Incr(ctx, keyCounter).Result()
@@ -681,13 +770,15 @@ func BenchmarkIncr(b *testing.B) {
 				b.Fatal(n, err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("rueidis", func(b *testing.B) {
-		cli := openRueidis(b)
+		cli, tr := openRueidis(b)
 		if n, err := cli.Do(ctx, cli.B().Incr().Key(keyCounter).Build()).AsInt64(); err != nil || n <= 0 {
 			b.Fatal(n, err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			n, err := cli.Do(ctx, cli.B().Incr().Key(keyCounter).Build()).AsInt64()
@@ -695,6 +786,7 @@ func BenchmarkIncr(b *testing.B) {
 				b.Fatal(n, err)
 			}
 		}
+		tr.report(b)
 	})
 }
 
@@ -703,13 +795,14 @@ func BenchmarkMGet5(b *testing.B) {
 	ctx := context.Background()
 
 	b.Run("redisgo", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		{
 			var vals []redisgo.Optional[string]
 			if err := cli.Scan(ctx, redisgo.Cmd("MGET", keysMGet5), &vals); err != nil || len(vals) != 5 || vals[2].Valid {
 				b.Fatal(len(vals), err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			var vals []redisgo.Optional[string]
@@ -717,10 +810,11 @@ func BenchmarkMGet5(b *testing.B) {
 				b.Fatal(len(vals), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redigo", func(b *testing.B) {
-		pool := openRedigo(b)
+		pool, tr := openRedigo(b)
 		args := redigo.Args{}.AddFlat(keysMGet5)
 		{
 			c := pool.Get()
@@ -730,6 +824,7 @@ func BenchmarkMGet5(b *testing.B) {
 				b.Fatal(len(vals), err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			c := pool.Get()
@@ -739,13 +834,15 @@ func BenchmarkMGet5(b *testing.B) {
 				b.Fatal(len(vals), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("go-redis", func(b *testing.B) {
-		cli := openGoRedis(b)
+		cli, tr := openGoRedis(b)
 		if vals, err := cli.MGet(ctx, keysMGet5...).Result(); err != nil || len(vals) != 5 || vals[2] != nil {
 			b.Fatal(len(vals), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			vals, err := cli.MGet(ctx, keysMGet5...).Result()
@@ -753,13 +850,15 @@ func BenchmarkMGet5(b *testing.B) {
 				b.Fatal(len(vals), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("rueidis", func(b *testing.B) {
-		cli := openRueidis(b)
+		cli, tr := openRueidis(b)
 		if arr, err := cli.Do(ctx, cli.B().Mget().Key(keysMGet5...).Build()).ToArray(); err != nil || len(arr) != 5 || !arr[2].IsNil() {
 			b.Fatal(len(arr), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			arr, err := cli.Do(ctx, cli.B().Mget().Key(keysMGet5...).Build()).ToArray()
@@ -767,6 +866,7 @@ func BenchmarkMGet5(b *testing.B) {
 				b.Fatal(len(arr), err)
 			}
 		}
+		tr.report(b)
 	})
 }
 
@@ -775,10 +875,11 @@ func BenchmarkHGetAll10(b *testing.B) {
 	ctx := context.Background()
 
 	b.Run("redisgo", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		if m, err := cli.StringMap(ctx, "HGETALL", keyHash); err != nil || len(m) != 10 {
 			b.Fatal(len(m), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			m, err := cli.StringMap(ctx, "HGETALL", keyHash)
@@ -786,10 +887,11 @@ func BenchmarkHGetAll10(b *testing.B) {
 				b.Fatal(len(m), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redigo", func(b *testing.B) {
-		pool := openRedigo(b)
+		pool, tr := openRedigo(b)
 		{
 			c := pool.Get()
 			m, err := redigo.StringMap(c.Do("HGETALL", keyHash))
@@ -798,6 +900,7 @@ func BenchmarkHGetAll10(b *testing.B) {
 				b.Fatal(len(m), err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			c := pool.Get()
@@ -807,13 +910,15 @@ func BenchmarkHGetAll10(b *testing.B) {
 				b.Fatal(len(m), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("go-redis", func(b *testing.B) {
-		cli := openGoRedis(b)
+		cli, tr := openGoRedis(b)
 		if m, err := cli.HGetAll(ctx, keyHash).Result(); err != nil || len(m) != 10 {
 			b.Fatal(len(m), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			m, err := cli.HGetAll(ctx, keyHash).Result()
@@ -821,13 +926,15 @@ func BenchmarkHGetAll10(b *testing.B) {
 				b.Fatal(len(m), err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("rueidis", func(b *testing.B) {
-		cli := openRueidis(b)
+		cli, tr := openRueidis(b)
 		if m, err := cli.Do(ctx, cli.B().Hgetall().Key(keyHash).Build()).AsStrMap(); err != nil || len(m) != 10 {
 			b.Fatal(len(m), err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			m, err := cli.Do(ctx, cli.B().Hgetall().Key(keyHash).Build()).AsStrMap()
@@ -835,6 +942,7 @@ func BenchmarkHGetAll10(b *testing.B) {
 				b.Fatal(len(m), err)
 			}
 		}
+		tr.report(b)
 	})
 }
 
@@ -843,7 +951,7 @@ func BenchmarkHMGetScan(b *testing.B) {
 	ctx := context.Background()
 
 	b.Run("redisgo", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		{
 			var (
 				name   string
@@ -855,6 +963,7 @@ func BenchmarkHMGetScan(b *testing.B) {
 				b.Fatal(name, age, score, active, err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			var (
@@ -867,10 +976,11 @@ func BenchmarkHMGetScan(b *testing.B) {
 				b.Fatal(name, age, score, active, err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redigo", func(b *testing.B) {
-		pool := openRedigo(b)
+		pool, tr := openRedigo(b)
 		{
 			c := pool.Get()
 			vals, err := redigo.Values(c.Do("HMGET", keyHMGet, "name", "age", "score", "active"))
@@ -888,6 +998,7 @@ func BenchmarkHMGetScan(b *testing.B) {
 				b.Fatal(name, age, score, active, err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			c := pool.Get()
@@ -906,16 +1017,18 @@ func BenchmarkHMGetScan(b *testing.B) {
 				b.Fatal(name, age, score, active, err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("go-redis", func(b *testing.B) {
-		cli := openGoRedis(b)
+		cli, tr := openGoRedis(b)
 		{
 			var u hmgetUser
 			if err := cli.HMGet(ctx, keyHMGet, "name", "age", "score", "active").Scan(&u); err != nil || u.Name != "alice" || u.Age != 30 || u.Score != 98.5 || !u.Active {
 				b.Fatalf("%+v %v", u, err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			var u hmgetUser
@@ -923,10 +1036,11 @@ func BenchmarkHMGetScan(b *testing.B) {
 				b.Fatalf("%+v %v", u, err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("rueidis", func(b *testing.B) {
-		cli := openRueidis(b)
+		cli, tr := openRueidis(b)
 		{
 			arr, err := cli.Do(ctx, cli.B().Hmget().Key(keyHMGet).Field("name", "age", "score", "active").Build()).ToArray()
 			if err != nil || len(arr) != 4 {
@@ -953,6 +1067,7 @@ func BenchmarkHMGetScan(b *testing.B) {
 				b.Fatal(name, age, score, active, err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			arr, err := cli.Do(ctx, cli.B().Hmget().Key(keyHMGet).Field("name", "age", "score", "active").Build()).ToArray()
@@ -980,6 +1095,7 @@ func BenchmarkHMGetScan(b *testing.B) {
 				b.Fatal(name, age, score, active, err)
 			}
 		}
+		tr.report(b)
 	})
 }
 
@@ -988,7 +1104,7 @@ func BenchmarkPipeline10(b *testing.B) {
 	ctx := context.Background()
 
 	b.Run("redisgo", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		if err := cli.Pipeline(ctx, func(p *redisgo.Pipeline) error {
 			for range 10 {
 				p.Send("SET", keySet, "value")
@@ -997,6 +1113,7 @@ func BenchmarkPipeline10(b *testing.B) {
 		}); err != nil {
 			b.Fatal(err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			err := cli.Pipeline(ctx, func(p *redisgo.Pipeline) error {
@@ -1009,10 +1126,11 @@ func BenchmarkPipeline10(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redigo", func(b *testing.B) {
-		pool := openRedigo(b)
+		pool, tr := openRedigo(b)
 		{
 			c := pool.Get()
 			for range 10 {
@@ -1030,6 +1148,7 @@ func BenchmarkPipeline10(b *testing.B) {
 			}
 			c.Close()
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			c := pool.Get()
@@ -1048,10 +1167,11 @@ func BenchmarkPipeline10(b *testing.B) {
 			}
 			c.Close()
 		}
+		tr.report(b)
 	})
 
 	b.Run("go-redis", func(b *testing.B) {
-		cli := openGoRedis(b)
+		cli, tr := openGoRedis(b)
 		if _, err := cli.Pipelined(ctx, func(pipe goredis.Pipeliner) error {
 			for range 10 {
 				pipe.Set(ctx, keySet, "value", 0)
@@ -1060,6 +1180,7 @@ func BenchmarkPipeline10(b *testing.B) {
 		}); err != nil {
 			b.Fatal(err)
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			_, err := cli.Pipelined(ctx, func(pipe goredis.Pipeliner) error {
@@ -1072,10 +1193,11 @@ func BenchmarkPipeline10(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("rueidis", func(b *testing.B) {
-		cli := openRueidis(b)
+		cli, tr := openRueidis(b)
 		cmds := make(rueidis.Commands, 0, 10)
 		for range 10 {
 			cmds = append(cmds, cli.B().Set().Key(keySet).Value("value").Build())
@@ -1085,6 +1207,7 @@ func BenchmarkPipeline10(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			cmds = cmds[:0]
@@ -1097,6 +1220,7 @@ func BenchmarkPipeline10(b *testing.B) {
 				}
 			}
 		}
+		tr.report(b)
 	})
 }
 
@@ -1105,7 +1229,7 @@ func BenchmarkTx(b *testing.B) {
 	ctx := context.Background()
 
 	b.Run("redisgo", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		{
 			var a, c int64
 			err := cli.Tx(ctx, func(tx *redisgo.Tx) error {
@@ -1117,6 +1241,7 @@ func BenchmarkTx(b *testing.B) {
 				b.Fatal(a, c, err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			var a, c int64
@@ -1129,10 +1254,11 @@ func BenchmarkTx(b *testing.B) {
 				b.Fatal(a, c, err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("redigo", func(b *testing.B) {
-		pool := openRedigo(b)
+		pool, tr := openRedigo(b)
 		{
 			c := pool.Get()
 			_ = c.Send("MULTI")
@@ -1144,6 +1270,7 @@ func BenchmarkTx(b *testing.B) {
 				b.Fatal(vals, err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			c := pool.Get()
@@ -1156,10 +1283,11 @@ func BenchmarkTx(b *testing.B) {
 				b.Fatal(vals, err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("go-redis", func(b *testing.B) {
-		cli := openGoRedis(b)
+		cli, tr := openGoRedis(b)
 		{
 			var c1, c2 *goredis.IntCmd
 			_, err := cli.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
@@ -1171,6 +1299,7 @@ func BenchmarkTx(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			var c1, c2 *goredis.IntCmd
@@ -1183,10 +1312,11 @@ func BenchmarkTx(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
+		tr.report(b)
 	})
 
 	b.Run("rueidis", func(b *testing.B) {
-		cli := openRueidis(b)
+		cli, tr := openRueidis(b)
 		{
 			resps := cli.DoMulti(ctx,
 				cli.B().Multi().Build(),
@@ -1199,6 +1329,7 @@ func BenchmarkTx(b *testing.B) {
 				b.Fatal(vals, err)
 			}
 		}
+		tr.reset()
 		b.ReportAllocs()
 		for b.Loop() {
 			resps := cli.DoMulti(ctx,
@@ -1212,6 +1343,7 @@ func BenchmarkTx(b *testing.B) {
 				b.Fatal(vals, err)
 			}
 		}
+		tr.report(b)
 	})
 }
 
@@ -1220,13 +1352,14 @@ func BenchmarkParallelGet(b *testing.B) {
 	ctx := context.Background()
 
 	b.Run("redisgo", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		warmParallel(func() {
 			s, err := cli.String(ctx, "GET", keySmall)
 			if err != nil || len(s) != len(valSmall) {
 				b.Error(len(s), err)
 			}
 		})
+		tr.reset()
 		b.ReportAllocs()
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
@@ -1238,10 +1371,11 @@ func BenchmarkParallelGet(b *testing.B) {
 				}
 			}
 		})
+		tr.report(b)
 	})
 
 	b.Run("redisgo-zerocopy", func(b *testing.B) {
-		cli := openRedisgo(b)
+		cli, tr := openRedisgo(b)
 		warmParallel(func() {
 			var n int
 			err := cli.WithReply(ctx, redisgo.Cmd("GET", keySmall), func(r *redisgo.Reply) error {
@@ -1256,6 +1390,7 @@ func BenchmarkParallelGet(b *testing.B) {
 				b.Error(n, err)
 			}
 		})
+		tr.reset()
 		b.ReportAllocs()
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
@@ -1275,10 +1410,11 @@ func BenchmarkParallelGet(b *testing.B) {
 				}
 			}
 		})
+		tr.report(b)
 	})
 
 	b.Run("redigo", func(b *testing.B) {
-		pool := openRedigo(b)
+		pool, tr := openRedigo(b)
 		warmParallel(func() {
 			c := pool.Get()
 			s, err := redigo.String(c.Do("GET", keySmall))
@@ -1287,6 +1423,7 @@ func BenchmarkParallelGet(b *testing.B) {
 				b.Error(len(s), err)
 			}
 		})
+		tr.reset()
 		b.ReportAllocs()
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
@@ -1300,16 +1437,18 @@ func BenchmarkParallelGet(b *testing.B) {
 				}
 			}
 		})
+		tr.report(b)
 	})
 
 	b.Run("go-redis", func(b *testing.B) {
-		cli := openGoRedis(b)
+		cli, tr := openGoRedis(b)
 		warmParallel(func() {
 			s, err := cli.Get(ctx, keySmall).Result()
 			if err != nil || len(s) != len(valSmall) {
 				b.Error(len(s), err)
 			}
 		})
+		tr.reset()
 		b.ReportAllocs()
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
@@ -1321,16 +1460,18 @@ func BenchmarkParallelGet(b *testing.B) {
 				}
 			}
 		})
+		tr.report(b)
 	})
 
 	b.Run("rueidis", func(b *testing.B) {
-		cli := openRueidis(b)
+		cli, tr := openRueidis(b)
 		warmParallel(func() {
 			s, err := cli.Do(ctx, cli.B().Get().Key(keySmall).Build()).ToString()
 			if err != nil || len(s) != len(valSmall) {
 				b.Error(len(s), err)
 			}
 		})
+		tr.reset()
 		b.ReportAllocs()
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
@@ -1342,5 +1483,6 @@ func BenchmarkParallelGet(b *testing.B) {
 				}
 			}
 		})
+		tr.report(b)
 	})
 }

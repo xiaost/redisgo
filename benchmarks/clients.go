@@ -25,6 +25,69 @@ func redisAddr() string {
 	return os.Getenv("REDIS_ADDR")
 }
 
+func mockTCPEnabled() bool {
+	v := os.Getenv("MOCK_TCP")
+	return v != "" && v != "0"
+}
+
+type dialSetup struct {
+	addr     string
+	realTCP  bool
+	liveMode bool // true only when REDIS_ADDR is set (keeps client default timeouts)
+	tracker  *ioTracker
+	dialNet  func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func newDialSetup(tb testing.TB) *dialSetup {
+	tb.Helper()
+	tracker := &ioTracker{}
+	if addr := redisAddr(); addr != "" {
+		ensureSeeded(tb)
+		var nd net.Dialer
+		return &dialSetup{
+			addr:     addr,
+			realTCP:  true,
+			liveMode: true,
+			tracker:  tracker,
+			dialNet: func(ctx context.Context, network, a string) (net.Conn, error) {
+				nc, err := nd.DialContext(ctx, network, a)
+				if err != nil {
+					return nil, err
+				}
+				return &countingConn{Conn: nc, cnt: tracker.newCounters()}, nil
+			},
+		}
+	}
+	if mockTCPEnabled() {
+		srv, err := startMockTCPServer()
+		if err != nil {
+			tb.Fatalf("start mock TCP server: %v", err)
+		}
+		tb.Cleanup(srv.close)
+		addr := srv.addr()
+		var nd net.Dialer
+		return &dialSetup{
+			addr:    addr,
+			realTCP: true,
+			tracker: tracker,
+			dialNet: func(ctx context.Context, network, a string) (net.Conn, error) {
+				nc, err := nd.DialContext(ctx, "tcp", addr)
+				if err != nil {
+					return nil, err
+				}
+				return &countingConn{Conn: nc, cnt: tracker.newCounters()}, nil
+			},
+		}
+	}
+	return &dialSetup{
+		addr:    "127.0.0.1:6379",
+		tracker: tracker,
+		dialNet: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return newMockConn(tracker.newCounters()), nil
+		},
+	}
+}
+
 func ensureSeeded(tb testing.TB) {
 	tb.Helper()
 	addr := redisAddr()
@@ -71,27 +134,18 @@ func ensureSeeded(tb testing.TB) {
 	})
 }
 
-func openRedisgo(tb testing.TB) *redisgo.Client {
+func openRedisgo(tb testing.TB) (*redisgo.Client, *ioTracker) {
 	tb.Helper()
-	ensureSeeded(tb)
-	var (
-		cli *redisgo.Client
-		err error
-	)
-	if addr := redisAddr(); addr != "" {
-		cli, err = redisgo.Open(addr,
-			redisgo.WithMaxIdle(poolSize),
-			redisgo.WithMaxActive(poolSize),
-		)
-	} else {
-		cli, err = redisgo.Open("",
-			redisgo.WithDialer(func(ctx context.Context) (*redisgo.Conn, error) {
-				return redisgo.NewConn(newMockConn(), redisgo.WithReadTimeout(0), redisgo.WithWriteTimeout(0))
-			}),
-			redisgo.WithMaxIdle(poolSize),
-			redisgo.WithMaxActive(poolSize),
-		)
+	ds := newDialSetup(tb)
+	opts := []redisgo.Option{
+		redisgo.WithNetDialer(ds.dialNet),
+		redisgo.WithMaxIdle(poolSize),
+		redisgo.WithMaxActive(poolSize),
 	}
+	if !ds.liveMode {
+		opts = append(opts, redisgo.WithReadTimeout(0), redisgo.WithWriteTimeout(0))
+	}
+	cli, err := redisgo.Open(ds.addr, opts...)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -100,22 +154,22 @@ func openRedisgo(tb testing.TB) *redisgo.Client {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { cli.Close() })
-	return cli
+	return cli, ds.tracker
 }
 
-func openRedigo(tb testing.TB) *redigo.Pool {
+func openRedigo(tb testing.TB) (*redigo.Pool, *ioTracker) {
 	tb.Helper()
-	ensureSeeded(tb)
-	addr := redisAddr()
+	ds := newDialSetup(tb)
 	pool := &redigo.Pool{
 		MaxIdle:   poolSize,
 		MaxActive: poolSize,
 		Wait:      true,
 		Dial: func() (redigo.Conn, error) {
-			if addr != "" {
-				return redigo.Dial("tcp", addr)
+			nc, err := ds.dialNet(context.Background(), "tcp", ds.addr)
+			if err != nil {
+				return nil, err
 			}
-			return redigo.NewConn(newMockConn(), 0, 0), nil
+			return redigo.NewConn(nc, 0, 0), nil
 		},
 	}
 	c := pool.Get()
@@ -126,27 +180,23 @@ func openRedigo(tb testing.TB) *redigo.Pool {
 	}
 	c.Close()
 	tb.Cleanup(func() { pool.Close() })
-	return pool
+	return pool, ds.tracker
 }
 
-func openGoRedis(tb testing.TB) *goredis.Client {
+func openGoRedis(tb testing.TB) (*goredis.Client, *ioTracker) {
 	tb.Helper()
-	ensureSeeded(tb)
+	ds := newDialSetup(tb)
 	opts := &goredis.Options{
-		Addr:     "127.0.0.1:6379",
+		Addr:     ds.addr,
 		PoolSize: poolSize,
+		Dialer:   ds.dialNet,
 		MaintNotificationsConfig: &maintnotifications.Config{
 			Mode: maintnotifications.ModeDisabled,
 		},
 	}
-	if addr := redisAddr(); addr != "" {
-		opts.Addr = addr
-	} else {
+	if !ds.liveMode {
 		opts.ReadTimeout = -1
 		opts.WriteTimeout = -1
-		opts.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return newMockConn(), nil
-		}
 	}
 	cli := goredis.NewClient(opts)
 	if err := cli.Ping(context.Background()).Err(); err != nil {
@@ -154,24 +204,22 @@ func openGoRedis(tb testing.TB) *goredis.Client {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { cli.Close() })
-	return cli
+	return cli, ds.tracker
 }
 
-func openRueidis(tb testing.TB) rueidis.Client {
+func openRueidis(tb testing.TB) (rueidis.Client, *ioTracker) {
 	tb.Helper()
-	ensureSeeded(tb)
+	ds := newDialSetup(tb)
 	opt := rueidis.ClientOption{
-		InitAddress:       []string{"127.0.0.1:6379"},
+		InitAddress:       []string{ds.addr},
 		DisableCache:      true,
 		ForceSingleClient: true,
+		DialCtxFn: func(ctx context.Context, addr string, dialer *net.Dialer, tlsConfig *tls.Config) (net.Conn, error) {
+			return ds.dialNet(ctx, "tcp", addr)
+		},
 	}
-	if addr := redisAddr(); addr != "" {
-		opt.InitAddress = []string{addr}
-	} else {
+	if !ds.liveMode {
 		opt.ConnWriteTimeout = time.Hour
-		opt.DialCtxFn = func(ctx context.Context, addr string, dialer *net.Dialer, tlsConfig *tls.Config) (net.Conn, error) {
-			return newMockConn(), nil
-		}
 	}
 	cli, err := rueidis.NewClient(opt)
 	if err != nil {
@@ -190,5 +238,5 @@ func openRueidis(tb testing.TB) rueidis.Client {
 		}
 	}
 	tb.Cleanup(func() { cli.Close() })
-	return cli
+	return cli, ds.tracker
 }
