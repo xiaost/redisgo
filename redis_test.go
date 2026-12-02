@@ -509,3 +509,91 @@ func TestConnCallbackPanicRestoresState(t *testing.T) {
 		t.Fatalf("conn unusable after RecvReply panic: got=%q err=%v", got, err)
 	}
 }
+
+func TestLargeBulkDirectRead(t *testing.T) {
+	ctx := context.Background()
+	payload := strings.Repeat("0123456789abcdef", 8<<10) // 128 KB (> maxReuseBuf)
+	bulk := tstr(payload)
+
+	// 1. Conn.Bytes / Conn.String / Conn.AppendBytes read directly without growing c.br.b.
+	c := newTestConn(bulk+bulk+bulk+"+PONG\r\n", 137) // odd chunk size exercises buffered prefix + readFull + split CRLF
+	b, err := c.Bytes(ctx, "GET", "big1")
+	if err != nil || string(b) != payload {
+		t.Fatalf("Bytes large: len=%d err=%v", len(b), err)
+	}
+	if len(c.br.b) != c.br.sz {
+		t.Fatalf("read buffer grew to %d on direct Bytes read", len(c.br.b))
+	}
+	s, err := c.String(ctx, "GET", "big2")
+	if err != nil || s != payload {
+		t.Fatalf("String large: len=%d err=%v", len(s), err)
+	}
+	if len(c.br.b) != c.br.sz {
+		t.Fatalf("read buffer grew to %d on direct String read", len(c.br.b))
+	}
+	dst := append(make([]byte, 0, 4+len(payload)), "pre:"...)
+	dst, err = c.AppendBytes(ctx, dst, "GET", "big3")
+	if err != nil || string(dst) != "pre:"+payload {
+		t.Fatalf("AppendBytes large: len=%d err=%v", len(dst), err)
+	}
+	if pong, err := c.String(ctx, "PING"); err != nil || pong != "PONG" {
+		t.Fatalf("trailing PING after large reads: %q %v", pong, err)
+	}
+
+	// 2. AppendBytes large achieves 0 allocs with pre-allocated destination.
+	cAlloc, err := NewConn(&FakeConn{reply: []byte(bulk)}, WithReadTimeout(0), WithWriteTimeout(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cAlloc.Close()
+	buf := make([]byte, 0, len(payload))
+	allocs := testing.AllocsPerRun(50, func() {
+		var err error
+		buf, err = cAlloc.AppendBytes(ctx, buf[:0], "GET", "big")
+		if err != nil || len(buf) != len(payload) {
+			t.Fatal(len(buf), err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("AppendBytes 128KB expect 0 allocs, got %v", allocs)
+	}
+
+	// 3. Pipeline RecvBytes / RecvString / RecvAppendBytes work with large payloads.
+	cPipe := newTestConn(bulk+bulk+bulk+"+OK\r\n", 509)
+	pipe, err := cPipe.Pipeline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipe.Send("GET", "a")
+	pipe.Send("GET", "b")
+	pipe.Send("GET", "c")
+	pipe.Send("SET", "d", "1")
+	if pb, err := pipe.RecvBytes(); err != nil || string(pb) != payload {
+		t.Fatalf("pipe RecvBytes: len=%d err=%v", len(pb), err)
+	}
+	if ps, err := pipe.RecvString(); err != nil || ps != payload {
+		t.Fatalf("pipe RecvString: len=%d err=%v", len(ps), err)
+	}
+	if pa, err := pipe.RecvAppendBytes(buf[:0]); err != nil || string(pa) != payload {
+		t.Fatalf("pipe RecvAppendBytes: len=%d err=%v", len(pa), err)
+	}
+	if ok, err := pipe.RecvOK(); err != nil || !ok {
+		t.Fatalf("pipe trailing RecvOK: %v %v", ok, err)
+	}
+
+	// 4. Truncated EOF mid-body preserves dst prefix and marks conn failed.
+	cEOF := newTestConn(bulk[:len(bulk)-100], 0)
+	prefix := []byte("keep")
+	gotEOF, err := cEOF.AppendBytes(ctx, prefix, "GET", "trunc")
+	if err != io.EOF || string(gotEOF) != "keep" || cEOF.Err() != io.EOF {
+		t.Fatalf("truncated large bulk: got=%q err=%v cerr=%v", gotEOF, err, cEOF.Err())
+	}
+
+	// 5. Malformed trailing CRLF returns ErrProtocol and preserves dst prefix.
+	badCRLF := bulk[:len(bulk)-2] + "XX"
+	cBad := newTestConn(badCRLF, 0)
+	gotBad, err := cBad.AppendBytes(ctx, prefix, "GET", "badcrlf")
+	if err != ErrProtocol || string(gotBad) != "keep" || cBad.Err() != ErrProtocol {
+		t.Fatalf("bad CRLF large bulk: got=%q err=%v cerr=%v", gotBad, err, cBad.Err())
+	}
+}

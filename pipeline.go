@@ -120,26 +120,33 @@ func (p *Pipeline) Flush() error {
 	return nil
 }
 
-func (p *Pipeline) recvScratch() (*Reply, ctxScope, error) {
+func (p *Pipeline) beginRecv() (ctxScope, error) {
 	if p == nil || p.c == nil {
-		return nil, ctxScope{}, ErrClosed
+		return ctxScope{}, ErrClosed
 	}
 	if p.err != nil {
-		return nil, ctxScope{}, p.err
+		return ctxScope{}, p.err
 	}
 	if p.n <= 0 {
-		return nil, ctxScope{}, ErrNoPending
+		return ctxScope{}, ErrNoPending
 	}
 	if p.ctx == nil {
 		p.n--
-		r, err := p.c.recvScratch()
-		return r, ctxScope{}, err
+		return ctxScope{}, nil
 	}
 	scope, err := p.c.enterCtx(p.ctx)
 	if err != nil {
-		return nil, ctxScope{}, err
+		return ctxScope{}, err
 	}
 	p.n--
+	return scope, nil
+}
+
+func (p *Pipeline) recvScratch() (*Reply, ctxScope, error) {
+	scope, err := p.beginRecv()
+	if err != nil {
+		return nil, ctxScope{}, err
+	}
 	r, err := p.c.recvScratch()
 	if err != nil {
 		return nil, ctxScope{}, p.c.exitCtx(scope, err)
@@ -218,34 +225,31 @@ func (p *Pipeline) RecvOK() (bool, error) {
 
 // RecvString receives the next reply and copies it into a string.
 func (p *Pipeline) RecvString() (string, error) {
-	r, scope, err := p.recvScratch()
+	scope, err := p.beginRecv()
 	if err != nil {
 		return "", err
 	}
-	v, err := r.String()
-	p.c.done()
+	v, err := p.c.recvString()
 	return v, p.c.exitCtx(scope, err)
 }
 
 // RecvBytes receives the next reply and returns a copied byte slice.
 func (p *Pipeline) RecvBytes() ([]byte, error) {
-	r, scope, err := p.recvScratch()
+	scope, err := p.beginRecv()
 	if err != nil {
 		return nil, err
 	}
-	v, err := r.Bytes()
-	p.c.done()
+	v, err := p.c.recvBytes(nil, false)
 	return v, p.c.exitCtx(scope, err)
 }
 
 // RecvAppendBytes receives the next reply and appends its bytes to dst.
 func (p *Pipeline) RecvAppendBytes(dst []byte) ([]byte, error) {
-	r, scope, err := p.recvScratch()
+	scope, err := p.beginRecv()
 	if err != nil {
 		return dst, err
 	}
-	v, err := r.AppendBytes(dst)
-	p.c.done()
+	v, err := p.c.recvBytes(dst, true)
 	return v, p.c.exitCtx(scope, err)
 }
 

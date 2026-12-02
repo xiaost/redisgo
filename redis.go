@@ -7,6 +7,7 @@ import (
 	"iter"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -461,12 +462,24 @@ func (c *Conn) recv(reply *Reply) error {
 		return c.seterr(err)
 	}
 	c.br.drop()
+	c.finishEnds(reply)
+	return nil
+}
+
+func (c *Conn) finishEnds(reply *Reply) {
 	if c.endsIn > 0 {
 		if c.endsIn--; c.endsIn == 0 && !reply.queued() && (reply.t != ReplyError || isExecAbortReply(reply)) {
 			c.state &^= c.ends // EXEC, DISCARD, UNWATCH, or EXECABORT ran
 		}
 	}
-	return nil
+}
+
+func (c *Conn) finishBulkEnd() {
+	if c.endsIn > 0 {
+		if c.endsIn--; c.endsIn == 0 {
+			c.state &^= c.ends
+		}
+	}
 }
 
 // maxLen bounds the bulk string length and array size accepted from the
@@ -535,8 +548,10 @@ func (c *Conn) read(r *Reply, depth int) (err error) {
 	if len(b) == 0 {
 		return ErrProtocol
 	}
-	t := b[0]
-	b = b[1:]
+	return c.readAfterHeader(r, b[0], b[1:], depth)
+}
+
+func (c *Conn) readAfterHeader(r *Reply, t byte, b []byte, depth int) (err error) {
 	var n int
 	switch t {
 	case '+': // Simple Strings
@@ -695,34 +710,226 @@ func (c *Conn) doOK(cmd string, args []any) (bool, error) {
 	return ok, err
 }
 
-func (c *Conn) doString(cmd string, args []any) (string, error) {
-	r, err := c.do(cmd, args)
+func (c *Conn) sendSync(cmd string, args []any) error {
+	if c == nil {
+		return ErrClosed
+	}
+	if c.pd > 0 {
+		return ErrPending
+	}
+	return c.send(cmd, args, true)
+}
+
+// readDirectBulk reads an unbuffered bulk string larger than maxReuseBuf
+// directly into dst (when appendMode is true) or a freshly allocated slice,
+// avoiding an oversized temporary read buffer allocation and second copy.
+func (c *Conn) readDirectBulk(n int, dst []byte, appendMode bool) ([]byte, error) {
+	if c.br.safe >= 0 {
+		c.br.safe = c.br.r
+	}
+	base := len(dst)
+	var out []byte
+	if appendMode {
+		if cap(dst)-base < n {
+			dst = slices.Grow(dst, n)
+		}
+		dst = dst[:base+n]
+		out = dst[base : base+n]
+	} else {
+		out = make([]byte, n)
+		dst = out
+	}
+	k := copy(out, c.br.bytes())
+	c.br.r += k
+	if c.br.r == c.br.w {
+		c.br.r, c.br.w = 0, 0
+		if c.br.safe >= 0 {
+			c.br.safe = 0
+		}
+	}
+	if k < n {
+		if err := c.br.readFull(out[k:]); err != nil {
+			if appendMode {
+				return dst[:base], err
+			}
+			return nil, err
+		}
+	}
+	crlf, err := c.br.Read(2)
+	if err != nil {
+		if appendMode {
+			return dst[:base], err
+		}
+		return nil, err
+	}
+	if crlf[0] != cr || crlf[1] != lf {
+		if appendMode {
+			return dst[:base], ErrProtocol
+		}
+		return nil, ErrProtocol
+	}
+	return dst, nil
+}
+
+func (c *Conn) recvHeader() (byte, []byte, error) {
+	if c == nil {
+		return 0, nil, ErrClosed
+	}
+	if err := c.flush(); err != nil {
+		return 0, nil, err
+	}
+	if c.reply.t != typeUnset {
+		c.reply.reset(false)
+	}
+	if c.pd > 0 {
+		c.pd--
+	}
+	c.br.reclaim()
+	c.br.disarm()
+	line, err := c.br.Readline()
+	if err != nil {
+		return 0, nil, c.seterr(err)
+	}
+	line = line[:len(line)-2]
+	if len(line) == 0 {
+		return 0, nil, c.seterr(ErrProtocol)
+	}
+	return line[0], line[1:], nil
+}
+
+func (c *Conn) recvBytes(dst []byte, appendMode bool) ([]byte, error) {
+	t, rest, err := c.recvHeader()
+	if err != nil {
+		return dst, err
+	}
+	if t == '$' {
+		n, err := parseLen(rest)
+		if err != nil {
+			return dst, c.seterr(err)
+		}
+		if n < 0 {
+			c.br.drop()
+			c.finishBulkEnd()
+			return dst, ErrNil
+		}
+		if n > max(c.br.sz, maxReuseBuf) && n+2 > c.br.buffered() {
+			out, err := c.readDirectBulk(n, dst, appendMode)
+			if err != nil {
+				return out, c.seterr(err)
+			}
+			c.br.drop()
+			c.finishBulkEnd()
+			return out, nil
+		}
+		if c.br.safe >= 0 {
+			c.br.safe = c.br.r
+		}
+		raw, err := c.br.Read(n + 2)
+		if err != nil {
+			return dst, c.seterr(err)
+		}
+		if raw[n] != cr || raw[n+1] != lf {
+			return dst, c.seterr(ErrProtocol)
+		}
+		c.br.drop()
+		c.finishBulkEnd()
+		if n == 0 {
+			if appendMode {
+				return dst, nil
+			}
+			return emptyBytes, nil
+		}
+		if appendMode {
+			return append(dst, raw[:n]...), nil
+		}
+		out := make([]byte, n)
+		copy(out, raw[:n])
+		return out, nil
+	}
+	if err := c.readAfterHeader(&c.reply, t, rest, 0); err != nil {
+		c.done()
+		return dst, c.seterr(err)
+	}
+	c.br.drop()
+	c.finishEnds(&c.reply)
+	var out []byte
+	if appendMode {
+		out, err = c.reply.AppendBytes(dst)
+	} else {
+		out, err = c.reply.Bytes()
+	}
+	c.done()
+	return out, err
+}
+
+func (c *Conn) recvString() (string, error) {
+	t, rest, err := c.recvHeader()
 	if err != nil {
 		return "", err
 	}
-	s, err := r.String()
+	if t == '$' {
+		n, err := parseLen(rest)
+		if err != nil {
+			return "", c.seterr(err)
+		}
+		if n < 0 {
+			c.br.drop()
+			c.finishBulkEnd()
+			return "", ErrNil
+		}
+		if n > max(c.br.sz, maxReuseBuf) && n+2 > c.br.buffered() {
+			out, err := c.readDirectBulk(n, nil, false)
+			if err != nil {
+				return "", c.seterr(err)
+			}
+			c.br.drop()
+			c.finishBulkEnd()
+			return ss(out), nil
+		}
+		if c.br.safe >= 0 {
+			c.br.safe = c.br.r
+		}
+		raw, err := c.br.Read(n + 2)
+		if err != nil {
+			return "", c.seterr(err)
+		}
+		if raw[n] != cr || raw[n+1] != lf {
+			return "", c.seterr(ErrProtocol)
+		}
+		c.br.drop()
+		c.finishBulkEnd()
+		return string(raw[:n]), nil
+	}
+	if err := c.readAfterHeader(&c.reply, t, rest, 0); err != nil {
+		c.done()
+		return "", c.seterr(err)
+	}
+	c.br.drop()
+	c.finishEnds(&c.reply)
+	s, err := c.reply.String()
 	c.done()
 	return s, err
 }
 
+func (c *Conn) doString(cmd string, args []any) (string, error) {
+	if err := c.sendSync(cmd, args); err != nil {
+		return "", err
+	}
+	return c.recvString()
+}
+
 func (c *Conn) doBytes(cmd string, args []any) ([]byte, error) {
-	r, err := c.do(cmd, args)
-	if err != nil {
+	if err := c.sendSync(cmd, args); err != nil {
 		return nil, err
 	}
-	b, err := r.Bytes()
-	c.done()
-	return b, err
+	return c.recvBytes(nil, false)
 }
 
 func (c *Conn) doAppendBytes(dst []byte, cmd string, args []any) ([]byte, error) {
-	r, err := c.do(cmd, args)
-	if err != nil {
+	if err := c.sendSync(cmd, args); err != nil {
 		return dst, err
 	}
-	b, err := r.AppendBytes(dst)
-	c.done()
-	return b, err
+	return c.recvBytes(dst, true)
 }
 
 func (c *Conn) doInt(cmd string, args []any) (int, error) {

@@ -319,6 +319,44 @@ func BenchmarkSendLarge128KB(b *testing.B) {
 	}
 }
 
+func BenchmarkDoBytesLarge128KB(b *testing.B) {
+	b.ReportAllocs()
+	c := benchConn(tstr(strings.Repeat("b", 128<<10)))
+	ctx := context.Background()
+	for b.Loop() {
+		out, err := c.Bytes(ctx, "GET", "bigkey")
+		if err != nil || len(out) != 128<<10 {
+			b.Fatal(len(out), err)
+		}
+	}
+}
+
+func BenchmarkDoStringLarge128KB(b *testing.B) {
+	b.ReportAllocs()
+	c := benchConn(tstr(strings.Repeat("b", 128<<10)))
+	ctx := context.Background()
+	for b.Loop() {
+		out, err := c.String(ctx, "GET", "bigkey")
+		if err != nil || len(out) != 128<<10 {
+			b.Fatal(len(out), err)
+		}
+	}
+}
+
+func BenchmarkAppendBytesLarge128KB(b *testing.B) {
+	b.ReportAllocs()
+	c := benchConn(tstr(strings.Repeat("b", 128<<10)))
+	ctx := context.Background()
+	dst := make([]byte, 0, 128<<10)
+	for b.Loop() {
+		var err error
+		dst, err = c.AppendBytes(ctx, dst[:0], "GET", "bigkey")
+		if err != nil || len(dst) != 128<<10 {
+			b.Fatal(len(dst), err)
+		}
+	}
+}
+
 func BenchmarkPoolScan(b *testing.B) {
 	b.ReportAllocs()
 	keys := make([]string, 30)

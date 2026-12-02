@@ -240,6 +240,35 @@ func (r *reader) readmore(n int) error {
 	return nil
 }
 
+// readFull reads exactly len(dst) bytes directly from rd into dst,
+// arming the read deadline on the first read if needed.
+func (r *reader) readFull(dst []byte) error {
+	empty := 0
+	for len(dst) > 0 {
+		if !r.armed && (r.timeout > 0 || r.hasLimit || r.dlset) && r.dl != nil {
+			if err := r.arm(); err != nil {
+				return err
+			}
+		}
+		n, err := r.rd.Read(dst)
+		dst = dst[n:]
+		if err != nil {
+			if err == io.EOF && len(dst) == 0 {
+				return nil
+			}
+			return err
+		}
+		if n > 0 {
+			empty = 0
+			continue
+		}
+		if empty++; empty >= maxEmptyReads {
+			return io.ErrNoProgress
+		}
+	}
+	return nil
+}
+
 // Read reads n bytes from underlying reader.
 func (r *reader) Read(n int) (b []byte, err error) {
 	if bn := r.buffered(); bn < n {
