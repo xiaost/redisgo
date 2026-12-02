@@ -10,21 +10,27 @@ go get github.com/xiaost/redisgo
 
 ## Benchmarks
 
-Compared against [redigo](https://github.com/gomodule/redigo) (`v1.9.3`), [go-redis/v9](https://github.com/redis/go-redis) (`v9.24.1`), and [rueidis](https://github.com/redis/rueidis) (`v1.0.80`, `DisableCache: true`) over a zero-allocation in-memory RESP2/RESP3 `net.Conn` (`go1.26.11`, Apple M5 Max, `GOMAXPROCS=18`, median of 3 runs):
+Compared against [redigo](https://github.com/gomodule/redigo) (`v1.9.3`), [go-redis/v9](https://github.com/redis/go-redis) (`v9.24.1`), and [rueidis](https://github.com/redis/rueidis) (`v1.0.80`, `DisableCache: true`) over a zero-allocation, full-duplex in-memory RESP2/RESP3 `net.Conn` with a 100 MiB GC ballast (`go1.26.11`, Apple M5 Max, `GOMAXPROCS=18`, median of 3 runs):
 
 | Scenario | `redisgo` | `redigo` | `go-redis/v9` | `rueidis` |
 | :--- | ---: | ---: | ---: | ---: |
-| `Set` (`SET k v EX 60`) | **121.2 ns** (0) | 208.0 ns (2) | 481.8 ns (4) | 222.3 ns (0) |
-| `GetString` (100 B) | **102.1 ns** (1) | 193.8 ns (5) | 399.4 ns (3) | 202.5 ns (1) |
-| `GetString` (`AppendBytes`) | **92.04 ns** (0) | — | — | — |
-| `GetLarge16KB` (copy) | 1,599 ns (1) | 1,629 ns (4) | 1,925 ns (3) | **1,297 ns** (1) |
-| `GetLarge16KB` (`WithReply`) | **243.6 ns** (0) | — | — | — |
-| `HMGetScan` (4 fields) | **236.8 ns** (1) | 444.4 ns (18) | 791.9 ns (17) | 376.0 ns (5) |
-| `Pipeline10` (10× `SET`) | **749.3 ns** (0) | 1,031 ns (11) | 2,034 ns (51) | 1,250 ns (3) |
-| `Tx` (2× `INCR`) | **290.8 ns** (0) | 395.1 ns (10) | 922.1 ns (22) | 595.0 ns (8) |
-| `ParallelGet` (18 goroutines) | **271.5 ns** (1) | 601.9 ns (5) | 827.1 ns (3) | 313.9 ns (1) |
+| `Set` (`SET k v EX 60`) | **145.5 ns** (0) | 232.7 ns (2) | 476.5 ns (4) | 245.0 ns (0) |
+| `GetString` (100 B) | **120.6 ns** (1) | 223.7 ns (5) | 432.2 ns (3) | 227.8 ns (1) |
+| `GetString` (`AppendBytes`) | **111.1 ns** (0) | — | — | — |
+| `GetLarge16KB` (copy) | 912.5 ns (1) | **845.7 ns** (4)\* | 1,169 ns (3) | 1,090 ns (1) |
+| `GetLarge16KB` (`WithReply`) | **291.1 ns** (0) | — | — | — |
+| `HMGetScan` (4 fields) | **261.3 ns** (1) | 482.4 ns (18) | 817.8 ns (17) | 403.8 ns (5) |
+| `Pipeline10` (10× `SET`) | **822.5 ns** (0) | 1,091 ns (11) | 2,054 ns (51) | 1,281 ns (3) |
+| `Tx` (2× `INCR`) | **330.1 ns** (0) | 429.8 ns (10) | 943.0 ns (22) | 590.4 ns (8) |
+| `ParallelGet` (18 goroutines) | **299.9 ns** (1) | 627.1 ns (5) | 821.2 ns (3) | 347.3 ns (1) |
 
-Cells show median latency (`ns/op`) with `(allocs/op)` in parentheses; bold marks the fastest result per row. `redisgo` also reaches **93.35 ns** (0) on `GetString` (`WithReply`), **394.0 ns** (0) on `GetLarge16KB` (`AppendBytes`), and **243.5 ns** (0) on `ParallelGet` (`WithReply`). See [benchmarks/README.md](benchmarks/README.md) for all 10 scenarios (including `Incr`, `MGet5`, `HGetAll10`, and `B/op`), methodology, and commands to run against the mock or a live Redis server.
+*Cells show median latency (`ns/op`) with `(allocs/op)` in parentheses; bold marks the fastest result per row.*
+
+- **Zero-alloc escape hatches**: `redisgo` also reaches **120.7 ns** (0) on `GetString` (`WithReply`), **429.9 ns** (0) on `GetLarge16KB` (`AppendBytes`), and **294.4 ns** (0) on `ParallelGet` (`WithReply`).
+- **Large-payload I/O (`GetLarge16KB`\*)**: `redigo` issues `3.00 reads/op` (bypassing its 4 KB `bufio.Reader`) vs. `1.00 reads/op` for the others. Over real loopback TCP (`MOCK_TCP=1`), `redisgo-bytes` (**16.1 µs**) beats `redigo` (`16.4 µs`), `go-redis` (`17.7 µs`), and `rueidis` (`18.5 µs`).
+- **Concurrent TCP (`ParallelGet`)**: Over loopback TCP (`MOCK_TCP=1`), `rueidis`'s auto-pipelining coalesces calls (`0.32 reads/op`) to **3.95 µs** vs. `9.44 µs` for pooled clients, while `redisgo`'s explicit `Pipeline10` runs 10 commands in **14.5 µs** (0 allocs).
+
+See [benchmarks/README.md](benchmarks/README.md) for full in-memory and loopback TCP tables, `reads/op` & `writes/op` metrics, methodology, and run commands.
 
 ## Quick Start
 
