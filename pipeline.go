@@ -8,7 +8,8 @@ import "context"
 const maxAutoDrain = 64
 
 // Pipeline batches commands on a Conn and reads their replies with sticky
-// send/flush error handling and read-buffer reuse.
+// send/flush error handling and read-buffer reuse. Recv methods flush first,
+// return replies in send order, and return ErrNoPending when none is left.
 //
 // A Pipeline is not safe for concurrent use and must not outlive the Conn or
 // Client.Pipeline callback it was obtained from.
@@ -208,6 +209,7 @@ func (p *Pipeline) Skip(n int) error {
 // RecvReply receives the next reply and passes it to fn. If Redis replied with
 // a top-level RESP error, RecvReply returns RedisError without calling fn.
 // A nil reply is passed to fn so it can inspect r.IsNil() or call getters.
+// Do not retain *Reply, RawBytes, or Array beyond fn.
 func (p *Pipeline) RecvReply(fn func(r *Reply) error) error {
 	if fn == nil {
 		return ErrInvalidArgType
@@ -238,7 +240,9 @@ func (p *Pipeline) RecvOK() (bool, error) {
 	return v, p.c.exitCtx(scope, err)
 }
 
-// RecvString receives the next reply and copies it into a string.
+// RecvString receives the next reply and copies it into a string (1 alloc).
+// To avoid the allocation, use RecvAppendBytes, or RecvReply for replies up
+// to 64KB.
 func (p *Pipeline) RecvString() (string, error) {
 	scope, err := p.beginRecv()
 	if err != nil {
@@ -248,7 +252,9 @@ func (p *Pipeline) RecvString() (string, error) {
 	return v, p.c.exitCtx(scope, err)
 }
 
-// RecvBytes receives the next reply and returns a copied byte slice.
+// RecvBytes receives the next reply and returns a copied byte slice (1 alloc).
+// To avoid the allocation, use RecvAppendBytes, or RecvReply for replies up
+// to 64KB.
 func (p *Pipeline) RecvBytes() ([]byte, error) {
 	scope, err := p.beginRecv()
 	if err != nil {
@@ -258,7 +264,8 @@ func (p *Pipeline) RecvBytes() ([]byte, error) {
 	return v, p.c.exitCtx(scope, err)
 }
 
-// RecvAppendBytes receives the next reply and appends its bytes to dst.
+// RecvAppendBytes receives the next reply and appends its bytes to dst. It
+// does not allocate when dst has room.
 func (p *Pipeline) RecvAppendBytes(dst []byte) ([]byte, error) {
 	scope, err := p.beginRecv()
 	if err != nil {

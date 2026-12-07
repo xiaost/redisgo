@@ -16,7 +16,8 @@ import (
 // Conn represents a single Redis connection.
 //
 // A Conn is not safe for concurrent use. Use Client to share connections
-// safely across goroutines.
+// safely across goroutines. An I/O, timeout, or protocol error closes the
+// Conn; Err reports it.
 type Conn struct {
 	conn  net.Conn
 	br    reader
@@ -41,7 +42,8 @@ type Conn struct {
 	wdlset   bool // a write deadline is set on conn
 }
 
-// NewConn wraps an existing net.Conn as a Redis Conn.
+// NewConn wraps an existing net.Conn as a Redis Conn. It sends no handshake;
+// use Dial for AUTH and SELECT.
 func NewConn(nc net.Conn, ops ...ConnOption) (*Conn, error) {
 	if nc == nil {
 		return nil, errors.New("redisgo: nil net.Conn")
@@ -211,6 +213,9 @@ func (c *Conn) timedOutByLimit(err error) bool {
 // Flush or RecvReply is called or the write buffer fills up.
 // Send returns ErrInvalidArgType without touching the connection if an arg has
 // an unsupported type.
+//
+// Read each reply with RecvReply; until then, other commands return
+// ErrPending. Prefer Pipeline for batching.
 func (c *Conn) Send(ctx context.Context, cmd string, args ...any) error {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -234,13 +239,16 @@ func (c *Conn) Flush(ctx context.Context) error {
 	return c.exitCtx(scope, c.flush())
 }
 
-// RecvReply receives the next reply from Redis and passes it to fn, reusing
-// the connection's read buffer with zero pinning. Intended for low-level
-// Send/RecvReply loops such as Pub/Sub and MONITOR.
+// RecvReply flushes buffered commands, receives the next reply from Redis, and
+// passes it to fn. The Reply aliases the read buffer and is valid only until
+// fn returns. Intended for low-level Send/RecvReply loops such as Pub/Sub and
+// MONITOR.
 //
 // If Redis replies with a top-level RESP error, RecvReply returns RedisError
 // without calling fn. When ctx has a Done channel (e.g. context.WithCancel),
-// canceling ctx unblocks a waiting read via SetReadDeadline.
+// canceling ctx unblocks a waiting read via SetReadDeadline and closes the
+// Conn; watching such a ctx allocates on every call. Dial with
+// WithReadTimeout(0) for Pub/Sub.
 func (c *Conn) RecvReply(ctx context.Context, fn func(r *Reply) error) error {
 	if c == nil {
 		return ErrClosed
@@ -299,6 +307,8 @@ func (c *Conn) RecvReply(ctx context.Context, fn func(r *Reply) error) error {
 // Pipeline returns a Pipeline bound to c for batching commands and reading
 // their replies without allocating a Reply per command. It returns ErrPending
 // if c already has unread pending replies from earlier Send calls.
+// The Pipeline uses ctx for all its I/O; read or Drain every reply before
+// using c for anything else. A Conn has one Pipeline, which a later call resets.
 func (c *Conn) Pipeline(ctx context.Context) (*Pipeline, error) {
 	if c == nil {
 		return nil, ErrClosed
@@ -318,7 +328,8 @@ func (c *Conn) Pipeline(ctx context.Context) (*Pipeline, error) {
 	return &c.pipe, nil
 }
 
-// Tx runs fn inside a Redis MULTI/EXEC transaction on c.
+// Tx runs fn inside a Redis MULTI/EXEC transaction on c. See Tx for commit
+// and abort rules.
 func (c *Conn) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 	if fn == nil {
 		return ErrInvalidArgType
@@ -1114,9 +1125,9 @@ func (c *Conn) doScanPage(cmd string, args []any) (uint64, []string, error) {
 
 // Public Conn command methods — 100% signature-aligned with Client.
 
-// Exec sends cmd and discards the reply, returning only network, protocol,
-// or RedisError errors. Nil replies ($-1 / *-1) return nil; use OK when you
-// need to distinguish "+OK" from nil (such as SET NX).
+// Exec sends cmd and discards the reply, returning an error reply as
+// RedisError. Nil replies ($-1 / *-1) return nil; use OK when you need to
+// distinguish "+OK" from nil (such as SET NX).
 func (c *Conn) Exec(ctx context.Context, cmd string, args ...any) error {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1135,7 +1146,9 @@ func (c *Conn) OK(ctx context.Context, cmd string, args ...any) (bool, error) {
 	return v, c.exitCtx(scope, err)
 }
 
-// String sends cmd and returns the reply copied into a string.
+// String sends cmd and returns the reply as a string (1 alloc), or ErrNil for
+// a nil reply. To avoid the allocation, use AppendBytes, or WithReply for
+// replies up to 64KB.
 func (c *Conn) String(ctx context.Context, cmd string, args ...any) (string, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1145,7 +1158,9 @@ func (c *Conn) String(ctx context.Context, cmd string, args ...any) (string, err
 	return v, c.exitCtx(scope, err)
 }
 
-// Bytes sends cmd and returns a copied byte slice safe to retain and mutate.
+// Bytes sends cmd and returns the reply as an owned []byte (1 alloc), or ErrNil
+// for a nil reply. To avoid the allocation, use AppendBytes, or WithReply for
+// replies up to 64KB.
 func (c *Conn) Bytes(ctx context.Context, cmd string, args ...any) ([]byte, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1155,8 +1170,10 @@ func (c *Conn) Bytes(ctx context.Context, cmd string, args ...any) ([]byte, erro
 	return v, c.exitCtx(scope, err)
 }
 
-// AppendBytes sends cmd and appends the reply bytes to dst.
-// Reusing a pre-allocated dst achieves zero allocations.
+// AppendBytes sends cmd and appends the reply to dst, like append. It does not
+// allocate when dst has room:
+//
+//	buf, err = conn.AppendBytes(ctx, buf[:0], "GET", key)
 func (c *Conn) AppendBytes(ctx context.Context, dst []byte, cmd string, args ...any) ([]byte, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1237,7 +1254,7 @@ func (c *Conn) StringMap(ctx context.Context, cmd string, args ...any) (map[stri
 }
 
 // Run executes a Command (from Cmd or Script.Cmd) and discards its reply,
-// returning only network, protocol, or RedisError errors.
+// returning an error reply as RedisError.
 func (c *Conn) Run(ctx context.Context, cmd Command) error {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1258,7 +1275,8 @@ func (c *Conn) Scan(ctx context.Context, cmd Command, dest ...any) error {
 
 // WithReply executes a Command (from Cmd or Script.Cmd) and passes the reply
 // to fn. If Redis replies with a top-level RESP error, WithReply returns
-// RedisError without calling fn. Do not retain *Reply or RawBytes beyond fn.
+// RedisError without calling fn. Inside fn, Reply.RawBytes reads the reply in
+// place, without a copy; do not retain *Reply, RawBytes, or Array beyond fn.
 func (c *Conn) WithReply(ctx context.Context, cmd Command, fn func(r *Reply) error) error {
 	if ctx == nil || ctx.Done() == nil {
 		return c.doWithReply(cmd, fn)
@@ -1298,7 +1316,7 @@ func (c *Conn) LoadScript(ctx context.Context, sc *Script) error {
 }
 
 // ScanPage executes a single page of SCAN/SSCAN/HSCAN/ZSCAN and returns the
-// next cursor and elements.
+// next cursor and elements. HSCAN and ZSCAN pairs are returned flat.
 func (c *Conn) ScanPage(ctx context.Context, cmd string, args ...any) (uint64, []string, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {

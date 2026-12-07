@@ -10,7 +10,8 @@ var (
 	ErrNil = errors.New("redisgo: nil")
 	// ErrClosed is returned when an operation is attempted on a closed Client or Conn.
 	ErrClosed = errors.New("redisgo: closed")
-	// ErrProtocol is returned when a malformed RESP reply is received.
+	// ErrProtocol is returned when a malformed RESP reply is received, or one
+	// exceeding 512MB per bulk string or 64 levels of array nesting.
 	ErrProtocol = errors.New("redisgo: protocol error")
 	// ErrTypeMismatch is returned when a reply has an unexpected RESP type or shape.
 	ErrTypeMismatch = errors.New("redisgo: type mismatch")

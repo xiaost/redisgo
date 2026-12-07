@@ -22,8 +22,12 @@ func Dial(ctx context.Context, addr string, ops ...DialOption) (*Conn, error) {
 	return dialWithOptions(ctx, addr, o)
 }
 
-// DialURL parses a Redis URL ("redis://", "rediss://", or "unix://") and
-// connects to it. Explicit ops override settings parsed from the URL.
+// DialURL parses a Redis URL and connects to it. Explicit ops override
+// settings parsed from the URL. "rediss" enables TLS:
+//
+//	redis://[user[:password]@]host[:port][/db]
+//	rediss://[user[:password]@]host[:port][/db]
+//	unix://[user[:password]@]/path/to/redis.sock[?db=N]
 func DialURL(ctx context.Context, rawurl string, ops ...DialOption) (*Conn, error) {
 	addr, base, err := parseDialURL(rawurl)
 	if err != nil {

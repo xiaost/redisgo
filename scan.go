@@ -18,7 +18,8 @@ type ScanOption struct {
 	num  int64
 }
 
-// WithMatch filters iterated elements using Redis MATCH pattern.
+// WithMatch filters iterated elements using Redis MATCH pattern. An empty
+// pattern does not filter.
 func WithMatch(pattern string) ScanOption {
 	return ScanOption{kind: scanOptMatch, str: pattern}
 }

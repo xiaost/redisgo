@@ -9,10 +9,10 @@ var (
 )
 
 // Tx represents a Redis MULTI/EXEC transaction inside a Client.Tx or Conn.Tx
-// callback. Commands queued with Send record sticky errors; if the callback
-// returns nil without calling Exec, ExecScan, ExecReply, or Discard, Exec is
-// called automatically. If the callback returns an error or a queued Send
-// failed, the transaction is aborted without committing.
+// callback. Commands queued with Send record sticky errors. Unless the callback
+// called Exec, ExecScan, ExecReply, or Discard itself, the transaction is
+// committed with Exec when the callback returns nil, and discarded when it
+// returns an error or a queued Send failed.
 type Tx struct {
 	c            *Conn
 	err          error
@@ -169,7 +169,8 @@ func (tx *Tx) Exec() error {
 
 // ExecScan commits the transaction and unpacks the EXEC reply array strictly
 // positionally into dest using Reply.ScanElements. Passing nil skips a command
-// result while still surfacing any RedisError in that slot.
+// result while still surfacing any RedisError in that slot. An unpacking error
+// does not undo the commit.
 func (tx *Tx) ExecScan(dest ...any) error {
 	r, err := tx.execRaw()
 	if err != nil {
@@ -181,7 +182,7 @@ func (tx *Tx) ExecScan(dest ...any) error {
 }
 
 // ExecReply commits the transaction and passes the EXEC array Reply to fn.
-// Do not retain *Reply or slices from RawBytes beyond fn.
+// Do not retain *Reply or slices from RawBytes or Array beyond fn.
 func (tx *Tx) ExecReply(fn func(r *Reply) error) error {
 	if fn == nil {
 		return ErrInvalidArgType

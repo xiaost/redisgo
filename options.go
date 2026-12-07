@@ -11,7 +11,7 @@ import (
 // NetDialFunc establishes a raw network connection for Dial, DialURL, Open, and OpenURL.
 type NetDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
-// DialFunc creates a Redis Conn for a Client pool.
+// DialFunc creates a ready-to-use Redis Conn for a Client pool.
 type DialFunc func(ctx context.Context) (*Conn, error)
 
 // Option configures Open and OpenURL.
@@ -186,6 +186,7 @@ func validateClientOptions(o *clientOptions) error {
 }
 
 // WithReadBuffer sets the read buffer size of a connection (default 2048).
+// It grows for larger replies, and growth up to about 64KB is kept for reuse.
 func WithReadBuffer(sz int) ConnOption {
 	return connOptionFunc(func(o *connOptions) {
 		o.rbuf = sz
@@ -193,6 +194,7 @@ func WithReadBuffer(sz int) ConnOption {
 }
 
 // WithWriteBuffer sets the write buffer size of a connection (default 2048).
+// A larger buffer batches more pipelined commands per write.
 func WithWriteBuffer(sz int) ConnOption {
 	return connOptionFunc(func(o *connOptions) {
 		o.wbuf = sz
@@ -200,7 +202,7 @@ func WithWriteBuffer(sz int) ConnOption {
 }
 
 // WithReadTimeout sets the per-reply read timeout of a connection (default 30s).
-// Zero disables the read timeout.
+// Zero disables the read timeout, as Pub/Sub and long blocking commands need.
 func WithReadTimeout(t time.Duration) ConnOption {
 	return connOptionFunc(func(o *connOptions) {
 		o.rtimeout = t
@@ -231,6 +233,7 @@ func WithNetwork(network string) DialOption {
 }
 
 // WithDialTimeout sets the timeout for dialing and handshake (default 5s).
+// Zero disables it.
 func WithDialTimeout(t time.Duration) DialOption {
 	return dialOptionFunc(func(o *dialOptions) {
 		o.dialTimeout = t
@@ -288,7 +291,8 @@ func WithDialer(fn DialFunc) Option {
 }
 
 // WithMaxIdle limits the number of idle connections kept in the pool (default 16).
-// When n <= 0, connections are never kept idle.
+// When n <= 0, connections are never kept idle. Set it near peak concurrency
+// to avoid redialing.
 func WithMaxIdle(n int) Option {
 	return clientOptionFunc(func(o *clientOptions) {
 		o.maxIdle = max(n, 0)
@@ -297,13 +301,15 @@ func WithMaxIdle(n int) Option {
 
 // WithMaxActive limits the total number of connections owned by the pool,
 // including idle ones. When n <= 0 (default), the number of connections is unlimited.
+// At the limit, calls wait for a free connection until ctx is done.
 func WithMaxActive(n int) Option {
 	return clientOptionFunc(func(o *clientOptions) {
 		o.maxActive = int64(max(n, 0))
 	})
 }
 
-// WithMaxIdleTime sets the maximum duration a connection may stay idle in the pool.
+// WithMaxIdleTime sets the maximum duration a connection may stay idle in the pool,
+// checked when it is next borrowed.
 // Zero (default) disables idle expiration and avoids reading the clock on the hot path.
 func WithMaxIdleTime(t time.Duration) Option {
 	return clientOptionFunc(func(o *clientOptions) {
@@ -311,7 +317,8 @@ func WithMaxIdleTime(t time.Duration) Option {
 	})
 }
 
-// WithMaxConnTime sets the maximum lifetime of a pooled connection since creation.
+// WithMaxConnTime sets the maximum lifetime of a pooled connection since creation,
+// checked when it is borrowed or returned.
 // Zero (default) disables lifetime expiration.
 func WithMaxConnTime(t time.Duration) Option {
 	return clientOptionFunc(func(o *clientOptions) {

@@ -45,7 +45,8 @@ func (t ReplyType) String() string {
 }
 
 // Optional represents a nullable Redis value for Scan and ScanElements
-// destinations without per-element heap allocations.
+// destinations, with no pointer per value. Valid is false when Redis replied
+// nil.
 type Optional[T any] struct {
 	Value T
 	Valid bool
@@ -79,7 +80,8 @@ var emptyBytes = []byte{}
 
 // Reply represents a parsed RESP reply passed to WithReply, RecvReply, or
 // Tx.ExecReply callbacks. A Reply is reused once its callback returns; do not
-// retain *Reply or slices returned by RawBytes beyond the callback.
+// retain *Reply or slices returned by RawBytes and Array beyond the callback.
+// The other getters return copies that are safe to retain.
 type Reply struct {
 	t     ReplyType
 	hide  uint32 // array[:hide] may keep nested arrays, see unhide
@@ -160,7 +162,8 @@ func (r *Reply) RawBytes() ([]byte, error) {
 }
 
 // Bytes returns a copied byte slice of a simple or bulk string, safe to retain
-// and mutate after the callback returns.
+// and mutate after the callback returns (1 alloc). Use RawBytes or AppendBytes
+// to avoid the allocation.
 func (r *Reply) Bytes() ([]byte, error) {
 	if r.t != ReplySimpleString && r.t != ReplyBulkString {
 		return nil, r.mismatch()
@@ -174,7 +177,7 @@ func (r *Reply) Bytes() ([]byte, error) {
 }
 
 // AppendBytes appends the bytes of a simple or bulk string to dst and returns
-// the extended slice. Reusing a pre-allocated dst achieves zero allocations.
+// the extended slice. It does not allocate when dst has room.
 func (r *Reply) AppendBytes(dst []byte) ([]byte, error) {
 	if r.t != ReplySimpleString && r.t != ReplyBulkString {
 		return dst, r.mismatch()
@@ -194,7 +197,8 @@ func constSimpleString(b []byte) (string, bool) {
 	return "", false
 }
 
-// String returns a copy of a simple or bulk string as a Go string.
+// String returns a copy of a simple or bulk string as a Go string (1 alloc).
+// Use RawBytes to avoid the allocation.
 func (r *Reply) String() (string, error) {
 	switch r.t {
 	case ReplyBulkString:
@@ -288,8 +292,8 @@ func (r *Reply) Bool() (bool, error) {
 	return false, r.mismatch()
 }
 
-// Array returns the elements of a RESP array reply. The returned slice is only
-// valid until the enclosing callback returns.
+// Array returns the elements of a RESP array reply in place, without a copy.
+// The returned slice is only valid until the enclosing callback returns.
 func (r *Reply) Array() ([]Reply, error) {
 	if r.t != ReplyArray {
 		return nil, r.mismatch()
@@ -805,7 +809,7 @@ func isOptionalScalarDest(dst any) bool {
 //
 // Supported destination types are:
 //   - Scalars: *string, *[]byte, *int, *int64, *uint64, *float64, *bool
-//   - Optional scalars: *Optional[T] for each scalar T above (0 allocs)
+//   - Optional scalars: *Optional[T] for each scalar T above
 //   - Slices: *[]string, *[][]byte, *[]int, *[]int64, *[]uint64, *[]float64,
 //     *[]bool, and *[]Optional[T] for each scalar T
 //   - Maps: *map[string]string, *map[string]int64, *map[string]float64
@@ -818,7 +822,12 @@ func isOptionalScalarDest(dst any) bool {
 // Tx.ExecScan) when unpacking an array of nested command replies such as EXEC.
 //
 // A top-level nil reply sets Valid=false when len(dest) == 1 and dest[0] is an
-// *Optional[T]; otherwise it returns ErrNil.
+// *Optional[T]; otherwise it returns ErrNil. In a positional unpack, dest may
+// be shorter than the array, and a nil element yields the zero value, or
+// Valid=false for an Optional.
+//
+// Numeric and bool destinations, plain or Optional, do not allocate, and
+// *[]byte reuses the destination's capacity.
 func (r *Reply) Scan(dest ...any) error {
 	switch r.t {
 	case ReplyError:
@@ -843,7 +852,7 @@ func (r *Reply) Scan(dest ...any) error {
 }
 
 // ScanElements unpacks a RESP array reply strictly positionally into dest,
-// matching r.array[i] to dest[i] even when len(dest) == 1 and dest[0] is a
+// matching element i to dest[i] even when len(dest) == 1 and dest[0] is a
 // slice or map pointer (for example, unpacking a single-command EXEC reply).
 func (r *Reply) ScanElements(dest ...any) error {
 	switch r.t {

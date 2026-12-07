@@ -52,7 +52,7 @@ type Client struct {
 }
 
 // Open creates a Client connected to addr with the given options.
-// Connections are dialed lazily on first use.
+// Connections are dialed lazily on first use; call Ping to verify connectivity.
 func Open(addr string, ops ...Option) (*Client, error) {
 	o, err := applyClientOptions(defaultClientOptions, ops)
 	if err != nil {
@@ -61,8 +61,8 @@ func Open(addr string, ops ...Option) (*Client, error) {
 	return newClient(addr, o)
 }
 
-// OpenURL parses a Redis URL ("redis://", "rediss://", or "unix://") and
-// creates a Client. Explicit ops override settings parsed from the URL.
+// OpenURL parses a Redis URL (see DialURL) and creates a Client. Explicit ops
+// override settings parsed from the URL.
 func OpenURL(rawurl string, ops ...Option) (*Client, error) {
 	addr, baseDial, err := parseDialURL(rawurl)
 	if err != nil {
@@ -116,7 +116,8 @@ func newClient(addr string, o clientOptions) (*Client, error) {
 	return c, nil
 }
 
-// Stats returns a point-in-time snapshot of the pool's connection counts.
+// Stats returns the pool's connection counts, which are sampled without
+// locking and approximate under concurrent use.
 func (c *Client) Stats() PoolStats {
 	if c == nil {
 		return PoolStats{}
@@ -405,9 +406,9 @@ func (c *Client) end(ic idleConn, err error) error {
 
 // Core command execution methods — 100% signature-aligned with Conn.
 
-// Exec sends cmd and discards the reply, returning only network, protocol,
-// or RedisError errors. Nil replies ($-1 / *-1) return nil; use OK when you
-// need to distinguish "+OK" from nil (such as SET NX).
+// Exec sends cmd and discards the reply, returning an error reply as
+// RedisError. Nil replies ($-1 / *-1) return nil; use OK when you need to
+// distinguish "+OK" from nil (such as SET NX).
 func (c *Client) Exec(ctx context.Context, cmd string, args ...any) error {
 	ic, err := c.begin(ctx)
 	if err != nil {
@@ -426,7 +427,9 @@ func (c *Client) OK(ctx context.Context, cmd string, args ...any) (bool, error) 
 	return v, c.end(ic, err)
 }
 
-// String sends cmd and returns the reply copied into a string.
+// String sends cmd and returns the reply as a string (1 alloc), or ErrNil for
+// a nil reply. To avoid the allocation, use AppendBytes, or WithReply for
+// replies up to 64KB.
 func (c *Client) String(ctx context.Context, cmd string, args ...any) (string, error) {
 	ic, err := c.begin(ctx)
 	if err != nil {
@@ -436,7 +439,9 @@ func (c *Client) String(ctx context.Context, cmd string, args ...any) (string, e
 	return v, c.end(ic, err)
 }
 
-// Bytes sends cmd and returns a copied byte slice safe to retain and mutate.
+// Bytes sends cmd and returns the reply as an owned []byte (1 alloc), or ErrNil
+// for a nil reply. To avoid the allocation, use AppendBytes, or WithReply for
+// replies up to 64KB.
 func (c *Client) Bytes(ctx context.Context, cmd string, args ...any) ([]byte, error) {
 	ic, err := c.begin(ctx)
 	if err != nil {
@@ -446,8 +451,10 @@ func (c *Client) Bytes(ctx context.Context, cmd string, args ...any) ([]byte, er
 	return v, c.end(ic, err)
 }
 
-// AppendBytes sends cmd and appends the reply bytes to dst.
-// Reusing a pre-allocated dst achieves zero allocations.
+// AppendBytes sends cmd and appends the reply to dst, like append. It does not
+// allocate when dst has room:
+//
+//	buf, err = client.AppendBytes(ctx, buf[:0], "GET", key)
 func (c *Client) AppendBytes(ctx context.Context, dst []byte, cmd string, args ...any) ([]byte, error) {
 	ic, err := c.begin(ctx)
 	if err != nil {
@@ -528,7 +535,7 @@ func (c *Client) StringMap(ctx context.Context, cmd string, args ...any) (map[st
 }
 
 // Run executes a Command (from Cmd or Script.Cmd) and discards its reply,
-// returning only network, protocol, or RedisError errors.
+// returning an error reply as RedisError.
 func (c *Client) Run(ctx context.Context, cmd Command) error {
 	ic, err := c.begin(ctx)
 	if err != nil {
@@ -549,7 +556,8 @@ func (c *Client) Scan(ctx context.Context, cmd Command, dest ...any) error {
 
 // WithReply executes a Command (from Cmd or Script.Cmd) and passes the reply
 // to fn. If Redis replies with a top-level RESP error, WithReply returns
-// RedisError without calling fn. Do not retain *Reply or RawBytes beyond fn.
+// RedisError without calling fn. Inside fn, Reply.RawBytes reads the reply in
+// place, without a copy; do not retain *Reply, RawBytes, or Array beyond fn.
 func (c *Client) WithReply(ctx context.Context, cmd Command, fn func(r *Reply) error) error {
 	if fn == nil {
 		return ErrInvalidArgType
@@ -584,7 +592,7 @@ func (c *Client) LoadScript(ctx context.Context, sc *Script) error {
 }
 
 // ScanPage executes a single page of SCAN/SSCAN/HSCAN/ZSCAN and returns the
-// next cursor and elements.
+// next cursor and elements. HSCAN and ZSCAN pairs are returned flat.
 func (c *Client) ScanPage(ctx context.Context, cmd string, args ...any) (uint64, []string, error) {
 	ic, err := c.begin(ctx)
 	if err != nil {
@@ -784,11 +792,9 @@ func (c *Client) WithConn(ctx context.Context, fn func(conn *Conn) error) error 
 // to it, and returns the connection to the pool.
 //
 // If fn returns nil, any unread replies are flushed and drained. If fn returns
-// a non-fatal error after commands have already been written to the network
-// and at most 64 replies remain unread, Pipeline automatically drains them to
-// keep the connection pooled while preserving fn's error; if nothing has been
-// flushed to the network yet, buffered commands are dropped and the connection
-// is closed without flushing.
+// an error, Pipeline returns it. The connection then stays pooled only if every
+// command sent was flushed and at most 64 replies are unread, which are
+// drained; otherwise it is closed and unflushed commands are dropped.
 func (c *Client) Pipeline(ctx context.Context, fn func(p *Pipeline) error) error {
 	if fn == nil {
 		return ErrInvalidArgType
@@ -818,7 +824,7 @@ func (c *Client) Pipeline(ctx context.Context, fn func(p *Pipeline) error) error
 }
 
 // Tx borrows a connection from the pool and runs fn inside a Redis MULTI/EXEC
-// transaction.
+// transaction. See Tx for commit and abort rules.
 func (c *Client) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 	if fn == nil {
 		return ErrInvalidArgType
@@ -843,7 +849,8 @@ func (c *Client) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 // Watch borrows a connection, runs WATCH on keys, and invokes fn so it can read
 // watched keys and commit via conn.Tx(ctx, ...). If fn returns without ending
 // the watch and the connection is healthy, Watch automatically sends UNWATCH
-// so the connection can be returned to the pool.
+// so the connection can be returned to the pool. If a watched key changed,
+// conn.Tx returns ErrTxAborted and the caller may retry Watch.
 func (c *Client) Watch(ctx context.Context, keys []string, fn func(conn *Conn) error) error {
 	if fn == nil || len(keys) == 0 {
 		return ErrInvalidArgType
