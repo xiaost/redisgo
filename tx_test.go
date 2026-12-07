@@ -290,7 +290,7 @@ func TestTxRejectsControlCommands(t *testing.T) {
 	defer cli.Close()
 	ctx := context.Background()
 
-	for _, ctrl := range []string{"MULTI", "multi", "EXEC", "exec", "DISCARD", "discard"} {
+	for _, ctrl := range []string{"MULTI", "multi", "EXEC", "exec", "DISCARD", "discard", "RESET", "reset"} {
 		err := cli.Tx(ctx, func(tx *Tx) error {
 			tx.Send("SET", "k", "v")
 			tx.Send(ctrl)

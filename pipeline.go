@@ -30,8 +30,12 @@ func (p *Pipeline) Send(cmd string, args ...any) {
 		p.err = ErrClosed
 		return
 	}
+	if p.c.inTx() {
+		p.err = ErrPending
+		return
+	}
 	if p.ctx == nil {
-		if err := p.c.send(cmd, args, false); err != nil {
+		if err := p.c.send(cmd, args, sendReply); err != nil {
 			p.err = err
 			return
 		}
@@ -43,7 +47,7 @@ func (p *Pipeline) Send(cmd string, args ...any) {
 		p.err = err
 		return
 	}
-	err = p.c.exitCtx(scope, p.c.send(cmd, args, false))
+	err = p.c.exitCtx(scope, p.c.send(cmd, args, sendReply))
 	if err != nil {
 		p.err = err
 		return
@@ -107,6 +111,10 @@ func (p *Pipeline) Flush() error {
 	if p.err != nil {
 		return p.err
 	}
+	if p.c.inTx() {
+		p.err = ErrPending
+		return p.err
+	}
 	scope, err := p.c.enterCtx(p.ctx)
 	if err != nil {
 		p.err = err
@@ -126,6 +134,9 @@ func (p *Pipeline) beginRecv() (ctxScope, error) {
 	}
 	if p.err != nil {
 		return ctxScope{}, p.err
+	}
+	if p.c.hold != 0 {
+		return ctxScope{}, ErrPending
 	}
 	if p.n <= 0 {
 		return ctxScope{}, ErrNoPending
@@ -169,6 +180,9 @@ func (p *Pipeline) Skip(n int) error {
 	if n == 0 {
 		return p.c.Err()
 	}
+	if p.c.hold != 0 {
+		return ErrPending
+	}
 	if n > p.n {
 		return ErrNoPending
 	}
@@ -208,6 +222,7 @@ func (p *Pipeline) RecvReply(fn func(r *Reply) error) error {
 		return p.c.exitCtx(scope, re)
 	}
 	defer p.c.finishReply(scope)
+	p.c.hold |= holdReply
 	return fn(r)
 }
 
@@ -355,6 +370,9 @@ func (p *Pipeline) Drain() error {
 			return p.err
 		}
 		return err
+	}
+	if p.c.hold != 0 {
+		return ErrPending
 	}
 	scope, err := p.c.enterCtx(p.ctx)
 	if err != nil {

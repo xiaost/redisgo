@@ -427,3 +427,28 @@ func TestPipelineCanceledCtxPreservesLenAndPanicRestoresScope(t *testing.T) {
 		t.Fatalf("expect second reply after panic recovery, got %q err=%v", s, err)
 	}
 }
+
+func TestPipelineRejectsPushCommands(t *testing.T) {
+	ctx := context.Background()
+	// A SUBSCRIBE to two channels gets two replies, which would leave the
+	// Pipeline one reply short for every command after it.
+	for _, cmd := range []string{"SUBSCRIBE", "psubscribe", "MONITOR"} {
+		c, err := NewConn(&FakeConn{reply: []byte("+PONG\r\n")}, WithTimeout(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := c.Pipeline(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Send(cmd, "a", "b")
+		p.Send("PING")
+		if err := p.Err(); err != ErrPushMode {
+			t.Fatalf("%s: expect ErrPushMode, got %v", cmd, err)
+		}
+		if p.Len() != 0 || c.Pending() != 0 || c.state != 0 {
+			t.Fatalf("%s: expect nothing sent, len=%d pending=%d state=%d", cmd, p.Len(), c.Pending(), c.state)
+		}
+		c.Close()
+	}
+}

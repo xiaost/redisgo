@@ -20,11 +20,13 @@ var (
 	// ErrTxAborted is returned by Tx.Exec* when Redis aborts a watched transaction
 	// (EXEC replied with a nil array).
 	ErrTxAborted = errors.New("redisgo: transaction aborted")
-	// ErrPending is returned when a synchronous command, Pipeline, or Tx is started
-	// on a Conn that still has unread pending replies from Send.
-	ErrPending = errors.New("redisgo: unread pending replies")
-	// ErrPushMode is returned when a request/reply command is attempted on a Conn
-	// in pub/sub or MONITOR push mode.
+	// ErrPending is returned when a Conn cannot take the call yet: it has unread
+	// replies from Send, one of its reply callbacks is running, or a Tx callback
+	// owns it.
+	ErrPending = errors.New("redisgo: conn busy with unread replies or a running callback")
+	// ErrPushMode is returned when a subscribe, unsubscribe, or MONITOR command
+	// is sent other than with Conn.Send, or a request/reply command is attempted
+	// on a Conn in pub/sub or MONITOR push mode.
 	ErrPushMode = errors.New("redisgo: pub/sub and MONITOR require Send and RecvReply")
 	// ErrClientReply is returned when CLIENT REPLY OFF or SKIP is attempted.
 	ErrClientReply = errors.New("redisgo: CLIENT REPLY OFF and SKIP are not supported")

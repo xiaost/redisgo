@@ -597,3 +597,239 @@ func TestLargeBulkDirectRead(t *testing.T) {
 		t.Fatalf("bad CRLF large bulk: got=%q err=%v cerr=%v", gotBad, err, cBad.Err())
 	}
 }
+
+func TestReplyCallbackRejectsReentrantReads(t *testing.T) {
+	ctx := context.Background()
+	c, err := NewConn(&FakeConn{reply: []byte("$1\r\na\r\n")}, WithTimeout(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// Reading another reply inside the callback would reset r and reuse the
+	// buffer raw aliases, so every such call is rejected before sending.
+	err = c.WithReply(ctx, Cmd("GET", "k"), func(r *Reply) error {
+		raw, err := r.RawBytes()
+		if err != nil {
+			return err
+		}
+		calls := map[string]func() error{
+			"String":    func() error { _, err := c.String(ctx, "GET", "k"); return err },
+			"Exec":      func() error { return c.Exec(ctx, "PING") },
+			"WithReply": func() error { return c.WithReply(ctx, Cmd("GET", "k"), func(*Reply) error { return nil }) },
+			"RecvReply": func() error { return c.RecvReply(ctx, func(*Reply) error { return nil }) },
+			"Pipeline":  func() error { _, err := c.Pipeline(ctx); return err },
+			"Tx":        func() error { return c.Tx(ctx, func(*Tx) error { return nil }) },
+		}
+		for name, call := range calls {
+			if err := call(); err != ErrPending {
+				t.Errorf("%s inside callback: expect ErrPending, got %v", name, err)
+			}
+		}
+		if s, err := r.String(); err != nil || s != "a" || string(raw) != "a" || c.Pending() != 0 {
+			t.Errorf("reply changed inside callback: %q %q err=%v pending=%d", s, raw, err, c.Pending())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, err := c.String(ctx, "GET", "k"); err != nil || s != "a" {
+		t.Fatalf("after callback: %q, %v", s, err)
+	}
+
+	// The other entry points with a callback hold the reply the same way.
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	inside := func(name string) func(r *Reply) error {
+		return func(r *Reply) error {
+			if err := c.Exec(ctx, "PING"); err != ErrPending {
+				t.Errorf("Exec inside %s: expect ErrPending, got %v", name, err)
+			}
+			if err := c.RecvReply(ctx, func(*Reply) error { return nil }); err != ErrPending {
+				t.Errorf("RecvReply inside %s: expect ErrPending, got %v", name, err)
+			}
+			if raw, err := r.RawBytes(); err != nil || string(raw) != "a" {
+				t.Errorf("reply changed inside %s: %q, %v", name, raw, err)
+			}
+			return nil
+		}
+	}
+	if err := c.WithReply(cctx, Cmd("GET", "k"), inside("WithReply with a cancelable ctx")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Send(ctx, "GET", "k"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RecvReply(ctx, inside("RecvReply")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Send(ctx, "GET", "k"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RecvReply(cctx, inside("RecvReply with a cancelable ctx")); err != nil {
+		t.Fatal(err)
+	}
+
+	// A panic in the callback ends it too.
+	func() {
+		defer func() { _ = recover() }()
+		_ = c.WithReply(ctx, Cmd("GET", "k"), func(*Reply) error { panic("boom") })
+	}()
+	if s, err := c.String(ctx, "GET", "k"); err != nil || s != "a" {
+		t.Fatalf("after panic: %q, %v", s, err)
+	}
+
+	// Pipeline and Tx callbacks are covered alike.
+	p, err := c.Pipeline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Send("GET", "k")
+	p.Send("GET", "k")
+	err = p.RecvReply(func(r *Reply) error {
+		if _, err := p.RecvString(); err != ErrPending {
+			t.Errorf("RecvString inside callback: expect ErrPending, got %v", err)
+		}
+		if err := p.Skip(1); err != ErrPending {
+			t.Errorf("Skip inside callback: expect ErrPending, got %v", err)
+		}
+		if err := p.Drain(); err != ErrPending {
+			t.Errorf("Drain inside callback: expect ErrPending, got %v", err)
+		}
+		if s, err := r.String(); err != nil || s != "a" || p.Len() != 1 {
+			t.Errorf("reply changed inside callback: %q err=%v len=%d", s, err, p.Len())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With no reply left, the callback still gets ErrPending, not ErrNoPending.
+	err = p.RecvReply(func(*Reply) error {
+		if _, err := p.RecvString(); err != ErrPending {
+			t.Errorf("RecvString inside last callback: expect ErrPending, got %v", err)
+		}
+		if err := p.Skip(1); err != ErrPending {
+			t.Errorf("Skip inside last callback: expect ErrPending, got %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tc, err := NewConn(&FakeConn{reply: []byte("+OK\r\n+QUEUED\r\n*1\r\n:1\r\n")}, WithTimeout(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tc.Close()
+	tp, err := tc.Pipeline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = tc.Tx(ctx, func(tx *Tx) error {
+		tx.Send("INCR", "k")
+		// Only the Tx may use the Conn: it counts the replies it reads.
+		if err := tc.Send(ctx, "INCR", "k"); err != ErrPending {
+			t.Errorf("Send inside Tx: expect ErrPending, got %v", err)
+		}
+		if err := tc.RecvReply(ctx, func(*Reply) error { return tx.Exec() }); err != ErrPending {
+			t.Errorf("RecvReply inside Tx: expect ErrPending, got %v", err)
+		}
+		if tp.Send("INCR", "k"); tp.Err() != ErrPending {
+			t.Errorf("Pipeline.Send inside Tx: expect ErrPending, got %v", tp.Err())
+		}
+		if err := tc.Flush(ctx); err != ErrPending {
+			t.Errorf("Flush inside Tx: expect ErrPending, got %v", err)
+		}
+		if tx.Len() != 1 || tc.Pending() != 2 || tc.writes != 0 {
+			t.Errorf("expect MULTI and one command unsent, len=%d pending=%d writes=%d", tx.Len(), tc.Pending(), tc.writes)
+		}
+		err := tx.ExecReply(func(r *Reply) error {
+			if err := tc.Exec(ctx, "PING"); err != ErrPending {
+				t.Errorf("Exec inside ExecReply: expect ErrPending, got %v", err)
+			}
+			if err := tc.Send(ctx, "PING"); err != ErrPending {
+				t.Errorf("Send inside ExecReply: expect ErrPending, got %v", err)
+			}
+			if aa, err := r.Array(); err != nil || len(aa) != 1 {
+				t.Errorf("reply changed inside callback: %v, %v", aa, err)
+			}
+			return nil
+		})
+		// The Tx keeps the Conn after EXEC, until its callback returns: a
+		// nested Tx would replace the state the outer one still reads.
+		calls := map[string]func() error{
+			"Tx":   func() error { return tc.Tx(ctx, func(*Tx) error { return nil }) },
+			"Exec": func() error { return tc.Exec(ctx, "PING") },
+			"Send": func() error { return tc.Send(ctx, "PING") },
+		}
+		for name, call := range calls {
+			if err := call(); err != ErrPending {
+				t.Errorf("%s after EXEC inside Tx: expect ErrPending, got %v", name, err)
+			}
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tp, err = tc.Pipeline(ctx); err != nil {
+		t.Fatal(err)
+	}
+	err = tc.Tx(ctx, func(tx *Tx) error {
+		tx.Send("INCR", "k")
+		writes := tc.writes
+		if err := tp.Flush(); err != ErrPending || tp.Err() != ErrPending || tc.writes != writes {
+			t.Errorf("Pipeline.Flush inside Tx: expect a sticky ErrPending and no write, got %v, %v", err, tp.Err())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Tx after Tx: %v", err)
+	}
+
+	// A closed Conn reports that, not replies it can no longer read.
+	if err := tc.Send(ctx, "PING"); err != nil {
+		t.Fatal(err)
+	}
+	tc.Close()
+	if err := tc.Exec(ctx, "PING"); err != ErrClosed {
+		t.Fatalf("Exec on a closed Conn with pending replies: expect ErrClosed, got %v", err)
+	}
+	if _, err := tc.String(ctx, "GET", "k"); err != ErrClosed {
+		t.Fatalf("String on a closed Conn with pending replies: expect ErrClosed, got %v", err)
+	}
+}
+
+func TestSessionSubcommandMustBeKnown(t *testing.T) {
+	ctx := context.Background()
+	c, err := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithTimeout(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// A map hides its keys from session tracking, so CLIENT REPLY OFF would
+	// stop the replies and SCRIPT DEBUG would follow the conn into the pool.
+	for _, cmd := range []string{"CLIENT", "SCRIPT"} {
+		for _, arg := range []any{map[string]string{"REPLY": "OFF"}, map[string]any{"DEBUG": "YES"}, 1} {
+			if err := c.Exec(ctx, cmd, arg); err != ErrInvalidArgType {
+				t.Fatalf("%s %v: expect ErrInvalidArgType, got %v", cmd, arg, err)
+			}
+		}
+	}
+	if c.Pending() != 0 || c.state != 0 || c.bw.Buffered() != 0 {
+		t.Fatalf("expect nothing sent, pending=%d state=%d buffered=%d", c.Pending(), c.state, c.bw.Buffered())
+	}
+	// Subcommands given as strings, in slices too, are tracked as before.
+	if err := c.Exec(ctx, "SCRIPT", []any{"DEBUG", "YES"}); err != nil || c.state&stateChanged == 0 {
+		t.Fatalf("SCRIPT DEBUG: err=%v state=%d", err, c.state)
+	}
+	if err := c.Exec(ctx, "CLIENT", []string{"REPLY", "OFF"}); err != ErrClientReply {
+		t.Fatalf("CLIENT REPLY OFF: expect ErrClientReply, got %v", err)
+	}
+	if err := c.Exec(ctx, "CLIENT"); err != nil {
+		t.Fatalf("CLIENT without args goes to the server, got %v", err)
+	}
+}

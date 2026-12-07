@@ -28,6 +28,7 @@ type Conn struct {
 
 	err    error
 	closed bool
+	hold   uint8  // who keeps other callers off the conn, see holdReply
 	pd     int    // replies pending from Send
 	writes uint64 // incremented whenever bytes are written to conn
 	state  uint8  // session state changed by commands, see track
@@ -215,7 +216,10 @@ func (c *Conn) Send(ctx context.Context, cmd string, args ...any) error {
 	if err != nil {
 		return err
 	}
-	return c.exitCtx(scope, c.send(cmd, args, false))
+	if c.inTx() {
+		return c.exitCtx(scope, ErrPending)
+	}
+	return c.exitCtx(scope, c.send(cmd, args, sendAny))
 }
 
 // Flush writes any buffered commands to Redis.
@@ -223,6 +227,9 @@ func (c *Conn) Flush(ctx context.Context) error {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
 		return err
+	}
+	if c.inTx() {
+		return c.exitCtx(scope, ErrPending)
 	}
 	return c.exitCtx(scope, c.flush())
 }
@@ -240,6 +247,9 @@ func (c *Conn) RecvReply(ctx context.Context, fn func(r *Reply) error) error {
 	}
 	if fn == nil {
 		return ErrInvalidArgType
+	}
+	if c.hold != 0 {
+		return ErrPending
 	}
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -282,6 +292,7 @@ func (c *Conn) RecvReply(ctx context.Context, fn func(r *Reply) error) error {
 		return c.exitCtx(scope, re)
 	}
 	defer c.finishReply(scope)
+	c.hold |= holdReply
 	return fn(&c.reply)
 }
 
@@ -300,7 +311,7 @@ func (c *Conn) Pipeline(ctx context.Context) (*Pipeline, error) {
 			return nil, err
 		}
 	}
-	if c.pd > 0 {
+	if c.pd > 0 || c.hold != 0 {
 		return nil, ErrPending
 	}
 	c.pipe = Pipeline{c: c, ctx: ctx, writesBefore: c.writes}
@@ -326,7 +337,7 @@ func (c *Conn) runTx(fn func(tx *Tx) error) error {
 	if err := c.Err(); err != nil {
 		return err
 	}
-	if c.pd > 0 {
+	if c.pd > 0 || c.hold != 0 {
 		return ErrPending
 	}
 	if c.state&statePush != 0 {
@@ -341,7 +352,7 @@ func (c *Conn) runTx(fn func(tx *Tx) error) error {
 	preBuffered := c.bw.Buffered()
 	writesBefore := c.writes
 
-	if err := c.send("MULTI", nil, true); err != nil {
+	if err := c.send("MULTI", nil, sendReply); err != nil {
 		return err
 	}
 	c.tx = Tx{
@@ -352,10 +363,11 @@ func (c *Conn) runTx(fn func(tx *Tx) error) error {
 		preEnds:      preEnds,
 		preEndsIn:    preEndsIn,
 	}
+	c.hold |= holdTx
 	completed := false
 	defer func() {
 		if !completed {
-			c.tx = Tx{}
+			c.endTx()
 			c.Close()
 		}
 	}()
@@ -372,18 +384,29 @@ func (c *Conn) runTx(fn func(tx *Tx) error) error {
 	} else if err == nil {
 		err = c.Err()
 	}
-	c.tx = Tx{}
+	c.endTx()
 	completed = true
 	return err
 }
 
-// send is Send, for synchronous/tx commands if do is true. Do relies on one
-// reply per command, so it rejects pub/sub and MONITOR commands and any
-// command on a conn that already entered push mode.
-func (c *Conn) send(cmd string, args []any, do bool) error {
+// How send treats a command.
+const (
+	sendAny   uint8 = iota // Conn.Send: pub/sub and MONITOR are allowed
+	sendReply              // one reply per command: those are rejected
+	sendIdle               // sendReply on a conn with no reply to read and not held
+)
+
+// send is Send. Unless mode is sendAny, the caller relies on one reply per
+// command, so pub/sub and MONITOR commands are rejected, as is any command on
+// a conn that already entered push mode.
+func (c *Conn) send(cmd string, args []any, mode uint8) error {
 	if err := c.Err(); err != nil {
 		return err
 	}
+	if mode == sendIdle && (c.pd > 0 || c.hold != 0) {
+		return ErrPending
+	}
+	do := mode != sendAny
 	n, size, err := argsInfo(args)
 	if err != nil {
 		return err
@@ -656,10 +679,7 @@ func (c *Conn) do(cmd string, args []any) (*Reply, error) {
 	if c == nil {
 		return nil, ErrClosed
 	}
-	if c.pd > 0 {
-		return nil, ErrPending
-	}
-	if err := c.send(cmd, args, true); err != nil {
+	if err := c.send(cmd, args, sendIdle); err != nil {
 		return nil, err
 	}
 	if err := c.recv(&c.reply); err != nil {
@@ -692,9 +712,30 @@ func (c *Conn) recvScratch() (*Reply, error) {
 	return &c.reply, nil
 }
 
+// A Conn is held, and other callers get ErrPending, while a callback uses its
+// scratch reply, which the next read would overwrite along with the buffer it
+// aliases, and while a Tx callback runs, since the Tx counts the replies of
+// the commands sent.
+const (
+	holdReply uint8 = 1 << iota // reads are kept off, until done
+	holdTx                      // reads and writes are kept off, until endTx
+)
+
 // done releases the scratch reply so the read buffer is reused on the next reply.
 func (c *Conn) done() {
+	c.hold &^= holdReply
 	c.reply.release()
+}
+
+// endTx ends the Tx callback running on c.
+func (c *Conn) endTx() {
+	c.tx = Tx{}
+	c.hold &^= holdTx
+}
+
+// inTx reports whether a Tx callback owns c.
+func (c *Conn) inTx() bool {
+	return c.hold&holdTx != 0
 }
 
 func (c *Conn) finishReply(scope ctxScope) {
@@ -731,10 +772,7 @@ func (c *Conn) sendSync(cmd string, args []any) error {
 	if c == nil {
 		return ErrClosed
 	}
-	if c.pd > 0 {
-		return ErrPending
-	}
-	return c.send(cmd, args, true)
+	return c.send(cmd, args, sendIdle)
 }
 
 // readDirectBulk reads an unbuffered bulk string larger than maxReuseBuf
@@ -1053,6 +1091,7 @@ func (c *Conn) doWithReply(cmd Command, fn func(r *Reply) error) error {
 		return re
 	}
 	defer c.done()
+	c.hold |= holdReply
 	return fn(r)
 }
 
@@ -1245,6 +1284,7 @@ func (c *Conn) withReplyCtx(ctx context.Context, cmd Command, fn func(r *Reply) 
 		return c.exitCtx(scope, re)
 	}
 	defer c.finishReply(scope)
+	c.hold |= holdReply
 	return fn(r)
 }
 
@@ -1492,7 +1532,7 @@ func (c *Conn) track4(cmd string, n int, args []any, do bool) error {
 		c.change(cmd, "AUTH", "ASKING")
 	case 'c':
 		if is(cmd, "CLIENT") {
-			return c.client(args)
+			return c.client(n, args)
 		}
 	case 'd':
 		if is(cmd, "DISCARD") {
@@ -1518,7 +1558,11 @@ func (c *Conn) track4(cmd string, n int, args []any, do bool) error {
 		} else if is(cmd, "SELECT") {
 			c.state |= stateChanged
 		} else if is(cmd, "SCRIPT") {
-			if sub, _ := nthArg(args, 0); is(sub, "DEBUG") {
+			sub, ok := nthArg(args, 0)
+			if !ok && n > 0 {
+				return ErrInvalidArgType // cannot tell SCRIPT DEBUG apart
+			}
+			if is(sub, "DEBUG") {
 				c.state |= stateChanged
 			}
 		} else if is(cmd, "UNWATCH") && n == 0 {
@@ -1545,8 +1589,11 @@ func (c *Conn) push(do bool) error {
 	return nil
 }
 
-func (c *Conn) client(args []any) error {
-	sub, _ := nthArg(args, 0)
+func (c *Conn) client(n int, args []any) error {
+	sub, ok := nthArg(args, 0)
+	if !ok && n > 0 {
+		return ErrInvalidArgType // cannot tell CLIENT REPLY apart
+	}
 	switch {
 	case isAny(sub, "ID", "INFO", "LIST", "GETNAME", "GETREDIR", "TRACKINGINFO"):
 	case is(sub, "REPLY"):

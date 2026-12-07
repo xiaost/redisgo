@@ -218,18 +218,18 @@ func initConn(ctx context.Context, nc net.Conn, o dialOptions) (*Conn, error) {
 	if needAuth {
 		count++
 		if o.username != "" {
-			err = c.send("AUTH", []any{o.username, o.password}, false)
+			err = c.send("AUTH", []any{o.username, o.password}, sendAny)
 		} else {
-			err = c.send("AUTH", []any{o.password}, false)
+			err = c.send("AUTH", []any{o.password}, sendAny)
 		}
 	}
 	if err == nil && needDB {
 		count++
-		err = c.send("SELECT", []any{o.db}, false)
+		err = c.send("SELECT", []any{o.db}, sendAny)
 	}
 	if err == nil && needName {
 		count++
-		err = c.send("CLIENT", []any{"SETNAME", o.clientName}, false)
+		err = c.send("CLIENT", []any{"SETNAME", o.clientName}, sendAny)
 	}
 	if err == nil {
 		for range count {

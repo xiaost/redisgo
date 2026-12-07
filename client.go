@@ -830,7 +830,7 @@ func (c *Client) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 	completed := false
 	defer func() {
 		if !completed {
-			ic.c.tx = Tx{}
+			ic.c.endTx()
 			ic.c.setLimit(time.Time{})
 			c.closeconn(ic.c)
 		}
