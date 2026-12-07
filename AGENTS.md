@@ -20,6 +20,9 @@
   - Enforce RESP protocol bounds (512MB max bulk/array size, max array nesting depth 64) and close pooled connections whose session state was altered (`SELECT`, `AUTH`, `HELLO`, `SUBSCRIBE`, `MONITOR`, unfinished `MULTI`/`WATCH`, etc.).
   - Keep `Close()` idempotent without flushing unsent buffered commands, and honor `ctx.Deadline()` consistently across pool waits and I/O.
 - **Regression tests**: Every bug fix or protocol edge case must include a focused regression test in the same `fix` commit.
+- **Compatibility baseline is the latest release tag**: Exported API added after that tag is unreleased.
+  Change or remove it freely, with no `!` / `BREAKING CHANGE` marker, deprecation path, or migration notes.
+  Release notes cover the diff between two tags only, so API added and removed in between is not mentioned.
 
 ## Verification Checklist
 
@@ -57,7 +60,7 @@ Use [Conventional Commits](https://www.conventionalcommits.org/):
   - `docs` — documentation (`README.md`, `AGENTS.md`, godoc)
   - `bench` — benchmark suite changes (`bench_test.go`, `benchmarks/`)
   - `chore` — CI, build, or repository maintenance
-- **Body & footers**: Optional except for `perf` metrics or justified `allocs/op` increases; wrap at 72 chars and explain *why* and UX/performance trade-offs. Mark breaking public API changes with `!` after type/scope and/or a `BREAKING CHANGE: <details>` footer.
+- **Body & footers**: Optional except for `perf` metrics or justified `allocs/op` increases; wrap at 72 chars and explain *why* and UX/performance trade-offs. Mark breaking changes to released public API with `!` after type/scope and/or a `BREAKING CHANGE: <details>` footer.
 - **History hygiene**: Keep each commit focused on one logical change and bisectable (passes the checklist on its own). Squash WIP, review-fixup, and format-only follow-ups into the commit they amend.
 - **Examples**:
 
@@ -65,6 +68,6 @@ Use [Conventional Commits](https://www.conventionalcommits.org/):
 fix(pipeline): salvage pooled conn on non-fatal error after flush
 perf(reply): pack small scan strings into 4KB chunks
 feat(tx): add Watch helper with automatic UNWATCH on early return
-feat(client)!: take ctx first in Watch
+feat(conn)!: take ctx first in Send
 docs(readme): update 4-client benchmark table and link full report
 ```
