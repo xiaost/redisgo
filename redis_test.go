@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -800,6 +801,58 @@ func TestReplyCallbackRejectsReentrantReads(t *testing.T) {
 	}
 	if _, err := tc.String(ctx, "GET", "k"); err != ErrClosed {
 		t.Fatalf("String on a closed Conn with pending replies: expect ErrClosed, got %v", err)
+	}
+}
+
+func TestBulkJustOverReuseLimitReadsDirectly(t *testing.T) {
+	ctx := context.Background()
+	// With its CRLF and the room left for a header, a value this long needs
+	// a read buffer larger than a Conn keeps, so it must be read directly
+	// instead of through a buffer allocated for every reply.
+	for _, n := range []int{64<<10 + 1, 64<<10 + minReadBufferSize, maxReuseBuf} {
+		val := strings.Repeat("x", n)
+		c, err := NewConn(&FakeConn{reply: []byte("$" + strconv.Itoa(n) + "\r\n" + val + "\r\n")}, WithTimeout(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 0, n)
+		allocs := testing.AllocsPerRun(20, func() {
+			if buf, err = c.AppendBytes(ctx, buf[:0], "GET", "k"); err != nil || string(buf) != val {
+				t.Fatalf("n=%d: AppendBytes len=%d err=%v", n, len(buf), err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("n=%d: AppendBytes expect 0 allocs, got %v", n, allocs)
+		}
+		allocs = testing.AllocsPerRun(20, func() {
+			if s, err := c.String(ctx, "GET", "k"); err != nil || s != val {
+				t.Fatalf("n=%d: String len=%d err=%v", n, len(s), err)
+			}
+		})
+		if allocs != 1 {
+			t.Fatalf("n=%d: String expect 1 alloc, got %v", n, allocs)
+		}
+		c.Close()
+	}
+
+	// The body and CR fill a 128KB buffer exactly, leaving LF on the network:
+	// the byte left over must move down rather than grow the buffer.
+	const n = 128<<10 - len("$131062\r\n") - 1
+	val := strings.Repeat("x", n)
+	c, err := NewConn(&FakeConn{reply: []byte("$" + strconv.Itoa(n) + "\r\n" + val + "\r\n")},
+		WithReadBuffer(128<<10), WithTimeout(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	buf := make([]byte, 0, n)
+	allocs := testing.AllocsPerRun(20, func() {
+		if buf, err = c.AppendBytes(ctx, buf[:0], "GET", "k"); err != nil || string(buf) != val {
+			t.Fatalf("n=%d: AppendBytes len=%d err=%v", n, len(buf), err)
+		}
+	})
+	if allocs != 0 || len(c.br.b) != 128<<10 {
+		t.Fatalf("n=%d: AppendBytes expect 0 allocs and the same buffer, got %v allocs, %d bytes", n, allocs, len(c.br.b))
 	}
 }
 

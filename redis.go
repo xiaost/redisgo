@@ -775,9 +775,9 @@ func (c *Conn) sendSync(cmd string, args []any) error {
 	return c.send(cmd, args, sendIdle)
 }
 
-// readDirectBulk reads an unbuffered bulk string larger than maxReuseBuf
-// directly into dst (when appendMode is true) or a freshly allocated slice,
-// avoiding an oversized temporary read buffer allocation and second copy.
+// readDirectBulk reads an unbuffered bulk string that is oversized for the
+// read buffer directly into dst (when appendMode is true) or a freshly
+// allocated slice, avoiding a temporary read buffer allocation and second copy.
 func (c *Conn) readDirectBulk(n int, dst []byte, appendMode bool) ([]byte, error) {
 	if c.br.safe >= 0 {
 		c.br.safe = c.br.r
@@ -798,9 +798,9 @@ func (c *Conn) readDirectBulk(n int, dst []byte, appendMode bool) ([]byte, error
 	c.br.r += k
 	if c.br.r == c.br.w {
 		c.br.r, c.br.w = 0, 0
-		if c.br.safe >= 0 {
-			c.br.safe = 0
-		}
+	}
+	if c.br.safe >= 0 {
+		c.br.safe = c.br.r // the copied bytes are not referenced
 	}
 	if k < n {
 		if err := c.br.readFull(out[k:]); err != nil {
@@ -867,7 +867,7 @@ func (c *Conn) recvBytes(dst []byte, appendMode bool) ([]byte, error) {
 			c.finishBulkEnd()
 			return dst, ErrNil
 		}
-		if n > max(c.br.sz, maxReuseBuf) && n+2 > c.br.buffered() {
+		if c.br.oversized(n) && n+2 > c.br.buffered() {
 			out, err := c.readDirectBulk(n, dst, appendMode)
 			if err != nil {
 				return out, c.seterr(err)
@@ -932,7 +932,7 @@ func (c *Conn) recvString() (string, error) {
 			c.finishBulkEnd()
 			return "", ErrNil
 		}
-		if n > max(c.br.sz, maxReuseBuf) && n+2 > c.br.buffered() {
+		if c.br.oversized(n) && n+2 > c.br.buffered() {
 			out, err := c.readDirectBulk(n, nil, false)
 			if err != nil {
 				return "", c.seterr(err)

@@ -59,6 +59,13 @@ func (r *reader) init(rd io.Reader, sz int) {
 	r.safe = -1
 }
 
+// oversized reports whether reading a bulk string of n bytes through the
+// buffer would grow it past what reclaim reuses, see readmore, so that the
+// buffer would be allocated for this reply only.
+func (r *reader) oversized(n int) bool {
+	return n+2+minReadBufferSize > max(r.sz, maxReuseBuf)
+}
+
 // resize changes the buffer size between replies, keeping buffered data.
 func (r *reader) resize(sz int) {
 	if sz < minReadBufferSize {
