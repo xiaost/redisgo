@@ -437,6 +437,80 @@ func TestClientDialCustomPreservesTimeouts(t *testing.T) {
 	}
 }
 
+func TestClientDialCustomAppliesBufferSizes(t *testing.T) {
+	ctx := context.Background()
+	unsent := false
+	cli, err := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+		nc := &FakeConn{reply: []byte("+OK\r\n+OK\r\n")}
+		conn, err := NewConn(nc, WithReadBuffer(3072), WithWriteBuffer(3072), WithTimeout(0))
+		if err != nil {
+			return nil, err
+		}
+		// Leave a reply buffered, as a pipelined handshake could.
+		if err := conn.Exec(ctx, "PING"); err != nil || !unsent {
+			return conn, err
+		}
+		return conn, conn.Send(ctx, "SUBSCRIBE", "ch")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	sizes := func(conn *Conn) [3]int {
+		return [3]int{conn.br.sz, len(conn.br.b), conn.bw.Size()}
+	}
+
+	conn, err := cli.Dial(ctx, WithReadBuffer(8192), WithWriteBuffer(4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if got := sizes(conn); got != [3]int{8192, 8192, 4096} {
+		t.Fatalf("expect rbuf=8192 wbuf=4096, got %v", got)
+	}
+	if n := conn.br.buffered(); n != len("+OK\r\n") {
+		t.Fatalf("expect the buffered reply to be kept, got %d bytes", n)
+	}
+	if err := conn.Exec(ctx, "PING"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Overriding a timeout only leaves the buffers of the custom dialer alone.
+	conn2, err := cli.Dial(ctx, WithReadTimeout(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+	if got := sizes(conn2); got != [3]int{3072, 3072, 3072} {
+		t.Fatalf("expect untouched 3072 buffers, got %v", got)
+	}
+
+	// Zero selects the defaults.
+	conn3, err := cli.Dial(ctx, WithReadBuffer(0), WithWriteBuffer(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn3.Close()
+	if got := sizes(conn3); got != [3]int{defaultConnOptions.rbuf, defaultConnOptions.rbuf, defaultConnOptions.wbuf} {
+		t.Fatalf("expect default buffers, got %v", got)
+	}
+
+	// A command the dialer left unsent is neither dropped nor sent early: the
+	// read buffer is resized around it, the write buffer holding it is not.
+	unsent = true
+	conn4, err := cli.Dial(ctx, WithReadBuffer(8192))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn4.Close()
+	if got := sizes(conn4); got != [3]int{8192, 8192, 3072} || conn4.bw.Buffered() == 0 {
+		t.Fatalf("expect rbuf=8192 and the command kept, got %v buffered=%d", got, conn4.bw.Buffered())
+	}
+	if _, err := cli.Dial(ctx, WithWriteBuffer(4096)); err == nil {
+		t.Fatal("expect an error resizing a write buffer with unsent commands")
+	}
+}
+
 func TestNilSafetyAndNilDialerConn(t *testing.T) {
 	ctx := context.Background()
 
@@ -485,5 +559,60 @@ func TestNilSafetyAndNilDialerConn(t *testing.T) {
 	}
 	if _, err := cli.Dial(ctx); err == nil {
 		t.Fatal("expect Client.Dial error when dialer returns (nil, nil)")
+	}
+}
+
+func TestStatsKeepsIdleWithinOpen(t *testing.T) {
+	cli, err := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+		return NewConn(&FakeConn{reply: []byte("+OK\r\n")})
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	if err := cli.Exec(context.Background(), "PING"); err != nil {
+		t.Fatal(err)
+	}
+	if st := cli.Stats(); st != (PoolStats{Open: 1, Idle: 1}) {
+		t.Fatalf("expect one idle conn, got %+v", st)
+	}
+	// Stats samples the two counters apart: here a conn is put back between
+	// reading a stale Open of 0 and reading Idle.
+	cli.active.Add(-1)
+	st := cli.Stats()
+	cli.active.Add(1)
+	if st != (PoolStats{}) {
+		t.Fatalf("expect Idle within Open, got %+v", st)
+	}
+}
+
+func TestDialerPanicReleasesSlot(t *testing.T) {
+	dials := 0
+	cli, err := Open("", WithMaxActive(1), WithDialer(func(ctx context.Context) (*Conn, error) {
+		if dials++; dials == 1 {
+			panic("boom")
+		}
+		return NewConn(&FakeConn{reply: []byte("+OK\r\n")})
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expect the panic of the DialFunc")
+			}
+		}()
+		_ = cli.Exec(context.Background(), "PING")
+	}()
+	if st := cli.Stats(); st != (PoolStats{}) {
+		t.Fatalf("expect no conn owned after the panic, got %+v", st)
+	}
+	// The only slot is free again, so this neither waits nor fails.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cli.Exec(ctx, "PING"); err != nil {
+		t.Fatal(err)
 	}
 }

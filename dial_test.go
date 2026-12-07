@@ -77,6 +77,7 @@ func TestParseDialURL(t *testing.T) {
 		"redis://127.0.0.1?timeout=5s",
 		"unix://",
 		"unix:///tmp/redis.sock?db=bad",
+		"unix:///tmp/redis.sock?db=%ZZ",
 		"unix:///tmp/redis.sock?db=",
 		"unix:///tmp/redis.sock?unknown=1",
 	}
@@ -232,6 +233,30 @@ func TestOptionsValidationAndNetDialer(t *testing.T) {
 	if _, err := NewConn(&FakeConn{}, WithReadBuffer(-1)); err == nil {
 		t.Fatal("expect error on negative read buffer")
 	}
+	// WithDialer rejects the settings its DialFunc would ignore.
+	dialer := WithDialer(func(ctx context.Context) (*Conn, error) { return NewConn(&FakeConn{}) })
+	if _, err := Open("", dialer, WithMaxIdle(1)); err != nil {
+		t.Fatal(err)
+	}
+	for name, open := range map[string]func() (*Client, error){
+		"address":     func() (*Client, error) { return Open("127.0.0.1:6379", dialer) },
+		"dial option": func() (*Client, error) { return Open("", dialer, WithPassword("pw")) },
+		"conn option": func() (*Client, error) { return Open("", WithTimeout(time.Second), dialer) },
+		"URL":         func() (*Client, error) { return OpenURL("redis://127.0.0.1:6379/1", dialer) },
+	} {
+		if _, err := open(); err != errDialerConflict {
+			t.Fatalf("WithDialer with %s: expect errDialerConflict, got %v", name, err)
+		}
+	}
+	// Zero buffer sizes select the defaults, for reads as for writes.
+	zc, err := NewConn(&FakeConn{}, WithReadBuffer(0), WithWriteBuffer(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zc.br.sz != defaultConnOptions.rbuf || zc.bw.Size() != defaultConnOptions.wbuf {
+		t.Fatalf("expect default buffers, got rbuf=%d wbuf=%d", zc.br.sz, zc.bw.Size())
+	}
+	zc.Close()
 	// Nil options safely skipped.
 	c, err := NewConn(&FakeConn{}, nil, WithTimeout(5*time.Second))
 	if err != nil {
@@ -305,5 +330,27 @@ func TestOptionsValidationAndNetDialer(t *testing.T) {
 	)
 	if !hadDeadline || time.Until(sawDeadline) > 300*time.Millisecond {
 		t.Fatalf("expected ~200ms deadline on netDialer ctx, had=%v rem=%v", hadDeadline, time.Until(sawDeadline))
+	}
+}
+
+func TestDialTimeoutCoversConnectAndHandshake(t *testing.T) {
+	const connect, timeout = 300 * time.Millisecond, 400 * time.Millisecond
+	client, server := net.Pipe()
+	defer server.Close()
+	go io.Copy(io.Discard, server) // AUTH is never answered
+
+	start := time.Now()
+	_, err := Dial(context.Background(), "127.0.0.1:6379",
+		WithNetDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			time.Sleep(connect)
+			return client, nil
+		}),
+		WithDialTimeout(timeout), WithPassword("pw"), WithTimeout(0))
+	if err == nil {
+		t.Fatal("expect a handshake timeout")
+	}
+	// The handshake gets the 100ms connecting left, not another 400ms.
+	if d := time.Since(start); d < timeout || d > connect+timeout-50*time.Millisecond {
+		t.Fatalf("expect Dial to fail after about %v, took %v (%v)", timeout, d, err)
 	}
 }

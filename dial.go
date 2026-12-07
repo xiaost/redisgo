@@ -80,7 +80,10 @@ func parseDialURL(rawurl string) (string, dialOptions, error) {
 			o.password = pw
 		}
 	}
-	q := u.Query()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", dialOptions{}, errors.New("redisgo: invalid query in URL")
+	}
 	for k, vals := range q {
 		if k != "db" {
 			return "", dialOptions{}, fmt.Errorf("redisgo: unsupported URL query parameter %q", k)
@@ -125,6 +128,9 @@ func dialWithOptions(ctx context.Context, addr string, o dialOptions) (*Conn, er
 	}
 	if o.network == "" {
 		o.network = "tcp"
+	}
+	if o.dialTimeout > 0 {
+		o.deadline = time.Now().Add(o.dialTimeout)
 	}
 	var (
 		nc  net.Conn
@@ -195,7 +201,10 @@ func initConn(ctx context.Context, nc net.Conn, o dialOptions) (*Conn, error) {
 		byCtx = true
 	}
 	if o.dialTimeout > 0 {
-		dl := time.Now().Add(o.dialTimeout)
+		dl := o.deadline // the handshake gets what connecting left
+		if dl.IsZero() {
+			dl = time.Now().Add(o.dialTimeout)
+		}
 		if !byCtx || dl.Before(limit) {
 			limit = dl
 			byCtx = false

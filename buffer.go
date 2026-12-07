@@ -59,6 +59,24 @@ func (r *reader) init(rd io.Reader, sz int) {
 	r.safe = -1
 }
 
+// resize changes the buffer size between replies, keeping buffered data.
+func (r *reader) resize(sz int) {
+	if sz < minReadBufferSize {
+		sz = minReadBufferSize
+	}
+	if sz == r.sz {
+		return
+	}
+	b := r.bytes()
+	r.sz = sz
+	r.b = make([]byte, max(sz, len(b)))
+	r.r = 0
+	r.w = copy(r.b, b)
+	if r.safe >= 0 {
+		r.safe = 0
+	}
+}
+
 func newReader(r io.Reader, sz int) *reader {
 	var br reader
 	br.init(r, sz)

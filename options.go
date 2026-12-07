@@ -63,6 +63,7 @@ type dialOptions struct {
 	clientName  string
 	tlsConfig   *tls.Config
 	netDialer   NetDialFunc
+	deadline    time.Time // of dialing and handshake, set once dialing starts
 }
 
 type clientOptions struct {
@@ -119,11 +120,21 @@ func applyDialOptions(base dialOptions, ops []DialOption) (dialOptions, error) {
 	return o, nil
 }
 
+// errDialerConflict rejects settings that a custom DialFunc would ignore.
+var errDialerConflict = errors.New("redisgo: WithDialer cannot be combined with an address or dial options")
+
 func applyClientOptions(base clientOptions, ops []Option) (clientOptions, error) {
 	o := base
 	for _, op := range ops {
 		if op != nil {
 			op.applyClient(&o)
+		}
+	}
+	if o.dialFunc != nil {
+		for _, op := range ops {
+			if _, ok := op.(DialOption); ok {
+				return clientOptions{}, errDialerConflict
+			}
 		}
 	}
 	if err := validateClientOptions(&o); err != nil {
@@ -269,6 +280,7 @@ func WithNetDialer(fn NetDialFunc) DialOption {
 }
 
 // WithDialer overrides Client connection creation with a custom DialFunc.
+// Open then takes an empty address and no dial options.
 func WithDialer(fn DialFunc) Option {
 	return clientOptionFunc(func(o *clientOptions) {
 		o.dialFunc = fn

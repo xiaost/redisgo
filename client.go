@@ -81,6 +81,9 @@ func newClient(addr string, o clientOptions) (*Client, error) {
 	if o.dialFunc == nil && addr == "" {
 		return nil, errors.New("redisgo: empty address")
 	}
+	if o.dialFunc != nil && addr != "" {
+		return nil, errDialerConflict
+	}
 	d := o.dial
 	if d.tlsConfig != nil {
 		d.tlsConfig = d.tlsConfig.Clone()
@@ -119,7 +122,7 @@ func (c *Client) Stats() PoolStats {
 		return PoolStats{}
 	}
 	open := int(c.active.Load())
-	idle := len(c.ch)
+	idle := min(len(c.ch), open) // sampled apart, so keep Open >= Idle
 	return PoolStats{
 		Open:  open,
 		InUse: max(open-idle, 0),
@@ -177,6 +180,10 @@ func (c *Client) Dial(ctx context.Context, ops ...ConnOption) (*Conn, error) {
 		}
 		conn.br.timeout = co.rtimeout
 		conn.wtimeout = co.wtimeout
+		if err := conn.resizeBuffers(co.rbuf, co.wbuf); err != nil {
+			conn.Close()
+			return nil, err
+		}
 	}
 	return conn, nil
 }
@@ -305,7 +312,14 @@ func (c *Client) dialconn(ctx context.Context) (idleConn, error) {
 		c.release()
 		return idleConn{}, ErrClosed
 	}
+	dialed := false
+	defer func() {
+		if !dialed {
+			c.release() // the DialFunc panicked
+		}
+	}()
 	conn, err := c.dial(ctx)
+	dialed = true
 	if err == nil && conn == nil {
 		err = errors.New("redisgo: dialer returned nil conn")
 	}

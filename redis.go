@@ -58,15 +58,32 @@ func NewConn(nc net.Conn, ops ...ConnOption) (*Conn, error) {
 func newConn(nc net.Conn, o connOptions) *Conn {
 	var c Conn
 	c.conn = nc
-	c.br.init(nc, o.rbuf)
+	c.br.init(nc, bufSize(o.rbuf, defaultConnOptions.rbuf))
 	c.br.timeout = o.rtimeout
-	wbuf := o.wbuf
-	if wbuf <= 0 {
-		wbuf = defaultConnOptions.wbuf
-	}
-	c.bw = *bufio.NewWriterSize(nc, wbuf)
+	c.bw = *bufio.NewWriterSize(nc, bufSize(o.wbuf, defaultConnOptions.wbuf))
 	c.wtimeout = o.wtimeout
 	return &c
+}
+
+// bufSize returns sz, or def if sz is not positive.
+func bufSize(sz, def int) int {
+	if sz <= 0 {
+		return def
+	}
+	return sz
+}
+
+// resizeBuffers applies new read and write buffer sizes to c between replies.
+func (c *Conn) resizeBuffers(rbuf, wbuf int) error {
+	c.br.resize(bufSize(rbuf, defaultConnOptions.rbuf))
+	if wbuf = bufSize(wbuf, defaultConnOptions.wbuf); wbuf != c.bw.Size() {
+		// The writer is replaced, which would drop or send early what it holds.
+		if c.bw.Buffered() > 0 {
+			return errors.New("redisgo: cannot resize the write buffer of a Conn with unsent commands")
+		}
+		c.bw = *bufio.NewWriterSize(c.conn, wbuf)
+	}
+	return nil
 }
 
 // NetConn returns the underlying net.Conn, or nil if c is nil.
