@@ -3,9 +3,11 @@ package redisgo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -598,6 +600,91 @@ func TestScanPairs(t *testing.T) {
 	err = c.WithReply(ctx, Cmd("EXEC"), func(r *Reply) error { return r.ScanElements(&fvs, &zms) })
 	if !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), "dest[0] (*[]redisgo.FieldValue): got a bulk string") {
 		t.Fatalf("expect a type mismatch of dest[0], got %v", err)
+	}
+}
+
+func TestScanNilChecksDestinations(t *testing.T) {
+	// A destination of a type that Scan does not take is an error whatever
+	// the reply, also one that is nil and fills no destination: or a call
+	// that never works would pass for a missing key.
+	ctx := context.Background()
+	c, _ := NewConn(&FakeConn{reply: []byte("$-1\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
+	var (
+		small int32
+		s     string
+		opt   Optional[string]
+		list  []string
+	)
+	for _, tc := range []struct {
+		dest []any
+		want string
+	}{
+		{[]any{&small}, "redisgo: invalid argument: dest[0] (*int32): unsupported type: scan into int64 and convert"},
+		{[]any{new(uint)}, "redisgo: invalid argument: dest[0] (*uint): unsupported type: scan into uint64 and convert"},
+		{[]any{new(float32)}, "redisgo: invalid argument: dest[0] (*float32): unsupported type: scan into float64 and convert"},
+		{[]any{new(testStatus)}, "redisgo: invalid argument: dest[0] (*redisgo.testStatus): unsupported type: scan into string and convert"},
+		{[]any{new(testRaw)}, "redisgo: invalid argument: dest[0] (*redisgo.testRaw): unsupported type: scan into []byte and convert"},
+		{[]any{new(testPoint)}, "redisgo: invalid argument: dest[0] (*redisgo.testPoint): unsupported type"},
+		// In the shape of the destination, where Scan fills that shape.
+		{[]any{new([]int32)}, "redisgo: invalid argument: dest[0] (*[]int32): unsupported type: scan into []int64 and convert"},
+		{[]any{new([]uint16)}, "redisgo: invalid argument: dest[0] (*[]uint16): unsupported type: scan into []uint64 and convert"},
+		{[]any{new([]testStatus)}, "redisgo: invalid argument: dest[0] (*[]redisgo.testStatus): unsupported type: scan into []string and convert"},
+		{[]any{new([]*string)}, "redisgo: invalid argument: dest[0] (*[]*string): unsupported type: scan into []Optional[string] and convert"},
+		{[]any{new([]Optional[int32])}, "redisgo: invalid argument: dest[0] (*[]redisgo.Optional[int32]): unsupported type: scan into []Optional[int64] and convert"},
+		{[]any{new(Optional[int32])}, "redisgo: invalid argument: dest[0] (*redisgo.Optional[int32]): unsupported type: scan into Optional[int64] and convert"},
+		{[]any{new(*string)}, "redisgo: invalid argument: dest[0] (**string): unsupported type: scan into Optional[string] and convert"},
+		{[]any{new(map[string]int)}, "redisgo: invalid argument: dest[0] (*map[string]int): unsupported type: scan into map[string]int64 and convert"},
+		{[]any{new([]time.Time)}, "redisgo: invalid argument: dest[0] (*[]time.Time): a Unix time or text: scan into []int64 or []string and convert"},
+		{[]any{new(Optional[time.Time])}, "redisgo: invalid argument: dest[0] (*redisgo.Optional[time.Time]): a Unix time or text: scan into Optional[int64] or Optional[string] and convert"},
+		{[]any{new(*time.Time)}, "redisgo: invalid argument: dest[0] (**time.Time): a Unix time or text: scan into Optional[int64] or Optional[string] and convert"},
+		{[]any{new([]*time.Time)}, "redisgo: invalid argument: dest[0] (*[]*time.Time): a Unix time or text: scan into []Optional[int64] or []Optional[string] and convert"},
+		{[]any{new(map[string]time.Time)}, "redisgo: invalid argument: dest[0] (*map[string]time.Time): a Unix time or text: scan into map[string]int64 or map[string]string and convert"},
+		{[]any{new(map[string]net.IP)}, "redisgo: invalid argument: dest[0] (*map[string]net.IP): text or bytes: scan into map[string]string and convert"},
+		{[]any{new(map[testStatus]int)}, "redisgo: invalid argument: dest[0] (*map[redisgo.testStatus]int): unsupported type: scan into map[string]int64 and convert"},
+		{[]any{new(map[string]bool)}, "redisgo: invalid argument: dest[0] (*map[string]bool): unsupported type"},
+		{[]any{new(map[int]string)}, "redisgo: invalid argument: dest[0] (*map[int]string): unsupported type"},
+		{[]any{new([][]int32)}, "redisgo: invalid argument: dest[0] (*[][]int32): unsupported type"},
+		{[]any{new(any)}, "redisgo: invalid argument: dest[0] (*interface {}): unsupported type"},
+		{[]any{&s, small}, "redisgo: invalid argument: dest[1] (int32): not a pointer"},
+		{[]any{&s, (*string)(nil)}, "redisgo: invalid argument: dest[1] (*string): nil pointer"},
+		{[]any{(*[]string)(nil)}, "redisgo: invalid argument: dest[0] (*[]string): nil pointer"},
+		{[]any{&s}, "redisgo: nil"},
+		{[]any{&s, nil, &list, &opt}, "redisgo: nil"},
+	} {
+		if err := c.Scan(ctx, Cmd("GET", "missing"), tc.dest...); err == nil || err.Error() != tc.want {
+			t.Errorf("Scan(%T): got %v, want %q", tc.dest, err, tc.want)
+		}
+		if err := c.WithReply(ctx, Cmd("EXEC"), func(r *Reply) error { return r.ScanElements(tc.dest...) }); err == nil || err.Error() != tc.want {
+			t.Errorf("ScanElements(%T): got %v, want %q", tc.dest, err, tc.want)
+		}
+	}
+	if err := c.Scan(ctx, Cmd("GET", "missing"), &opt); err != nil || opt.Valid {
+		t.Fatalf("Optional: got %+v, %v", opt, err)
+	}
+
+	// Every type that Scan takes passes, and its nil pointer does not.
+	for _, dst := range []any{
+		new(string), new([]byte), new(int), new(int64), new(uint64), new(float64), new(bool),
+		new(Optional[string]), new(Optional[[]byte]), new(Optional[int]), new(Optional[int64]),
+		new(Optional[uint64]), new(Optional[float64]), new(Optional[bool]),
+		new([]string), new([][]byte), new([]int), new([]int64), new([]uint64), new([]float64), new([]bool),
+		new([]Optional[string]), new([]Optional[[]byte]), new([]Optional[int]), new([]Optional[int64]),
+		new([]Optional[uint64]), new([]Optional[float64]), new([]Optional[bool]),
+		new(map[string]string), new(map[string]int64), new(map[string]float64), new([]FieldValue), new([]ZMember),
+	} {
+		if err := checkDest([]any{nil, dst}); err != nil {
+			t.Errorf("%T: %v", dst, err)
+		}
+		typedNil := reflect.Zero(reflect.TypeOf(dst)).Interface()
+		want := fmt.Sprintf("redisgo: invalid argument: dest[1] (%T): nil pointer", dst)
+		if err := checkDest([]any{nil, typedNil}); !errors.Is(err, ErrInvalidArgType) || err.Error() != want {
+			t.Errorf("nil %T: got %v, want %q", dst, err, want)
+		}
+		// As Scan says of it once the reply is there.
+		r := Reply{t: ReplyArray, array: []Reply{{t: ReplyInteger, i: 1}, {t: ReplyInteger, i: 1}}}
+		if err := r.ScanElements(nil, typedNil); err == nil || err.Error() != want {
+			t.Errorf("ScanElements into a nil %T: got %v, want %q", dst, err, want)
+		}
 	}
 }
 

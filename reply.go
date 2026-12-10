@@ -2,6 +2,7 @@ package redisgo
 
 import (
 	"math"
+	"reflect"
 	"strconv"
 )
 
@@ -128,6 +129,28 @@ func (r *Reply) Type() ReplyType {
 // queued reports whether r is the QUEUED status of a command in a transaction.
 func (r *Reply) queued() bool {
 	return r.t == ReplySimpleString && ss(r.b) == "QUEUED"
+}
+
+// errIn returns the error that discarding r would hide: r itself if it is
+// an error reply, or the first one in it if it is an array, as EXEC replies
+// for each command that failed, at any depth.
+func (r *Reply) errIn() error {
+	switch r.t {
+	case ReplyError:
+		return RedisError(r.b)
+	case ReplyArray:
+		for i := range r.array {
+			switch e := &r.array[i]; e.t {
+			case ReplyError:
+				return RedisError(e.b)
+			case ReplyArray:
+				if err := e.errIn(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // IsNil reports whether Redis replied with a nil bulk string or nil array,
@@ -917,7 +940,8 @@ func isOptionalScalarDest(dst any) bool {
 // a value that does not parse.
 //
 // A top-level nil reply sets Valid=false when len(dest) == 1 and dest[0] is an
-// *Optional[T]; otherwise it returns ErrNil. In a positional unpack, dest may
+// *Optional[T]; otherwise it returns ErrNil, if Scan can fill every dest: one
+// of another type or a nil pointer is its error. In a positional unpack, dest may
 // be shorter than the array, and a nil element yields the zero value, or
 // Valid=false for an Optional.
 //
@@ -930,6 +954,9 @@ func (r *Reply) Scan(dest ...any) error {
 	case ReplyNil:
 		if len(dest) == 1 && isOptionalScalarDest(dest[0]) {
 			return r.scanInto(dest[0], true)
+		}
+		if err := checkDest(dest); err != nil {
+			return err
 		}
 		return ErrNil
 	case typeUnset:
@@ -954,12 +981,50 @@ func (r *Reply) ScanElements(dest ...any) error {
 	case ReplyError:
 		return RedisError(r.b)
 	case ReplyNil:
+		if err := checkDest(dest); err != nil {
+			return err
+		}
 		return ErrNil
 	case ReplyArray:
 		return r.scanElements(dest)
 	default:
 		return errGot[r.t]
 	}
+}
+
+// checkDest returns the error of the first of dest that Scan cannot fill
+// whatever the reply: of a type it does not take, or a nil pointer. Scan
+// returns it for a nil reply too, which fills none of them.
+func checkDest(dest []any) error {
+	for i, dst := range dest {
+		isNil := false
+		switch d := dst.(type) {
+		case nil: // which skips a reply
+		case *string:
+			isNil = d == nil
+		case *[]byte:
+			isNil = d == nil
+		case *int:
+			isNil = d == nil
+		case *int64:
+			isNil = d == nil
+		case *uint64:
+			isNil = d == nil
+		case *float64:
+			isNil = d == nil
+		case *bool:
+			isNil = d == nil
+		default:
+			if !isOptionalScalarDest(dst) && !isCollectionDest(dst) {
+				return destError(ErrInvalidArgType, i, dst)
+			}
+			isNil = reflect.ValueOf(dst).IsNil()
+		}
+		if isNil {
+			return destError(errNilDest, i, dst)
+		}
+	}
+	return nil
 }
 
 func (r *Reply) scanElements(dest []any) error {
@@ -1027,10 +1092,7 @@ func copyBytesInto(dst *[]byte, b []byte) {
 
 func scanValue(r *Reply, dst any, allowNil bool, sp *stringPacker) error {
 	if dst == nil {
-		if r.t == ReplyError {
-			return RedisError(r.b)
-		}
-		return nil
+		return r.errIn() // of a reply that is skipped
 	}
 	isNil := allowNil && r.t == ReplyNil
 	switch d := dst.(type) {

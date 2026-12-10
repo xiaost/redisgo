@@ -363,3 +363,107 @@ func TestConnStateAfterPipelinedEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestTxExecScanDestinations(t *testing.T) {
+	// What ExecScan cannot unpack into is refused before EXEC is sent, so
+	// that nothing is committed: more destinations than commands, a
+	// destination of a type Scan does not take, and a nil pointer.
+	var conns []*captureWriteConn
+	cli, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+		cw := &captureWriteConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
+		conns = append(conns, cw)
+		return NewConn(cw, WithReadTimeout(0), WithWriteTimeout(0))
+	}))
+	defer cli.Close()
+	ctx := context.Background()
+	var a, b int64
+	var small int32
+	for want, dest := range map[string][]any{
+		"redisgo: invalid argument: 2 destinations for 1 queued commands":                            {&a, &b},
+		"redisgo: invalid argument: dest[0] (*int32): unsupported type: scan into int64 and convert": {&small},
+		"redisgo: invalid argument: dest[0] (*string): nil pointer":                                  {(*string)(nil)},
+		"redisgo: invalid argument: dest[0] (*[]int64): nil pointer":                                 {(*[]int64)(nil)},
+	} {
+		for _, ignored := range []bool{false, true} {
+			err := cli.Tx(ctx, func(tx *Tx) error {
+				tx.Send("INCR", "k")
+				err := tx.ExecScan(dest...)
+				if !errors.Is(err, ErrInvalidArgType) || err.Error() != want {
+					t.Errorf("ExecScan: got %v, want %q", err, want)
+				}
+				if ignored {
+					return nil // it still does not commit
+				}
+				return err
+			})
+			if !errors.Is(err, ErrInvalidArgType) || err.Error() != want {
+				t.Errorf("Tx: got %v, want %q", err, want)
+			}
+		}
+	}
+	if st := cli.Stats(); len(conns) != 1 || conns[0].buf.Len() != 0 || st.Idle != 1 {
+		t.Fatalf("expect nothing sent and the conn pooled, got %q, %+v", conns[0].buf.String(), st)
+	}
+
+	// An error reply in a slot that no destination covers is returned too.
+	c := newTestConn("+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n:7\r\n+OK\r\n-ERR boom\r\n", 0)
+	var re RedisError
+	err := c.Tx(ctx, func(tx *Tx) error {
+		tx.Send("INCR", "k")
+		tx.Send("SET", "k2", "v")
+		tx.Send("LPUSH", "k2", "v")
+		return tx.ExecScan(&a)
+	})
+	if !errors.As(err, &re) || re != "ERR boom" || a != 7 {
+		t.Fatalf("expect the error of the third command and 7, got %v and %d", err, a)
+	}
+	// Also in the first of them, and every scalar destination is taken.
+	c = newTestConn("+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n:1\r\n-ERR boom\r\n", 0)
+	var set bool
+	err = c.Tx(ctx, func(tx *Tx) error {
+		tx.Send("SISMEMBER", "s", "m")
+		tx.Send("LPUSH", "s", "v")
+		return tx.ExecScan(&set)
+	})
+	if !errors.As(err, &re) || re != "ERR boom" || !set {
+		t.Fatalf("expect the error of the second command and true, got %v and %v", err, set)
+	}
+
+	// Whatever discards the reply of an EXEC sent by hand returns the error
+	// of a command that failed in it, at any depth, as Tx.Exec does.
+	const exec = "*2\r\n:1\r\n*2\r\n+OK\r\n-ERR nested\r\n"
+	c = newTestConn(strings.Repeat(exec, 4)+"+OK\r\n+QUEUED\r\n"+exec, 0)
+	if err := c.Exec(ctx, "EXEC"); err != RedisError("ERR nested") {
+		t.Fatalf("Exec: got %v", err)
+	}
+	if err := c.Run(ctx, Cmd("EXEC")); err != RedisError("ERR nested") {
+		t.Fatalf("Run: got %v", err)
+	}
+	p, err := c.Pipeline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Send("EXEC")
+	p.Send("EXEC")
+	if err := p.Skip(1); err != RedisError("ERR nested") {
+		t.Fatalf("Skip: got %v", err)
+	}
+	if err := p.Drain(); err != RedisError("ERR nested") {
+		t.Fatalf("Drain: got %v", err)
+	}
+	if err := c.Tx(ctx, func(tx *Tx) error { tx.Send("EVAL", "return {1, {redis.pcall('INCR', 'k')}}", 0); return tx.Exec() }); err != RedisError("ERR nested") {
+		t.Fatalf("Tx.Exec: got %v", err)
+	}
+	// So does ExecScan, for a reply that it skips or has no destination for.
+	for name, dest := range map[string][]any{"none": nil, "nil": {nil, nil}, "first": {new(int64)}} {
+		c = newTestConn("+OK\r\n+QUEUED\r\n+QUEUED\r\n"+exec, 0)
+		err := c.Tx(ctx, func(tx *Tx) error {
+			tx.Send("INCR", "k")
+			tx.Send("EVAL", "return {'OK', redis.pcall('INCR', 's')}", 0)
+			return tx.ExecScan(dest...)
+		})
+		if err != RedisError("ERR nested") {
+			t.Fatalf("ExecScan, %s: got %v", name, err)
+		}
+	}
+}

@@ -261,10 +261,36 @@ func TestRedis(t *testing.T) {
 	}
 	_ = conn.Exec(ctx, "DEL", prefix+"httl", prefix+"claim")
 
+	// A SET that did not set replies nil, which is an error for Exec and
+	// false for OK. A script that returns nothing did what it does.
+	_ = conn.Exec(ctx, "DEL", prefix+"lock")
+	if err := conn.Exec(ctx, "SET", prefix+"lock", "a", "NX"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Exec(ctx, "SET", prefix+"lock", "b", "NX"); err != ErrNil {
+		t.Fatalf("SET NX of a key that is set: got %v", err)
+	}
+	if ok, err := conn.OK(ctx, "SET", prefix+"lock", "b", "NX"); ok || err != nil {
+		t.Fatalf("SET NX of a key that is set: got %v, %v", ok, err)
+	}
+	if err := conn.Exec(ctx, "EVAL", "redis.call('SET', KEYS[1], ARGV[1])", 1, prefix+"lock", "c"); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := conn.String(ctx, "GETDEL", prefix+"lock"); err != nil || v != "c" {
+		t.Fatalf("got %q, %v", v, err)
+	}
 	// ZADD takes a score before its member, which is not how a map goes.
 	if err := conn.Exec(ctx, "ZADD", prefix+"zset", map[string]float64{"10": 20}); !errors.Is(err, ErrInvalidArgType) {
 		t.Fatalf("ZADD of a map: got %v", err)
 	}
+	// This package reads RESP2 alone, which HELLO may ask about.
+	if err := conn.Exec(ctx, "HELLO", 3); !errors.Is(err, ErrInvalidArgType) {
+		t.Fatalf("HELLO 3: got %v", err)
+	}
+	if err := conn.Exec(ctx, "HELLO", 2); err != nil {
+		t.Fatal(err)
+	}
+
 	// Pairs in the order of the reply.
 	if err := conn.Exec(ctx, "ZADD", prefix+"zset", 2.0, "b", 1.0, "a"); err != nil {
 		t.Fatal(err)
@@ -324,7 +350,7 @@ func TestRedis(t *testing.T) {
 		t.Fatalf("Tx after RESET: got %v", err)
 	}
 	start = time.Now()
-	if err := short.Exec(ctx, "XREAD", "BLOCK", Milliseconds(300*time.Millisecond), "STREAMS", prefix+"stream", "$"); err != nil || time.Since(start) < 200*time.Millisecond {
+	if err := short.Exec(ctx, "XREAD", "BLOCK", Milliseconds(300*time.Millisecond), "STREAMS", prefix+"stream", "$"); err != ErrNil || time.Since(start) < 200*time.Millisecond {
 		t.Fatalf("XREAD: got %v after %v", err, time.Since(start))
 	}
 	if err := short.Exec(ctx, "PING"); err != nil {
@@ -376,6 +402,127 @@ func TestRedis(t *testing.T) {
 	}
 	if st := cli.Stats(); st.Open != 0 || st.Dials != 0 {
 		t.Fatalf("a Subscription takes no pooled conn, got %+v", st)
+	}
+
+	// A command that changes its connection is refused by a call that runs
+	// one command, and works on a connection held for more: db 1 is that of
+	// the callback alone.
+	if err := cli.Exec(ctx, "SELECT", 1); !errors.Is(err, ErrSessionCommand) {
+		t.Fatalf("SELECT on a Client: expect ErrSessionCommand, got %v", err)
+	}
+	inDB1 := func(fn func(conn *Conn) error) error {
+		return cli.WithConn(ctx, func(conn *Conn) error {
+			if err := conn.Exec(ctx, "SELECT", 1); err != nil {
+				return err
+			}
+			return fn(conn)
+		})
+	}
+	if err := inDB1(func(conn *Conn) error { return conn.Exec(ctx, "SET", prefix+"db1", "v", "EX", Seconds(time.Minute)) }); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := cli.Int64(ctx, "EXISTS", prefix+"db1"); err != nil || n != 0 {
+		t.Fatalf("expect the key of db 1 not to be in db 0, got %d, %v", n, err)
+	}
+	if err := inDB1(func(conn *Conn) error {
+		if n, err := conn.Int64(ctx, "DEL", prefix+"db1"); err != nil || n != 1 {
+			return fmt.Errorf("expect the key in db 1, got %d, %v", n, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Exec(ctx, "CLIENT", "SETNAME", "x"); !errors.Is(err, ErrSessionCommand) {
+		t.Fatalf("CLIENT SETNAME on a Client: expect ErrSessionCommand, got %v", err)
+	}
+	if id, err := cli.Int64(ctx, "CLIENT", "ID"); err != nil || id <= 0 {
+		t.Fatalf("CLIENT ID: got %d, %v", id, err)
+	}
+	// A refused command leaves its connection in the pool, where CLIENT
+	// KILL does not leave the one it runs on, which it may have killed.
+	if err := cli.Exec(ctx, "HELLO"); err != nil {
+		t.Fatal(err)
+	}
+	dials := cli.Stats().Dials
+	cid, err := cli.Int64(ctx, "CLIENT", "ID")
+	if err != nil || cid <= 0 || cli.Stats().Dials != dials {
+		t.Fatalf("CLIENT ID: got %d, %v, %+v", cid, err, cli.Stats())
+	}
+	if err := cli.Exec(ctx, "CLIENT", "KILL", "ID", cid, "SKIPME", "no"); err != nil {
+		t.Fatal(err)
+	}
+	if next, err := cli.Int64(ctx, "CLIENT", "ID"); err != nil || next == cid {
+		t.Fatalf("after CLIENT KILL: got %d, %v", next, err)
+	}
+	// What the callback of WithConn only sent is sent, and answered.
+	if err := cli.WithConn(ctx, func(conn *Conn) error { return conn.Send(ctx, "SET", prefix+"ttl", "sent", "EX", Seconds(time.Minute)) }); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := cli.String(ctx, "GET", prefix+"ttl"); err != nil || v != "sent" {
+		t.Fatalf("got %q, %v", v, err)
+	}
+	// A transaction sent by hand: a command that fails in it is the error
+	// of whatever discards the reply of its EXEC.
+	wrongType := func(err error) bool {
+		var re RedisError
+		return errors.As(err, &re) && strings.HasPrefix(string(re), "ERR value is not an integer")
+	}
+	tx := [][]any{{"MULTI"}, {"SET", prefix + "ttl", "text"}, {"INCR", prefix + "ttl"}, {"EXEC"}}
+	if err := cli.WithConn(ctx, func(conn *Conn) error {
+		for _, cmd := range tx {
+			if err := conn.Send(ctx, cmd[0].(string), cmd[1:]...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); !wrongType(err) {
+		t.Fatalf("WithConn: expect the error of INCR, got %v", err)
+	}
+	if err := cli.Pipeline(ctx, func(p *Pipeline) error {
+		for _, cmd := range tx {
+			p.Send(cmd[0].(string), cmd[1:]...)
+		}
+		return nil
+	}); !wrongType(err) {
+		t.Fatalf("Pipeline: expect the error of INCR, got %v", err)
+	}
+	if err := cli.WithConn(ctx, func(conn *Conn) error {
+		for _, cmd := range tx[:3] {
+			if err := conn.Exec(ctx, cmd[0].(string), cmd[1:]...); err != nil {
+				return err
+			}
+		}
+		return conn.Exec(ctx, "EXEC")
+	}); !wrongType(err) {
+		t.Fatalf("Exec: expect the error of INCR, got %v", err)
+	}
+	// One that no EXEC follows did not run, in a Pipeline too.
+	_ = conn.Exec(ctx, "DEL", prefix+"ttl")
+	if err := cli.Pipeline(ctx, func(p *Pipeline) error {
+		p.Send("MULTI")
+		p.Send("SET", prefix+"ttl", "open")
+		return nil
+	}); err != errTxOpen {
+		t.Fatalf("MULTI without EXEC: got %v", err)
+	}
+	// After WATCH, only the reply of EXEC says whether it ran, and here it
+	// would not have: left unread, it is not sent, whatever follows it.
+	err = cli.Watch(ctx, []string{prefix + "ttl"}, func(wc *Conn) error {
+		if err := conn.Exec(ctx, "SET", prefix+"ttl", "changed"); err != nil {
+			return err
+		}
+		for _, cmd := range [][]any{{"MULTI"}, {"SET", prefix + "ttl", "watched"}, {"EXEC"}, {"UNWATCH"}} {
+			if err := wc.Send(ctx, cmd[0].(string), cmd[1:]...); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != errTxUnread {
+		t.Fatalf("a watched transaction left unread: got %v", err)
+	}
+	if v, err := cli.String(ctx, "GET", prefix+"ttl"); err != nil || v != "changed" {
+		t.Fatalf("got %q, %v", v, err)
 	}
 
 	_ = conn.Exec(ctx, "DEL", prefix+"ok", prefix+"num", prefix+"hash", prefix+"scan1", prefix+"scan2", prefix+"zset", prefix+"ttl")
@@ -432,11 +579,24 @@ func TestFlushErrorIsFatalAndCloseIdempotent(t *testing.T) {
 	if c.Err() != err || !c.closed {
 		t.Fatalf("Flush error not recorded: err=%v closed=%v", c.Err(), c.closed)
 	}
-	if err := c.Send(ctx, "PING"); err != c.Err() {
-		t.Fatal(err)
-	}
-	if err := c.Flush(ctx); err != c.Err() {
-		t.Fatal(err)
+	// The calls after it did not fail to write: they get ErrClosed, and the
+	// error that closed c as the reason.
+	const want = "redisgo: closed by an earlier error: write failed"
+	for name, call := range map[string]func() error{
+		"Send":   func() error { return c.Send(ctx, "PING") },
+		"Flush":  func() error { return c.Flush(ctx) },
+		"Exec":   func() error { return c.Exec(ctx, "PING") },
+		"String": func() error { _, err := c.String(ctx, "GET", "k"); return err },
+		"Tx":     func() error { return c.Tx(ctx, func(*Tx) error { return nil }) },
+		"Pipeline": func() error {
+			_, err := c.Pipeline(ctx)
+			return err
+		},
+		"RecvReply": func() error { return c.RecvReply(ctx, func(*Reply) error { return nil }) },
+	} {
+		if err := call(); !errors.Is(err, ErrClosed) || err == c.Err() || err.Error() != want {
+			t.Fatalf("%s: got %v, want %q", name, err, want)
+		}
 	}
 	// Idempotent Close returns nil even after fatal error.
 	if err := c.Close(); err != nil {
@@ -527,13 +687,34 @@ func TestConnRecvReplyContextCancel(t *testing.T) {
 
 func TestConnExecNilAndAppendBytesNoAlloc(t *testing.T) {
 	ctx := context.Background()
-	// Exec ignores nil reply ($-1 / *-1).
-	cNil := newTestConn("$-1\r\n*-1\r\n", 0)
-	if err := cNil.Exec(ctx, "GET", "missing"); err != nil {
-		t.Fatalf("Exec on $-1 expect nil, got %v", err)
+	// A nil reply ($-1 / *-1) is how Redis says that a command did nothing,
+	// such as a SET with NX: Exec and Run return ErrNil for it, as every
+	// getter does, so that no error means it did.
+	cNil := newTestConn("$-1\r\n*-1\r\n$-1\r\n*-1\r\n", 0)
+	if err := cNil.Exec(ctx, "SET", "k", "v", "NX"); err != ErrNil {
+		t.Fatalf("Exec on $-1: got %v", err)
 	}
-	if err := cNil.Exec(ctx, "EXEC"); err != nil {
-		t.Fatalf("Exec on *-1 expect nil, got %v", err)
+	if err := cNil.Exec(ctx, "BLPOP", "q", 1); err != ErrNil {
+		t.Fatalf("Exec on *-1: got %v", err)
+	}
+	if err := cNil.Run(ctx, Cmd("SET", "k", "v", "XX")); err != ErrNil {
+		t.Fatalf("Run on $-1: got %v", err)
+	}
+	if err := cNil.Run(ctx, Cmd("BRPOP", "q", 1)); err != ErrNil || cNil.Err() != nil {
+		t.Fatalf("Run on *-1: got %v, conn error %v", err, cNil.Err())
+	}
+	// But not for a script, which replies nil when it returns nothing.
+	cNil = newTestConn(strings.Repeat("$-1\r\n", 8), 0)
+	for _, name := range []string{"EVAL", "evalsha", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO"} {
+		if err := cNil.Exec(ctx, name, "f", 0); err != nil {
+			t.Fatalf("Exec %s on $-1: got %v", name, err)
+		}
+	}
+	if err := cNil.Run(ctx, Cmd("EVAL", "redis.call('PING')", 0)); err != nil {
+		t.Fatalf("Run EVAL on $-1: got %v", err)
+	}
+	if err := cNil.Run(ctx, NewScript("redis.call('PING')").Cmd(nil)); err != nil {
+		t.Fatalf("Run Script on $-1: got %v", err)
 	}
 
 	// AppendBytes achieves 0 allocs with reused dst.
@@ -1680,5 +1861,168 @@ func TestBlockingCommandAwait(t *testing.T) {
 	}
 	if _, err := p.RecvStrings(); err != ErrNil {
 		t.Fatalf("BLPOP: expect ErrNil, got %v", err)
+	}
+}
+
+func TestConnClosedByEarlierError(t *testing.T) {
+	// The call that a context ends returns the error of the context, and
+	// closes the Conn. The calls after it did not time out: they return
+	// ErrClosed, with that error as the reason and not as their own.
+	cli, srv := net.Pipe()
+	defer srv.Close()
+	go io.Copy(io.Discard, srv)
+	c, err := NewConn(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := c.Exec(ctx, "PING"); err != context.DeadlineExceeded {
+		t.Fatalf("got %v", err)
+	}
+	if c.Err() != context.DeadlineExceeded {
+		t.Fatalf("expect the Conn closed by what the call returned, got %v", c.Err())
+	}
+	for range 2 {
+		err := c.Exec(context.Background(), "PING")
+		if !errors.Is(err, ErrClosed) || errors.Is(err, context.DeadlineExceeded) ||
+			err.Error() != "redisgo: closed by an earlier error: context deadline exceeded" {
+			t.Fatalf("got %v", err)
+		}
+	}
+	// Close is the reason by itself.
+	c2, _ := NewConn(&FakeConn{reply: []byte("+OK\r\n")})
+	c2.Close()
+	if err := c2.Exec(context.Background(), "PING"); err != ErrClosed {
+		t.Fatalf("after Close: got %v", err)
+	}
+
+	// A Pipeline and a Tx of the Conn say the same.
+	bg := context.Background()
+	c3, _ := NewConn(&failConn{}, WithReadTimeout(0), WithWriteTimeout(0))
+	p, err := c3.Pipeline(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c3.Exec(bg, "PING"); err == nil || err.Error() != "write failed" {
+		t.Fatalf("got %v", err)
+	}
+	const closed = "redisgo: closed by an earlier error: write failed"
+	if err := p.Skip(0); !errors.Is(err, ErrClosed) || err.Error() != closed {
+		t.Fatalf("Skip: got %v", err)
+	}
+	if err := p.Drain(); !errors.Is(err, ErrClosed) || err.Error() != closed {
+		t.Fatalf("Drain: got %v", err)
+	}
+	c4, _ := NewConn(&failConn{}, WithReadTimeout(0), WithWriteTimeout(0), WithWriteBuffer(16))
+	var discard error
+	_ = c4.Tx(bg, func(tx *Tx) error {
+		tx.Send("SET", "k", strings.Repeat("v", 64)) // more than the buffer holds: written, which fails
+		discard = tx.Discard()
+		return nil
+	})
+	if !errors.Is(discard, ErrClosed) || discard.Error() != closed {
+		t.Fatalf("Discard: got %v", discard)
+	}
+}
+
+func TestRecvReplyTimesOutInPushMode(t *testing.T) {
+	// On a Conn that subscribed, the reply to a command it sent is still
+	// read under the read timeout: only the wait for a message has none.
+	cli, srv := net.Pipe()
+	defer srv.Close()
+	const rt = 40 * time.Millisecond
+	go func() {
+		buf := make([]byte, 256)
+		if _, err := srv.Read(buf); err != nil {
+			return
+		}
+		srv.Write([]byte(tcmd(tstr("subscribe"), tstr("ch"), ":1\r\n")))
+		io.Copy(io.Discard, srv) // a PING, which gets no reply
+	}()
+	c, err := NewConn(cli, WithReadTimeout(rt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := context.Background()
+	recv := func() error { return c.RecvReply(ctx, func(*Reply) error { return nil }) }
+	if err := c.Send(ctx, "SUBSCRIBE", "ch"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recv(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Send(ctx, "PING"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- recv() }()
+	select {
+	case err := <-done:
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("expect a timeout, got %v", err)
+		}
+	case <-time.After(50 * rt):
+		t.Fatal("the reply to PING is waited for without the read timeout")
+	}
+}
+
+func TestRecvReplyWaitsForPush(t *testing.T) {
+	// On a Conn that subscribed, a message comes when it comes: the read
+	// timeout is for a reply, and does not end the wait for a message.
+	cli, srv := net.Pipe()
+	defer srv.Close()
+	const rt = 40 * time.Millisecond
+	go func() {
+		buf := make([]byte, 256)
+		if _, err := srv.Read(buf); err != nil {
+			return
+		}
+		srv.Write([]byte(tcmd(tstr("ssubscribe"), tstr("ch"), ":1\r\n")))
+		time.Sleep(5 * rt)
+		srv.Write([]byte(tcmd(tstr("smessage"), tstr("ch"), tstr("hello"))))
+	}()
+	c, err := NewConn(cli, WithReadTimeout(rt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := context.Background()
+	if err := c.Send(ctx, "SSUBSCRIBE", "ch"); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	recv := func(ctx context.Context) error {
+		return c.RecvReply(ctx, func(r *Reply) (err error) {
+			a, err := r.Array()
+			if err != nil {
+				return err
+			}
+			got = got[:0]
+			for i := range a {
+				s, _ := a[i].String()
+				got = append(got, s)
+			}
+			return nil
+		})
+	}
+	if err := recv(ctx); err != nil || got[0] != "ssubscribe" {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	start := time.Now()
+	if err := recv(ctx); err != nil || len(got) != 3 || got[2] != "hello" || time.Since(start) < 2*rt {
+		t.Fatalf("got %v, %v after %v", got, err, time.Since(start))
+	}
+	// The context of the call still ends the wait, and closes the Conn.
+	pctx, cancel := context.WithTimeout(ctx, rt)
+	defer cancel()
+	if err := recv(pctx); err != context.DeadlineExceeded || c.Err() == nil {
+		t.Fatalf("got %v, conn error %v", err, c.Err())
+	}
+	if err := recv(ctx); !errors.Is(err, ErrClosed) || err.Error() != "redisgo: closed by an earlier error: context deadline exceeded" {
+		t.Fatalf("got %v", err)
 	}
 }

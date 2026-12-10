@@ -132,12 +132,14 @@ func TestSubscriptionReceive(t *testing.T) {
 		}
 	}
 
-	// The server closing the conn ends the Subscription with its error.
+	// The server closing the conn ends the Subscription with its error,
+	// which is the reason it is closed for the calls after that one.
 	close(pushes)
-	for range 2 {
-		if _, err := sub.Receive(ctx); !errors.Is(err, io.EOF) {
-			t.Fatalf("expect io.EOF, got %v", err)
-		}
+	if _, err := sub.Receive(ctx); !errors.Is(err, io.EOF) {
+		t.Fatalf("expect io.EOF, got %v", err)
+	}
+	if _, err := sub.Receive(ctx); !errors.Is(err, ErrClosed) || errors.Is(err, io.EOF) || !strings.HasSuffix(err.Error(), ": EOF") {
+		t.Fatalf("expect ErrClosed by EOF, got %v", err)
 	}
 	if err := sub.Close(); err != nil {
 		t.Fatal(err)
@@ -167,10 +169,11 @@ func TestSubscriptionPatterns(t *testing.T) {
 	go func() { pushes <- "*3\r\n" + tstr("message") + tstr("ch") + ":1\r\n" }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	for range 2 {
-		if msg, err := sub.Receive(ctx); !errors.Is(err, ErrTypeMismatch) || msg != (Message{}) {
-			t.Fatalf("expect ErrTypeMismatch and no message, got %+v %v", msg, err)
-		}
+	if msg, err := sub.Receive(ctx); !errors.Is(err, ErrTypeMismatch) || msg != (Message{}) {
+		t.Fatalf("expect ErrTypeMismatch and no message, got %+v %v", msg, err)
+	}
+	if msg, err := sub.Receive(ctx); !errors.Is(err, ErrClosed) || msg != (Message{}) {
+		t.Fatalf("expect ErrClosed and no message, got %+v %v", msg, err)
 	}
 	if sub.c.Err() == nil {
 		t.Fatal("expect the connection closed")

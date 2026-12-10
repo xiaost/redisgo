@@ -20,6 +20,12 @@
 // destinations, and [Client.Subscribe] for Pub/Sub. A [Conn] is a single
 // connection with the same command methods, not safe for concurrent use.
 //
+// Each call of a Client may run on another connection. So a command that
+// changes the state of its connection, such as SELECT, AUTH, MULTI, or WATCH,
+// fails with [ErrSessionCommand] in a method that runs one command: use
+// [WithDB] and the other options, Client.Tx, Client.Watch, or
+// [Client.WithConn], which lends one connection.
+//
 // # Arguments
 //
 // Arguments may be string, []byte, bool ("1" or "0"), and int, uint, and
@@ -40,6 +46,17 @@
 // So does what Redis would take for other than it says, where this package
 // knows the command: see [Seconds] for a time, and ZADD takes no map, for
 // its scores come before their members.
+//
+// # Replies
+//
+// From a method that runs one command, no error means that Redis ran it and
+// did not reply nil. A nil reply, as to a GET of a missing key or a SET with
+// NX that did not set, is [ErrNil] but where there is a way to say it:
+// [Client.OK], [Optional] in [Client.Scan], and [Reply.IsNil] in
+// [Client.WithReply]. A script that returns nothing replies nil too, which
+// is no error for [Client.Exec] and [Client.Run]. A getter that does not
+// take the type of the reply fails with [ErrTypeMismatch] after the command
+// ran.
 //
 // # Convenience and allocations
 //
@@ -78,4 +95,8 @@
 // Conn.RecvReply and on a Conn of [Client.Dial]. Other I/O in progress runs
 // to its timeout. Watching a context that can be canceled makes a blocking
 // command allocate.
+//
+// A call that a timeout or a context ended may have run in Redis all the
+// same: only its reply is lost. Its [Conn] is closed, and says [ErrClosed]
+// from then on; a Client goes on with another connection.
 package redisgo

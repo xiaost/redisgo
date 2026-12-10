@@ -116,7 +116,7 @@ func (s *Subscription) Receive(ctx context.Context) (Message, error) {
 		if s.closed.Load() {
 			return Message{}, ErrClosed
 		}
-		if err := s.c.Err(); err != nil {
+		if err := s.c.dead(); err != nil {
 			return Message{}, err
 		}
 		if err := ctx.Err(); err != nil {

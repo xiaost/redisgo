@@ -59,6 +59,21 @@ func ExampleSeconds() {
 	fmt.Println(kv, err)
 }
 
+// A command that changes the state of its connection, such as SELECT, needs
+// one that is held for more than one command: each call of a Client may run
+// on another.
+func ExampleClient_WithConn() {
+	err := client.WithConn(ctx, func(conn *redisgo.Conn) error {
+		if err := conn.Exec(ctx, "SELECT", 1); err != nil {
+			return err
+		}
+		return conn.Exec(ctx, "SET", "key", "value")
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
 // A hot path that reads many values can reuse one buffer instead of allocating
 // a string per call.
 func ExampleClient_AppendBytes() {

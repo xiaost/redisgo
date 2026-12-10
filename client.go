@@ -40,12 +40,15 @@ type poolConn struct {
 
 // Client is a concurrency-safe Redis client backed by a connection pool.
 //
-// A pooled connection is closed instead of returned to the pool if it has
-// pending replies, has encountered a fatal error, or its session state was
-// altered (SELECT, AUTH, HELLO, RESET, ASKING, READONLY, READWRITE, MONITOR,
-// QUIT, SCRIPT DEBUG, non-read-only CLIENT subcommands, Pub/Sub commands, or
-// an unfinished MULTI/WATCH). State established during dial handshake (such as
-// AUTH and SELECT) is preserved as the base state of every pooled connection.
+// Each call may run on another connection, so a method that runs one command
+// refuses those that change the state of their connection, with
+// ErrSessionCommand: SELECT, AUTH, HELLO with more than the protocol, RESET,
+// ASKING, READONLY, READWRITE, QUIT, SCRIPT DEBUG, MULTI, WATCH, and the
+// CLIENT subcommands that set up the connection. WithConn, Pipeline, Tx, and
+// Watch lend one connection to a callback, which may send them. A connection
+// that a callback leaves changed is closed instead of pooled, as is one with
+// unread replies or a fatal error. State established during dial handshake
+// (such as AUTH and SELECT) is the base state of every pooled connection.
 type Client struct {
 	dial     DialFunc
 	addr     string
@@ -175,9 +178,9 @@ func (c *Client) Ping(ctx context.Context) error {
 }
 
 // Dial opens a Conn outside the pool with the Client's dial options and the
-// given overrides, for long-lived use such as MONITOR with WithReadTimeout(0).
-// It does not count toward WithMaxActive; the caller must Close it. For
-// Pub/Sub, Subscribe is simpler.
+// given overrides, for long-lived use such as MONITOR. It does not count
+// toward WithMaxActive; the caller must Close it. For Pub/Sub, Subscribe is
+// simpler.
 func (c *Client) Dial(ctx context.Context, ops ...ConnOption) (*Conn, error) {
 	if c == nil || c.closed.Load() {
 		return nil, ErrClosed
@@ -308,6 +311,7 @@ func (c *Client) get(ctx context.Context) (poolConn, error) {
 				return c.dialconn(ctx)
 			}
 		}
+		conn.err, conn.quiet = nil, false // errReturned, of put, and what was done to conn since
 		if c.closed.Load() {
 			c.closeconn(conn)
 			if err := ctx.Err(); err != nil {
@@ -378,7 +382,7 @@ func (c *Client) checkHealth(ctx context.Context, conn *Conn) error {
 		defer conn.setLimit(time.Time{})
 	}
 	err := conn.doExec("PING", nil)
-	if err != nil && conn.br.hasLimit && conn.Err() != nil && conn.timedOutByLimit(err) {
+	if err != nil && conn.br.hasLimit && conn.err != nil && conn.timedOutByLimit(err) {
 		return context.DeadlineExceeded
 	}
 	return err
@@ -438,7 +442,7 @@ func (c *Client) release() {
 // put returns pc to the pool, or closes it.
 func (c *Client) put(pc poolConn) {
 	conn := pc.c
-	if conn.Err() != nil || conn.pd != 0 || conn.state != 0 || c.closed.Load() {
+	if conn.err != nil || conn.pd != 0 || conn.state != 0 || c.closed.Load() {
 		c.closeconn(conn)
 		return
 	}
@@ -462,6 +466,7 @@ func (c *Client) put(pc poolConn) {
 			return
 		}
 	}
+	conn.err = errReturned // for whoever kept conn from a callback
 	select {
 	case c.ch <- conn:
 		if c.closed.Load() {
@@ -476,6 +481,9 @@ func (c *Client) put(pc poolConn) {
 func (c *Client) closeconn(conn *Conn) {
 	if conn.disown != nil {
 		conn.disown()
+	}
+	if conn.err == errReturned {
+		conn.err = nil
 	}
 	conn.Close()
 	c.release()
@@ -498,21 +506,23 @@ func (c *Client) begin(ctx context.Context) (poolConn, error) {
 
 func (c *Client) end(ic poolConn, err error) error {
 	if ic.c.br.hasLimit {
-		if err != nil && ic.c.Err() != nil && ic.c.timedOutByLimit(err) {
+		if err != nil && ic.c.err != nil && ic.c.timedOutByLimit(err) {
 			err = context.DeadlineExceeded
 		}
 		ic.c.setLimit(time.Time{})
 	}
-	ic.c.cctx = nil
+	ic.c.cctx, ic.c.scoped = nil, false
 	c.put(ic)
 	return err
 }
 
 // Core command execution methods — 100% signature-aligned with Conn.
 
-// Exec sends cmd and discards the reply, returning an error reply as
-// RedisError. Nil replies ($-1 / *-1) return nil; use OK when you need to
-// distinguish "+OK" from nil (such as SET NX).
+// Exec sends cmd and discards the reply. An error reply is returned as a
+// RedisError, as is the first one in an array reply, which is how EXEC says
+// that a command failed, and a nil reply as ErrNil, as that of SET with NX
+// that did not set and of BLPOP that timed out: OK tells the former without
+// an error. A script that returns nothing is no error.
 func (c *Client) Exec(ctx context.Context, cmd string, args ...any) error {
 	ic, err := c.begin(ctx)
 	if err != nil {
@@ -571,7 +581,9 @@ func (c *Client) AppendBytes(ctx context.Context, dst []byte, cmd string, args .
 	return v, c.end(ic, err)
 }
 
-// Int sends cmd and parses the reply as an int.
+// Int sends cmd and returns the reply as an int: an integer reply, or a
+// string that is a base-10 integer, as GET replies for a counter. A nil
+// reply is ErrNil.
 func (c *Client) Int(ctx context.Context, cmd string, args ...any) (int, error) {
 	ic, err := c.begin(ctx)
 	if err != nil {
@@ -581,7 +593,9 @@ func (c *Client) Int(ctx context.Context, cmd string, args ...any) (int, error) 
 	return v, c.end(ic, err)
 }
 
-// Int64 sends cmd and parses the reply as an int64.
+// Int64 sends cmd and returns the reply as an int64: an integer reply, or a
+// string that is a base-10 integer, as GET replies for a counter. A nil
+// reply is ErrNil.
 func (c *Client) Int64(ctx context.Context, cmd string, args ...any) (int64, error) {
 	ic, err := c.begin(ctx)
 	if err != nil {
@@ -591,7 +605,9 @@ func (c *Client) Int64(ctx context.Context, cmd string, args ...any) (int64, err
 	return v, c.end(ic, err)
 }
 
-// Float64 sends cmd and parses the reply as a float64.
+// Float64 sends cmd and returns the reply as a float64: an integer reply, or
+// a string that strconv.ParseFloat takes, as ZSCORE replies. A nil reply is
+// ErrNil.
 func (c *Client) Float64(ctx context.Context, cmd string, args ...any) (float64, error) {
 	ic, err := c.begin(ctx)
 	if err != nil {
@@ -601,7 +617,9 @@ func (c *Client) Float64(ctx context.Context, cmd string, args ...any) (float64,
 	return v, c.end(ic, err)
 }
 
-// Bool sends cmd and parses the reply as a bool.
+// Bool sends cmd and returns the reply as a bool: whether an integer reply
+// is not 0, as EXISTS and SISMEMBER reply, or what strconv.ParseBool makes
+// of a string. A nil reply is ErrNil.
 func (c *Client) Bool(ctx context.Context, cmd string, args ...any) (bool, error) {
 	ic, err := c.begin(ctx)
 	if err != nil {
@@ -648,7 +666,7 @@ func (c *Client) StringMap(ctx context.Context, cmd string, args ...any) (map[st
 }
 
 // Run executes a Command (from Cmd or Script.Cmd) and discards its reply,
-// returning an error reply as RedisError.
+// with the errors of Exec.
 func (c *Client) Run(ctx context.Context, cmd Command) error {
 	ic, err := c.begin(ctx)
 	if err != nil {
@@ -891,8 +909,18 @@ func (c *Client) zscanPage(ctx context.Context, key string, cursor uint64, so *s
 
 // WithConn borrows a connection from the pool, passes it to fn, and returns it
 // to the pool when fn finishes. Use it for Conn-only methods such as Send and
-// RecvReply, or to borrow once for a run of calls; the Client methods are
-// simpler otherwise. Operations inside fn are bounded by ctx's deadline.
+// RecvReply, for a command that changes the state of the connection, such as
+// SELECT, after which it is closed instead, or to borrow once for a run of
+// calls; the Client methods are simpler otherwise. Operations inside fn are
+// bounded by ctx's deadline.
+//
+// If fn returns nil with replies unread, to commands it sent with Send or
+// through a Pipeline of the Conn, they are read as by Pipeline.Drain, whose
+// error WithConn then returns. A MULTI that no EXEC followed is an error,
+// and so are unread replies of a transaction after WATCH, which is then not
+// sent on: only the reply of its EXEC says whether it ran, so read it, or
+// use Tx. The Conn is of no use once fn has returned: Client.Dial gives one
+// to keep.
 func (c *Client) WithConn(ctx context.Context, fn func(conn *Conn) error) error {
 	if fn == nil {
 		return errNilFunc
@@ -901,6 +929,7 @@ func (c *Client) WithConn(ctx context.Context, fn func(conn *Conn) error) error 
 	if err != nil {
 		return err
 	}
+	ic.c.scoped = true
 	completed := false
 	defer func() {
 		if !completed {
@@ -909,6 +938,9 @@ func (c *Client) WithConn(ctx context.Context, fn func(conn *Conn) error) error 
 		}
 	}()
 	err = fn(ic.c)
+	if ic.c.pd != 0 || ic.c.quiet || ic.c.state&stateMulti != 0 {
+		err = ic.c.settle(err)
+	}
 	completed = true
 	return c.end(ic, err)
 }
@@ -917,10 +949,16 @@ func (c *Client) WithConn(ctx context.Context, fn func(conn *Conn) error) error 
 // to it, and returns the connection to the pool. Use it to send several
 // commands in one round trip.
 //
-// If fn returns nil, any unread replies are flushed and drained. If fn returns
-// an error, Pipeline returns it. The connection then stays pooled only if every
-// command sent was flushed and at most 64 replies are unread, which are
-// drained; otherwise it is closed and unflushed commands are dropped.
+// If fn returns nil, any unread replies are flushed and drained, and Pipeline
+// returns the error of Drain. That is the error of a Send that was refused,
+// if there is one: the commands before it still run, and those after it do
+// not. A transaction sent by hand ends as in WithConn, where one after WATCH
+// that is left unread is an error, and what the write buffer still holds is
+// then not sent; Tx is simpler.
+// If fn returns an error, Pipeline returns it. The connection then
+// stays pooled only if every command sent was flushed and at most 64 replies
+// are unread, which are drained; otherwise it is closed and unflushed
+// commands are dropped.
 func (c *Client) Pipeline(ctx context.Context, fn func(p *Pipeline) error) error {
 	if fn == nil {
 		return errNilFunc
@@ -929,7 +967,8 @@ func (c *Client) Pipeline(ctx context.Context, fn func(p *Pipeline) error) error
 	if err != nil {
 		return err
 	}
-	ic.c.pipe = Pipeline{c: ic.c, writesBefore: ic.c.writes}
+	ic.c.scoped = true
+	ic.c.pipe, ic.c.quiet = Pipeline{c: ic.c, writesBefore: ic.c.writes}, false
 	completed := false
 	defer func() {
 		if !completed {
@@ -940,8 +979,14 @@ func (c *Client) Pipeline(ctx context.Context, fn func(p *Pipeline) error) error
 	}()
 	err = fn(&ic.c.pipe)
 	if err == nil {
-		err = ic.c.pipe.Drain()
-	} else if ic.c.Err() == nil && ic.c.bw.Buffered() == 0 && ic.c.writes != ic.c.pipe.writesBefore &&
+		if ic.c.txUnread() {
+			if err = ic.c.pipe.err; err == nil {
+				err = errTxUnread
+			}
+		} else if err = ic.c.pipe.Drain(); err == nil && ic.c.state&stateMulti != 0 {
+			err = errTxOpen
+		}
+	} else if ic.c.err == nil && ic.c.bw.Buffered() == 0 && ic.c.writes != ic.c.pipe.writesBefore &&
 		ic.c.pipe.n > 0 && ic.c.pipe.n <= maxAutoDrain && ic.c.br.block == 0 { // a blocking command may take long
 		_ = ic.c.pipe.Drain()
 	}
@@ -960,6 +1005,7 @@ func (c *Client) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 	if err != nil {
 		return err
 	}
+	ic.c.scoped = true
 	completed := false
 	defer func() {
 		if !completed {
@@ -977,7 +1023,8 @@ func (c *Client) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 // watched keys and commit via conn.Tx(ctx, ...). If fn returns without ending
 // the watch and the connection is healthy, Watch automatically sends UNWATCH
 // so the connection can be returned to the pool. If a watched key changed,
-// conn.Tx returns ErrTxAborted and the caller may retry Watch.
+// conn.Tx returns ErrTxAborted and the caller may retry Watch. What fn sent
+// and left unread is read as by WithConn.
 func (c *Client) Watch(ctx context.Context, keys []string, fn func(conn *Conn) error) error {
 	if fn == nil {
 		return errNilFunc
@@ -989,6 +1036,7 @@ func (c *Client) Watch(ctx context.Context, keys []string, fn func(conn *Conn) e
 	if err != nil {
 		return err
 	}
+	ic.c.scoped = true
 	completed := false
 	defer func() {
 		if !completed {
@@ -1001,7 +1049,10 @@ func (c *Client) Watch(ctx context.Context, keys []string, fn func(conn *Conn) e
 		return c.end(ic, err)
 	}
 	err = fn(ic.c)
-	if ic.c.state&stateWatch != 0 && ic.c.state&(stateMulti|stateChanged|statePush) == 0 && ic.c.Err() == nil && ic.c.pd == 0 {
+	if ic.c.pd != 0 || ic.c.quiet || ic.c.state&stateMulti != 0 {
+		err = ic.c.settle(err)
+	}
+	if ic.c.state&stateWatch != 0 && ic.c.state&(stateMulti|stateChanged|statePush) == 0 && ic.c.err == nil && ic.c.pd == 0 {
 		_ = ic.c.doExec("UNWATCH", nil)
 	}
 	completed = true

@@ -1,11 +1,16 @@
 package redisgo
 
-import "errors"
+import (
+	"errors"
+	"strconv"
+)
 
 var (
 	errTxInProgress = errors.New("redisgo: transaction already in progress")
 	errTxFinished   = errors.New("redisgo: transaction already finished")
 	errTxControlCmd = errors.New("redisgo: MULTI, EXEC, DISCARD, and RESET cannot be queued in a Tx")
+	errTxOpen       = errors.New("redisgo: MULTI without EXEC: the commands after it did not run")
+	errTxUnread     = errors.New("redisgo: a transaction after WATCH has unread replies, so whether it ran is not known: use Tx, or read the reply of EXEC")
 )
 
 // Tx represents a Redis MULTI/EXEC transaction inside a Client.Tx or Conn.Tx
@@ -50,7 +55,10 @@ func (tx *Tx) Send(cmd string, args ...any) {
 	tx.n++
 }
 
-// SendEvalSHA queues an EVALSHA command for sc inside the transaction.
+// SendEvalSHA queues an EVALSHA command for sc inside the transaction. If
+// Redis does not have the script, that command alone fails with NOSCRIPT
+// when the transaction runs, and the others take effect: call LoadScript
+// first, or use SendEval.
 func (tx *Tx) SendEvalSHA(sc *Script, keys []string, args ...any) {
 	if tx == nil || tx.err != nil {
 		return
@@ -154,12 +162,7 @@ func (tx *Tx) Exec() error {
 	}
 	var elemErr error
 	if r.t == ReplyArray {
-		for i := range r.array {
-			if r.array[i].t == ReplyError {
-				elemErr = RedisError(r.array[i].b)
-				break
-			}
-		}
+		elemErr = r.errIn()
 	} else {
 		elemErr = errGot[r.t]
 	}
@@ -169,15 +172,27 @@ func (tx *Tx) Exec() error {
 
 // ExecScan commits the transaction and unpacks the EXEC reply array strictly
 // positionally into dest using Reply.ScanElements. Passing nil skips a command
-// result while still surfacing any RedisError in that slot. An unpacking error
-// does not undo the commit. ExecReply reads the replies in place, for nested
-// replies or to avoid copies.
+// result while still surfacing any RedisError in that slot, as in those after
+// the last of dest. More destinations than commands, or one that Scan cannot
+// fill, of another type or a nil pointer, fail before anything is committed;
+// any other unpacking error does not undo the commit. ExecReply reads the
+// replies in place, for nested replies or to avoid copies.
 func (tx *Tx) ExecScan(dest ...any) error {
+	if tx != nil && tx.c != nil && tx.err == nil && !tx.done {
+		if len(dest) > tx.n {
+			tx.err = invalidArg(strconv.Itoa(len(dest)) + " destinations for " + strconv.Itoa(tx.n) + " queued commands")
+		} else {
+			tx.err = checkDest(dest)
+		}
+	}
 	r, err := tx.execRaw()
 	if err != nil {
 		return err
 	}
 	err = r.ScanElements(dest...)
+	for i := len(dest); err == nil && i < len(r.array); i++ {
+		err = r.array[i].errIn()
+	}
 	tx.c.done()
 	return err
 }
@@ -210,7 +225,7 @@ func (tx *Tx) Discard() error {
 		return nil
 	}
 	tx.done = true
-	if tx.c.writes == tx.writesBefore && tx.preBuffered == 0 && tx.c.Err() == nil {
+	if tx.c.writes == tx.writesBefore && tx.preBuffered == 0 && tx.c.err == nil {
 		tx.c.bw.Reset(tx.c.conn)
 		tx.c.pd = 0
 		tx.c.state = tx.preState
@@ -218,7 +233,7 @@ func (tx *Tx) Discard() error {
 		tx.c.endsIn = tx.preEndsIn
 		return nil
 	}
-	if err := tx.c.Err(); err != nil {
+	if err := tx.c.dead(); err != nil {
 		return err
 	}
 	if err := tx.c.send("DISCARD", nil, sendReply); err != nil {

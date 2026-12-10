@@ -21,6 +21,20 @@ type Pipeline struct {
 	writesBefore uint64
 }
 
+// keep makes err the error of p for a Send, which returns none: no caller
+// has seen it yet, see Conn.settle.
+func (p *Pipeline) keep(err error) {
+	if p.err = err; p.c != nil {
+		p.c.quiet = true
+	}
+}
+
+// kept returns the error of p to the caller, who has seen it then.
+func (p *Pipeline) kept() error {
+	p.c.quiet = false
+	return p.err
+}
+
 // Send buffers a command on the underlying connection. If an earlier Send or
 // Flush on this Pipeline failed, Send is a no-op and preserves that error.
 func (p *Pipeline) Send(cmd string, args ...any) {
@@ -28,16 +42,16 @@ func (p *Pipeline) Send(cmd string, args ...any) {
 		return
 	}
 	if p.c == nil {
-		p.err = ErrClosed
+		p.keep(ErrClosed)
 		return
 	}
 	if p.c.inTx() {
-		p.err = ErrPending
+		p.keep(ErrPending)
 		return
 	}
 	if p.ctx == nil {
 		if err := p.c.send(cmd, args, sendReply); err != nil {
-			p.err = err
+			p.keep(err)
 			return
 		}
 		p.n++
@@ -45,12 +59,12 @@ func (p *Pipeline) Send(cmd string, args ...any) {
 	}
 	scope, err := p.c.enterCtx(p.ctx)
 	if err != nil {
-		p.err = err
+		p.keep(err)
 		return
 	}
 	err = p.c.exitCtx(scope, p.c.send(cmd, args, sendReply))
 	if err != nil {
-		p.err = err
+		p.keep(err)
 		return
 	}
 	p.n++
@@ -64,7 +78,7 @@ func (p *Pipeline) SendEvalSHA(sc *Script, keys []string, args ...any) {
 		return
 	}
 	if sc == nil {
-		p.err = errNilScript
+		p.keep(errNilScript)
 		return
 	}
 	p.Send("EVALSHA", sc.hash, len(keys), keys, flatArgs(args))
@@ -76,7 +90,7 @@ func (p *Pipeline) SendEval(sc *Script, keys []string, args ...any) {
 		return
 	}
 	if sc == nil {
-		p.err = errNilScript
+		p.keep(errNilScript)
 		return
 	}
 	p.Send("EVAL", sc.src, len(keys), keys, flatArgs(args))
@@ -90,7 +104,7 @@ func (p *Pipeline) Err() error {
 		return ErrClosed
 	}
 	if p.err != nil {
-		return p.err
+		return p.kept()
 	}
 	return p.c.Err()
 }
@@ -110,11 +124,11 @@ func (p *Pipeline) Flush() error {
 		return ErrClosed
 	}
 	if p.err != nil {
-		return p.err
+		return p.kept()
 	}
 	if p.c.inTx() {
 		p.err = ErrPending
-		return p.err
+		return p.kept()
 	}
 	scope, err := p.c.enterCtx(p.ctx)
 	if err != nil {
@@ -134,7 +148,7 @@ func (p *Pipeline) beginRecv() (ctxScope, error) {
 		return ctxScope{}, ErrClosed
 	}
 	if p.err != nil {
-		return ctxScope{}, p.err
+		return ctxScope{}, p.kept()
 	}
 	if p.c.hold != 0 {
 		return ctxScope{}, ErrPending
@@ -168,18 +182,19 @@ func (p *Pipeline) recvScratch() (*Reply, ctxScope, error) {
 
 // Skip receives and discards the next n replies, returning the first
 // RedisError among them (after consuming all n replies) or any fatal error.
+// An error in the array that EXEC replies is one of them.
 func (p *Pipeline) Skip(n int) error {
 	if p == nil || p.c == nil {
 		return ErrClosed
 	}
 	if p.err != nil {
-		return p.err
+		return p.kept()
 	}
 	if n < 0 {
 		return errSkipCount
 	}
 	if n == 0 {
-		return p.c.Err()
+		return p.c.dead()
 	}
 	if p.c.hold != 0 {
 		return ErrPending
@@ -198,8 +213,8 @@ func (p *Pipeline) Skip(n int) error {
 		if err != nil {
 			return p.c.exitCtx(scope, err)
 		}
-		if firstErr == nil && r.t == ReplyError {
-			firstErr = RedisError(r.b)
+		if firstErr == nil {
+			firstErr = r.errIn()
 		}
 		p.c.done()
 	}
@@ -376,14 +391,15 @@ func (p *Pipeline) RecvScan(dest ...any) error {
 // If any Send or Flush failed, Drain still consumes replies for the commands
 // already sent so the connection stays in sync, then returns the Send/Flush
 // error; otherwise it returns the first RedisError among the drained replies,
-// or any fatal connection error encountered.
+// also one in the array that EXEC replies, or any fatal connection error
+// encountered.
 func (p *Pipeline) Drain() error {
 	if p == nil || p.c == nil {
 		return ErrClosed
 	}
-	if err := p.c.Err(); err != nil {
+	if err := p.c.dead(); err != nil {
 		if p.err != nil {
-			return p.err
+			return p.kept()
 		}
 		return err
 	}
@@ -393,7 +409,7 @@ func (p *Pipeline) Drain() error {
 	scope, err := p.c.enterCtx(p.ctx)
 	if err != nil {
 		if p.err != nil {
-			return p.err
+			return p.kept()
 		}
 		return err
 	}
@@ -404,13 +420,13 @@ func (p *Pipeline) Drain() error {
 		if err != nil {
 			return p.c.exitCtx(scope, err)
 		}
-		if pending == nil && r.t == ReplyError {
-			pending = RedisError(r.b)
+		if pending == nil {
+			pending = r.errIn()
 		}
 		p.c.done()
 	}
 	if p.err != nil {
-		return p.c.exitCtx(scope, p.err)
+		return p.c.exitCtx(scope, p.kept())
 	}
 	return p.c.exitCtx(scope, pending)
 }

@@ -250,7 +250,9 @@ err := client.Pipeline(ctx, func(p *redisgo.Pipeline) error {
 
 ### Transactions (`Tx` & `Watch`)
 
-`Client.Tx` and `Conn.Tx` manage `MULTI`/`EXEC` with sticky error handling, automatic `QUEUED` draining, and safe rollback (dropping buffered commands locally or sending `DISCARD` if already flushed):
+`Client.Tx` and `Conn.Tx` manage `MULTI`/`EXEC` with sticky error handling and automatic `QUEUED` draining.
+If the callback returns an error or a `Send` is refused, nothing is committed: the buffered commands are dropped, or `DISCARD` is sent if they were flushed.
+Once `EXEC` runs, Redis has no rollback: a command that fails then, such as an `INCR` of a list, leaves the others in effect, and `Exec` and `ExecScan` return its error.
 
 ```go
 var balA, balB int64
@@ -374,7 +376,7 @@ To read payloads in place without a copy, or to change what a connection is subs
 drive a dedicated connection with `Send` and `RecvReply` instead:
 
 ```go
-conn, err := client.Dial(ctx, redisgo.WithReadTimeout(0))
+conn, err := client.Dial(ctx)
 if err != nil {
     log.Fatal(err)
 }
@@ -425,8 +427,9 @@ For anything else that takes longer than the read timeout, use a connection from
 
 Canceling a context ends the wait for a connection, for the reply to a blocking command, and for a message in `Subscription.Receive` or `Conn.RecvReply`.
 `client.Close()` ends the wait of blocking commands as well, with `ErrClosed`.
-A `Conn` interrupted while it waits for a reply is closed.
+A `Conn` interrupted while it waits for a reply is closed, and returns `ErrClosed` with the reason from then on.
 Other I/O in progress runs to its timeout.
+A call that a timeout or a context ended may have run in Redis all the same: only its reply is lost.
 
 ## Connection Pool
 
@@ -455,6 +458,33 @@ log.Printf("%+v", st)
 `Dials` and `MaxIdleClosed` growing together mean `WithMaxIdle` is below peak concurrency, so connections are redialed instead of reused.
 A growing `WaitCount` means calls queue at the `WithMaxActive` limit.
 
+### Commands for One Connection
+
+Each `Client` call may run on another pooled connection, so a command that changes the state of its connection would do nothing for the next call.
+A method that runs one command refuses it with `ErrSessionCommand`, which names what to use instead:
+
+```go
+err = client.Exec(ctx, "SELECT", 1)
+// redisgo: command changes one pooled connection only: SELECT: use WithDB or WithConn
+
+// For every connection of the Client:
+client, err = redisgo.Open("127.0.0.1:6379", redisgo.WithDB(1))
+
+// For a few commands, on one connection:
+err = client.WithConn(ctx, func(conn *redisgo.Conn) error {
+    if err := conn.Exec(ctx, "SELECT", 1); err != nil {
+        return err
+    }
+    return conn.Exec(ctx, "SET", "key", "value")
+})
+```
+
+That goes for `SELECT`, `AUTH`, `HELLO` with `AUTH` or `SETNAME`, `RESET`, `CLIENT SETNAME`, `MULTI` (use `Tx`), `WATCH` (use `Watch`), and the like.
+The callbacks of `WithConn`, `Pipeline`, and `Tx` have one connection to themselves, so they may send them.
+A connection that a callback leaves changed is closed instead of pooled.
+
+The `Conn` of a callback is of no use once the callback has returned: `client.Dial` gives one to keep.
+
 ## Performance & Zero-Copy Guide
 
 Reach for the scoped zero-copy APIs where a profile shows the allocation or the copy of a getter;
@@ -474,7 +504,9 @@ Large commands (> 64 KB) stream through a pooled 64 KB chunk buffer without grow
 
 ## Error Handling & Notes
 
-- **Nil replies**: Typed getters return `ErrNil` on nil bulk strings (`$-1`) and nil arrays (`*-1`). `Exec` and `Run` return `nil` on nil replies; `OK` returns `(false, nil)`; `Scan` into `*Optional[T]` sets `Valid: false` and returns `nil`; `Tx.Exec*` returns `ErrTxAborted` on nil `EXEC` arrays.
+- **Nil replies**: Redis replies nil (`$-1`, `*-1`) for what is not there and for what a command did not do, such as a `SET` with `NX` that did not set or a `BLPOP` that timed out.
+  Every method that runs one command returns `ErrNil` for it, `Exec` and `Run` included, but those that have a way to say it: `OK` returns `(false, nil)`, `Scan` into `*Optional[T]` sets `Valid: false`, `WithReply` passes it to the callback, where `IsNil` tells, and `Tx.Exec*` returns `ErrTxAborted` on a nil `EXEC` array.
+  A script that returns nothing is no error for `Exec` and `Run`, nor is a nil reply among those a `Pipeline` drains or skips.
 - **Server errors**: Redis `-ERR` replies return comparable `RedisError` (`string`). Inspect error codes with zero allocations:
   ```go
   var re redisgo.RedisError
@@ -485,8 +517,9 @@ Large commands (> 64 KB) stream through a pooled 64 KB chunk buffer without grow
 - **Invalid arguments & type mismatches**: `ErrInvalidArgType` and `ErrTypeMismatch` carry what went wrong (`args[2] (main.UserID): unsupported type: pass int64(v)`, `dest[1] (*int64): got an array`); match them with `errors.Is`.
   A value that does not parse as its `Scan` destination fails with an error that names the destination and wraps the `*strconv.NumError`; find that with `errors.As`.
 - **Context deadlines & cancellation**: see [Timeouts & Blocking Commands](#timeouts--blocking-commands).
-- **Session isolation**: `Client` automatically closes connections whose session state was altered (`SELECT`, `AUTH`, `HELLO`, `RESET`, `CLIENT SETNAME`, `SUBSCRIBE`, `MONITOR`, or unfinished `MULTI`/`WATCH`).
+- **Commands for one connection**: `SELECT`, `AUTH`, `MULTI`, `WATCH`, and the like fail with `ErrSessionCommand` in a `Client` method that runs one command; see [Commands for One Connection](#commands-for-one-connection).
 - **Safe `Close()`**: Both `Client.Close()` and `Conn.Close()` are idempotent (returning `nil` on repeated calls), and `Conn.Close()` never flushes unsent buffered commands.
+  A `Conn` that a fatal error closed returns that error once, and `ErrClosed` with it as the reason from then on.
 - **Observability & Health Check**: Call `client.Stats()` and `client.Ping(ctx)`; see [Connection Pool](#connection-pool).
 - **Protocol limits**: Bulk strings and arrays larger than 512 MB (`proto-max-bulk-len`) and array nesting deeper than 64 levels are rejected with `ErrProtocol`.
 

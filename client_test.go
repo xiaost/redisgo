@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -236,11 +237,217 @@ func TestClientExecMethodsAndSessionIsolation(t *testing.T) {
 		return NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
 	}))
 	defer cli2.Close()
-	if err := cli2.Exec(ctx, "SELECT", 2); err != nil {
+	if err := cli2.WithConn(ctx, func(conn *Conn) error { return conn.Exec(ctx, "SELECT", 2) }); err != nil {
 		t.Fatal(err)
 	}
 	if st := cli2.Stats(); st.Idle != 0 || st.Open != 0 {
 		t.Fatalf("session-changed conn should not be pooled: %+v", st)
+	}
+}
+
+func TestClientSessionCommands(t *testing.T) {
+	// A command that changes the state of its connection would do nothing
+	// in a call that runs one command, since the next may use another
+	// connection: it is refused, with what to use instead.
+	var conns []*captureWriteConn
+	cli, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+		cw := &captureWriteConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
+		conns = append(conns, cw)
+		return NewConn(cw, WithReadTimeout(0), WithWriteTimeout(0))
+	}))
+	defer cli.Close()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		cmd  string
+		args []any
+		use  string
+	}{
+		{"SELECT", []any{1}, "WithDB or WithConn"},
+		{"select", []any{"1"}, "WithDB or WithConn"},
+		{"AUTH", []any{"user", "password"}, "WithPassword, WithUsername, or WithConn"},
+		{"CLIENT", []any{"SETNAME", "worker"}, "WithClientName or WithConn"},
+		{"CLIENT", []any{[]string{"setname", "worker"}}, "WithClientName or WithConn"},
+		{"CLIENT", []any{"TRACKING", "ON"}, "WithConn"},
+		{"CLIENT", []any{"NO-EVICT", "ON"}, "WithConn"},
+		{"CLIENT", []any{"NO-TOUCH", "ON"}, "WithConn"},
+		{"CLIENT", []any{"SETINFO", "LIB-NAME", "x"}, "WithConn"},
+		{"CLIENT", []any{"CACHING", "YES"}, "WithConn"},
+		{"MULTI", nil, "Tx"},
+		{"WATCH", []any{"k1", "k2"}, "Watch"},
+		{"HELLO", []any{2, "AUTH", "user", "password"}, "WithPassword, WithUsername, WithClientName, or WithConn"},
+		{"hello", []any{"2", "SETNAME", "worker"}, "WithPassword, WithUsername, WithClientName, or WithConn"},
+		{"HELLO", []any{2.0, "SETNAME", "worker"}, "WithPassword, WithUsername, WithClientName, or WithConn"},
+		{"HELLO", []any{"AUTH", "user", "password"}, "WithPassword, WithUsername, WithClientName, or WithConn"},
+		{"READONLY", nil, "WithConn"},
+		{"READWRITE", nil, "WithConn"},
+		{"ASKING", nil, "WithConn"},
+		{"RESET", nil, "WithConn"},
+		{"QUIT", nil, "WithConn"},
+		{"SCRIPT", []any{"DEBUG", "YES"}, "WithConn"},
+	} {
+		err := cli.Exec(ctx, tc.cmd, tc.args...)
+		want := "redisgo: command changes one pooled connection only: " + strings.ToUpper(tc.cmd) + ": use " + tc.use
+		if !errors.Is(err, ErrSessionCommand) || err.Error() != want {
+			t.Errorf("%s %v: got %v, want %q", tc.cmd, tc.args, err, want)
+		}
+	}
+	// By every method that runs one command.
+	var s string
+	sc := NewScript("return 1")
+	for name, call := range map[string]func() error{
+		"OK":          func() error { _, err := cli.OK(ctx, "SELECT", 1); return err },
+		"String":      func() error { _, err := cli.String(ctx, "SELECT", 1); return err },
+		"Bytes":       func() error { _, err := cli.Bytes(ctx, "SELECT", 1); return err },
+		"AppendBytes": func() error { _, err := cli.AppendBytes(ctx, nil, "SELECT", 1); return err },
+		"Int":         func() error { _, err := cli.Int(ctx, "SELECT", 1); return err },
+		"Int64":       func() error { _, err := cli.Int64(ctx, "SELECT", 1); return err },
+		"Float64":     func() error { _, err := cli.Float64(ctx, "SELECT", 1); return err },
+		"Bool":        func() error { _, err := cli.Bool(ctx, "SELECT", 1); return err },
+		"Strings":     func() error { _, err := cli.Strings(ctx, "SELECT", 1); return err },
+		"BytesSlice":  func() error { _, err := cli.BytesSlice(ctx, "SELECT", 1); return err },
+		"StringMap":   func() error { _, err := cli.StringMap(ctx, "SELECT", 1); return err },
+		"ScanPage":    func() error { _, _, err := cli.ScanPage(ctx, "SELECT", 1); return err },
+		"Run":         func() error { return cli.Run(ctx, Cmd("MULTI")) },
+		"Scan":        func() error { return cli.Scan(ctx, Cmd("WATCH", "k"), &s) },
+		"WithReply": func() error {
+			return cli.WithReply(ctx, Cmd("SELECT", 1), func(*Reply) error { t.Error("called for a refused command"); return nil })
+		},
+	} {
+		if err := call(); !errors.Is(err, ErrSessionCommand) {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+	// Nothing of them was sent, so the one connection they were refused on
+	// is as it was, and pooled. A pub/sub command is refused as on a Conn,
+	// as is a protocol that this package does not read.
+	if err := cli.Exec(ctx, "SUBSCRIBE", "ch"); !errors.Is(err, ErrPushMode) {
+		t.Fatalf("SUBSCRIBE: got %v", err)
+	}
+	for _, ver := range []any{3, "3", int64(4), 3.0, true, uint8(1)} {
+		if err := cli.Exec(ctx, "HELLO", ver, "AUTH", "user", "password"); !errors.Is(err, ErrInvalidArgType) ||
+			!strings.HasSuffix(err.Error(), "HELLO takes 2 here: this package reads RESP2 only") {
+			t.Fatalf("HELLO %v: got %v", ver, err)
+		}
+	}
+	// Nor is a protocol that a map holds, in which it may not come first.
+	if err := cli.Exec(ctx, "HELLO", map[string]string{"3": "SETNAME"}, "name"); !errors.Is(err, ErrInvalidArgType) ||
+		!strings.HasSuffix(err.Error(), "a map has no order: pass its keys and values in a []any") {
+		t.Fatalf("HELLO with a map: got %v", err)
+	}
+	if st := cli.Stats(); len(conns) != 1 || conns[0].buf.Len() != 0 || st.Idle != 1 || st.Open != 1 {
+		t.Fatalf("expect one conn, pooled, with nothing sent: %d dials, %q, %+v", len(conns), conns[0].buf.String(), st)
+	}
+	// What ends a state that cannot be there, or only asks, is sent for
+	// Redis to answer.
+	for _, tc := range [][]any{
+		{"SET", "k", "v"}, {"UNWATCH"}, {"DISCARD"}, {"EXEC"}, {"SCRIPT", "FLUSH"}, {"SELECTED"},
+		{"HELLO"}, {"HELLO", 2}, {"hello", "2"}, {"HELLO", 2.0}, {"HELLO", "x"}, {"HELLO", 2.5},
+		// CLIENT subcommands that are not about the connection they run on,
+		// and CLIENT alone, which is an error of Redis's.
+		{"CLIENT", "ID"}, {"CLIENT", "INFO"}, {"CLIENT", "LIST"}, {"CLIENT", "GETNAME"}, {"CLIENT", "GETREDIR"},
+		{"CLIENT", "TRACKINGINFO"}, {"CLIENT", "PAUSE", 10}, {"CLIENT", "UNPAUSE"},
+		{"CLIENT", "unblock", 7}, {"CLIENT", "HELP"}, {"CLIENT", "REPLY", "ON"}, {"CLIENT"},
+	} {
+		if err := cli.Exec(ctx, tc[0].(string), tc[1:]...); err != nil {
+			t.Fatalf("%v: %v", tc, err)
+		}
+	}
+	if st := cli.Stats(); len(conns) != 1 || st.Idle != 1 || st.Open != 1 {
+		t.Fatalf("expect no dial and the conn pooled, got %d dials, %+v", len(conns), st)
+	}
+	// CLIENT KILL may be of the connection it runs on, which is closed.
+	if err := cli.Exec(ctx, "CLIENT", "KILL", "ID", 7); err != nil {
+		t.Fatal(err)
+	}
+	if st := cli.Stats(); st.Idle != 0 || st.Open != 0 {
+		t.Fatalf("expect the conn that ran CLIENT KILL closed: %+v", st)
+	}
+	if err := cli.LoadScript(ctx, sc); err != nil {
+		t.Fatal(err)
+	}
+
+	// On a connection held for more than one command they work, and it is
+	// closed afterwards instead of pooled.
+	for name, call := range map[string]func() error{
+		"WithConn": func() error {
+			return cli.WithConn(ctx, func(conn *Conn) error {
+				if err := conn.Exec(ctx, "SELECT", 1); err != nil {
+					return err
+				}
+				return conn.Exec(ctx, "CLIENT", "SETNAME", "worker")
+			})
+		},
+		"Pipeline": func() error {
+			return cli.Pipeline(ctx, func(p *Pipeline) error {
+				p.Send("SELECT", 1)
+				p.Send("SET", "k", "v")
+				return nil
+			})
+		},
+		"WithConn Send": func() error {
+			return cli.WithConn(ctx, func(conn *Conn) error {
+				if err := conn.Send(ctx, "AUTH", "password"); err != nil {
+					return err
+				}
+				return conn.Flush(ctx)
+			})
+		},
+	} {
+		if err := call(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if st := cli.Stats(); st.Idle != 0 || st.Open != 0 {
+			t.Fatalf("%s: the conn should be closed, not pooled: %+v", name, st)
+		}
+	}
+	// A call that runs one command on a connection that was held before,
+	// and pooled since, refuses them again.
+	if err := cli.WithConn(ctx, func(conn *Conn) error { return conn.Exec(ctx, "GET", "k") }); err != nil {
+		t.Fatal(err)
+	}
+	dials := len(conns)
+	for range 3 {
+		if err := cli.Exec(ctx, "SELECT", 1); !errors.Is(err, ErrSessionCommand) {
+			t.Fatalf("after WithConn: got %v", err)
+		}
+		if err := cli.Exec(ctx, "RESET"); !errors.Is(err, ErrSessionCommand) {
+			t.Fatalf("after WithConn: got %v", err)
+		}
+	}
+	if st := cli.Stats(); len(conns) != dials || st.Idle != 1 || st.Open != 1 {
+		t.Fatalf("expect the conn of a refused command pooled: %d dials, %+v", len(conns)-dials, st)
+	}
+	if err := cli.Exec(ctx, "SET", "k", "v"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A Tx and a Watch send MULTI and WATCH themselves.
+	txc, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+		return newTestConn("+OK\r\n+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n", 0), nil
+	}))
+	defer txc.Close()
+	if err := txc.Watch(ctx, []string{"k"}, func(conn *Conn) error {
+		return conn.Tx(ctx, func(tx *Tx) error { tx.Send("SET", "k", "v"); return nil })
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := txc.Tx(ctx, func(tx *Tx) error { tx.Send("SELECT", 1); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if st := txc.Stats(); st.Idle != 0 || st.Open != 0 {
+		t.Fatalf("expect the conn that ran SELECT closed: %+v", st)
+	}
+
+	// A Conn of its own is nobody else's: one of Dial, and one of Client.Dial.
+	own, err := cli.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer own.Close()
+	for _, tc := range [][]any{{"SELECT", 1}, {"MULTI"}, {"DISCARD"}, {"WATCH", "k"}, {"UNWATCH"}} {
+		if err := own.Exec(ctx, tc[0].(string), tc[1:]...); err != nil {
+			t.Fatalf("on a Conn: %v: %v", tc, err)
+		}
 	}
 }
 
@@ -1338,5 +1545,502 @@ func TestNilContextDial(t *testing.T) {
 	// The fake server confirms nothing, which Subscribe finds out.
 	if _, err := cli.Subscribe(ctx, "ch"); !errors.Is(err, ErrTypeMismatch) {
 		t.Fatalf("expect ErrTypeMismatch, got %v", err)
+	}
+}
+
+func TestClientCallbackSettlesSends(t *testing.T) {
+	// A command that the callback of WithConn or Watch only sent is not
+	// dropped with the connection when the callback returns nil: it is
+	// flushed and its reply read, as in a Pipeline, and an error reply is
+	// returned.
+	var conns []*captureWriteConn
+	reply := "+OK\r\n"
+	cli, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+		cw := &captureWriteConn{FakeConn: FakeConn{reply: []byte(reply)}}
+		conns = append(conns, cw)
+		return NewConn(cw, WithReadTimeout(0), WithWriteTimeout(0))
+	}))
+	defer cli.Close()
+	ctx := context.Background()
+	set := tcmd(tstr("SET"), tstr("k"), tstr("v"))
+	for name, call := range map[string]func(fn func(conn *Conn) error) error{
+		"WithConn": func(fn func(conn *Conn) error) error { return cli.WithConn(ctx, fn) },
+		"Watch":    func(fn func(conn *Conn) error) error { return cli.Watch(ctx, []string{"w"}, fn) },
+	} {
+		for how, fn := range map[string]func(conn *Conn) error{
+			"Send": func(conn *Conn) error {
+				if err := conn.Send(ctx, "SET", "k", "v"); err != nil {
+					return err
+				}
+				return conn.Send(ctx, "SET", "k", "v")
+			},
+			"Pipeline": func(conn *Conn) error {
+				p, err := conn.Pipeline(ctx)
+				if err != nil {
+					return err
+				}
+				p.Send("SET", "k", "v")
+				p.Send("SET", "k", "v")
+				return nil
+			},
+		} {
+			if len(conns) > 0 {
+				conns[0].buf.Reset()
+			}
+			if err := call(fn); err != nil {
+				t.Fatalf("%s, %s: %v", name, how, err)
+			}
+			st := cli.Stats()
+			if got := conns[0].buf.String(); strings.Count(got, set) != 2 || st.Idle != 1 || st.Open != 1 {
+				t.Fatalf("%s, %s: expect both commands sent and the conn pooled, got %q, %+v", name, how, got, st)
+			}
+		}
+	}
+	if len(conns) != 1 {
+		t.Fatalf("expect one conn for all, got %d", len(conns))
+	}
+	// An error reply to one of them is the error of the call.
+	errc, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+		return newTestConn("+OK\r\n-ERR boom\r\n-ERR later\r\n", 0), nil
+	}))
+	defer errc.Close()
+	var re RedisError
+	err := errc.WithConn(ctx, func(conn *Conn) error {
+		for range 3 {
+			if err := conn.Send(ctx, "SET", "k", "v"); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if !errors.As(err, &re) || re != "ERR boom" {
+		t.Fatalf("expect the first error reply, got %v", err)
+	}
+	if st := errc.Stats(); st.Idle != 1 {
+		t.Fatalf("expect the conn pooled, all replies read: %+v", st)
+	}
+	// What the callback returns an error for is dropped, as before.
+	boom := errors.New("boom")
+	if err := cli.WithConn(ctx, func(conn *Conn) error {
+		if err := conn.Send(ctx, "SET", "k", "v"); err != nil {
+			return err
+		}
+		return boom
+	}); err != boom {
+		t.Fatalf("got %v", err)
+	}
+	if st := cli.Stats(); st.Idle != 0 || st.Open != 0 {
+		t.Fatalf("expect the conn with an unread reply closed: %+v", st)
+	}
+}
+
+func TestClientConnAfterCallback(t *testing.T) {
+	// A Conn kept from a callback is the pool's once the callback returns,
+	// and then somebody else's: using it fails instead of running commands
+	// on a connection in the pool, and closing it does nothing.
+	cli, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+		return NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
+	}))
+	defer cli.Close()
+	ctx := context.Background()
+	var kept *Conn
+	var keptPipe *Pipeline
+	if err := cli.WithConn(ctx, func(conn *Conn) error { kept = conn; return conn.Exec(ctx, "PING") }); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Pipeline(ctx, func(p *Pipeline) error { keptPipe = p; p.Send("PING"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	const want = "redisgo: closed: the callback this Conn was lent to has returned: use Client.Dial for a Conn to keep"
+	for name, call := range map[string]func() error{
+		"Exec":      func() error { return kept.Exec(ctx, "SELECT", 1) },
+		"Send":      func() error { return kept.Send(ctx, "PING") },
+		"Flush":     func() error { return kept.Flush(ctx) },
+		"String":    func() error { _, err := kept.String(ctx, "GET", "k"); return err },
+		"Tx":        func() error { return kept.Tx(ctx, func(*Tx) error { return nil }) },
+		"Pipeline":  func() error { _, err := kept.Pipeline(ctx); return err },
+		"RecvReply": func() error { return kept.RecvReply(ctx, func(*Reply) error { return nil }) },
+		"Err":       kept.Err,
+	} {
+		if err := call(); !errors.Is(err, ErrClosed) || err.Error() != want {
+			t.Errorf("%s: got %v, want %q", name, err, want)
+		}
+	}
+	keptPipe.Send("PING")
+	if err := keptPipe.Flush(); !errors.Is(err, ErrClosed) {
+		t.Errorf("Pipeline: got %v", err)
+	}
+	if err := kept.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The connection is as good as it was for the next call, which gets it.
+	if err := cli.Exec(ctx, "PING"); err != nil {
+		t.Fatal(err)
+	}
+	if st := cli.Stats(); st.Dials != 1 || st.Idle != 1 || st.Open != 1 {
+		t.Fatalf("expect the one conn still pooled: %+v", st)
+	}
+	// Closing the Client closes it, and it says so.
+	cli.Close()
+	if err := kept.Exec(ctx, "PING"); err != ErrClosed {
+		t.Fatalf("after Close: got %v", err)
+	}
+}
+
+func TestClientCallbackLeftovers(t *testing.T) {
+	// What the callback of WithConn or Watch left undone without having
+	// seen an error for it is the error of the call when it returns nil:
+	// nil would say that its commands took effect.
+	ctx := context.Background()
+	open := func(conn func() net.Conn) *Client {
+		cli, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+			return NewConn(conn(), WithReadTimeout(0), WithWriteTimeout(0), WithWriteBuffer(16))
+		}))
+		t.Cleanup(func() { cli.Close() })
+		return cli
+	}
+	loop := func() net.Conn { return &FakeConn{reply: []byte("+OK\r\n")} }
+	once := func(replies string) func() net.Conn {
+		return func() net.Conn { return &chunkConn{data: []byte(replies)} }
+	}
+	for name, call := range map[string]func(cli *Client, fn func(conn *Conn) error) error{
+		"WithConn": func(cli *Client, fn func(conn *Conn) error) error { return cli.WithConn(ctx, fn) },
+		"Watch":    func(cli *Client, fn func(conn *Conn) error) error { return cli.Watch(ctx, []string{"w"}, fn) },
+	} {
+		watch := ""
+		if name == "Watch" {
+			watch = "+OK\r\n"
+		}
+		// The error that a Send of a Pipeline kept, which returns none,
+		// whether or not a command was sent before it.
+		for _, sent := range []int{0, 1} {
+			cli := open(loop)
+			err := call(cli, func(conn *Conn) error {
+				p, err := conn.Pipeline(ctx)
+				if err != nil {
+					return err
+				}
+				for range sent {
+					p.Send("SET", "a", "1")
+				}
+				p.Send("SET", "b", time.Second) // refused, as is what comes after it
+				p.Send("SET", "c", "3")
+				return nil
+			})
+			if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), "args[1] (time.Duration)") {
+				t.Errorf("%s, %d sent: expect the error of the Pipeline, got %v", name, sent, err)
+			}
+			if st := cli.Stats(); st.Idle != 1 {
+				t.Errorf("%s, %d sent: expect the replies read and the conn pooled, got %+v", name, sent, st)
+			}
+		}
+		// Not one that the callback was given, and returned nil for.
+		for how, seen := range map[string]func(p *Pipeline) error{
+			"Err":   (*Pipeline).Err,
+			"Flush": (*Pipeline).Flush,
+			"Drain": (*Pipeline).Drain,
+			"Skip":  func(p *Pipeline) error { return p.Skip(0) },
+			"Recv":  func(p *Pipeline) error { _, err := p.RecvString(); return err },
+		} {
+			cli := open(loop)
+			err := call(cli, func(conn *Conn) error {
+				p, err := conn.Pipeline(ctx)
+				if err != nil {
+					return err
+				}
+				p.Send("SET", "b", time.Second)
+				if err := seen(p); !errors.Is(err, ErrInvalidArgType) {
+					t.Errorf("%s, %s: got %v", name, how, err)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Errorf("%s, %s: the callback saw the error and returned nil, got %v", name, how, err)
+			}
+		}
+		// A transaction sent by hand. An error in the array of its EXEC is
+		// one of the call, and so is a MULTI that no EXEC followed: its
+		// commands did not run. After WATCH, only the reply of EXEC says
+		// whether it ran: left unread, it is not sent on, whatever it would
+		// have been.
+		for _, tc := range []struct {
+			replies string
+			cmds    []string
+			sent    error // of the call, if the callback only sent them
+			read    error // and if it read the reply to each
+			pooled  bool  // the connection, unless the call is refused
+		}{
+			{"+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n", []string{"MULTI", "SET", "EXEC"}, nil, nil, true},
+			{"+OK\r\n+QUEUED\r\n*1\r\n-ERR inner\r\n", []string{"MULTI", "SET", "EXEC"}, RedisError("ERR inner"), RedisError("ERR inner"), true},
+			{"+OK\r\n+QUEUED\r\n+OK\r\n", []string{"MULTI", "SET", "DISCARD"}, nil, nil, true},
+			{"+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n", []string{"MULTI", "SET", "EXEC", "MULTI", "SET", "EXEC"}, nil, nil, true},
+			{"$-1\r\n*-1\r\n+OK\r\n", []string{"GET", "BLPOP"}, nil, ErrNil, true}, // nil, of no EXEC, and UNWATCH
+			{"+OK\r\n+QUEUED\r\n", []string{"MULTI", "SET"}, errTxOpen, errTxOpen, false},
+			{"+OK\r\n-ERR boom\r\n", []string{"MULTI", "SET"}, RedisError("ERR boom"), RedisError("ERR boom"), false},
+		} {
+			for _, sendOnly := range []bool{true, false} {
+				cli := open(once(watch + tc.replies))
+				err := call(cli, func(conn *Conn) error {
+					for _, cmd := range tc.cmds {
+						var args []any
+						switch cmd {
+						case "SET":
+							args = []any{"k", "v"}
+						case "GET", "BLPOP":
+							args = []any{"k", 1}
+						}
+						send := conn.Exec
+						if sendOnly {
+							send = conn.Send
+						}
+						if err := send(ctx, cmd, args...); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+				want, pooled := tc.read, tc.pooled
+				if sendOnly {
+					want = tc.sent
+					if name == "Watch" && tc.cmds[0] == "MULTI" {
+						want, pooled = errTxUnread, false
+					}
+				}
+				if err != want {
+					t.Errorf("%s, %v, only sent %v: got %v, want %v", name, tc.cmds, sendOnly, err, want)
+				}
+				if st := cli.Stats(); (st.Idle == 1) != pooled {
+					t.Errorf("%s, %v, only sent %v: expect pooled %v, got %+v", name, tc.cmds, sendOnly, pooled, st)
+				}
+			}
+		}
+		// Whatever comes after its EXEC, and with the reply of EXEC read:
+		// which one that is, the Conn does not know.
+		for _, readExec := range []bool{false, true} {
+			cli := open(once("+OK\r\n+OK\r\n+QUEUED\r\n*-1\r\n+OK\r\n"))
+			err := call(cli, func(conn *Conn) error {
+				if name == "WithConn" {
+					if err := conn.Exec(ctx, "WATCH", "w"); err != nil {
+						return err
+					}
+				}
+				for _, cmd := range [][]any{{"MULTI"}, {"SET", "k", "v"}, {"EXEC"}, {"UNWATCH"}} {
+					if err := conn.Send(ctx, cmd[0].(string), cmd[1:]...); err != nil {
+						return err
+					}
+				}
+				for range 3 {
+					if !readExec {
+						break
+					}
+					if err := conn.RecvReply(ctx, func(*Reply) error { return nil }); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != errTxUnread {
+				t.Errorf("%s, EXEC read %v: got %v, want %v", name, readExec, err, errTxUnread)
+			}
+		}
+	}
+
+	// Client.Pipeline ends a transaction sent by hand the same way.
+	for _, tc := range []struct {
+		replies string
+		cmds    []string
+		want    error
+	}{
+		{"+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n", []string{"MULTI", "SET", "EXEC"}, nil},
+		{"+OK\r\n+QUEUED\r\n*1\r\n-ERR inner\r\n", []string{"MULTI", "SET", "EXEC"}, RedisError("ERR inner")},
+		{"+OK\r\n+QUEUED\r\n", []string{"MULTI", "SET"}, errTxOpen},
+		{"+OK\r\n+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n", []string{"WATCH", "MULTI", "SET", "EXEC"}, errTxUnread},
+		{"+OK\r\n+OK\r\n", []string{"WATCH", "UNWATCH"}, nil},
+	} {
+		cli := open(once(tc.replies))
+		err := cli.Pipeline(ctx, func(p *Pipeline) error {
+			for _, cmd := range tc.cmds {
+				switch cmd {
+				case "SET":
+					p.Send(cmd, "k", "v")
+				case "WATCH":
+					p.Send(cmd, "k")
+				default:
+					p.Send(cmd)
+				}
+			}
+			return nil
+		})
+		if err != tc.want {
+			t.Errorf("Pipeline, %v: got %v, want %v", tc.cmds, err, tc.want)
+		}
+		if st := cli.Stats(); (st.Idle == 1) != (tc.want == nil || tc.want == RedisError("ERR inner")) {
+			t.Errorf("Pipeline, %v: got %+v", tc.cmds, st)
+		}
+	}
+
+	// A Send that was refused does not make it send a transaction after
+	// WATCH that it would not send otherwise.
+	for name, call := range map[string]func(cli *Client, fn func(p *Pipeline)) error{
+		"Pipeline": func(cli *Client, fn func(p *Pipeline)) error {
+			return cli.Pipeline(ctx, func(p *Pipeline) error { fn(p); return nil })
+		},
+		"WithConn": func(cli *Client, fn func(p *Pipeline)) error {
+			return cli.WithConn(ctx, func(conn *Conn) error {
+				p, err := conn.Pipeline(ctx)
+				if err != nil {
+					return err
+				}
+				fn(p)
+				return nil
+			})
+		},
+	} {
+		cw := &captureWriteConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
+		cli, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+			return NewConn(cw, WithReadTimeout(0), WithWriteTimeout(0))
+		}))
+		t.Cleanup(func() { cli.Close() })
+		err := call(cli, func(p *Pipeline) {
+			p.Send("SET", "a", "1") // not sent either
+			p.Send("WATCH", "k")
+			p.Send("MULTI")
+			p.Send("SET", "k", "v")
+			p.Send("EXEC")
+			p.Send("SET", "b", time.Second)
+		})
+		if !errors.Is(err, ErrInvalidArgType) || cw.buf.Len() != 0 {
+			t.Errorf("%s: got %v, with %q written", name, err, cw.buf.String())
+		}
+	}
+
+	// The error of a Send that the Pipeline kept comes before an error
+	// reply, and a reply that does not come is the error of the call.
+	cli := open(once("-ERR boom\r\n"))
+	err := cli.WithConn(ctx, func(conn *Conn) error {
+		p, err := conn.Pipeline(ctx)
+		if err != nil {
+			return err
+		}
+		p.Send("SET", "a", "1")
+		p.Send("SET", "b", time.Second)
+		return nil
+	})
+	if !errors.Is(err, ErrInvalidArgType) {
+		t.Errorf("expect the error of the Send, got %v", err)
+	}
+	cli = open(once("+OK\r\n"))
+	err = cli.WithConn(ctx, func(conn *Conn) error {
+		for range 2 {
+			if err := conn.Send(ctx, "SET", "a", "1"); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != io.EOF {
+		t.Errorf("expect the error of the read, got %v", err)
+	}
+	// An error at any depth of a reply that is discarded is the error of
+	// the call.
+	cli = open(once("*2\r\n:1\r\n*1\r\n*2\r\n+OK\r\n-ERR deep\r\n"))
+	err = cli.WithConn(ctx, func(conn *Conn) error {
+		return conn.Send(ctx, "EVAL", "return {1, {{'OK', redis.pcall('INCR', 's')}}}", 0)
+	})
+	if err != RedisError("ERR deep") {
+		t.Errorf("expect the error in the reply, got %v", err)
+	}
+	// The end of the context of one Pipeline is not that of the next one,
+	// whose caller asks errors.Is about its own.
+	cli = open(loop)
+	err = cli.WithConn(ctx, func(conn *Conn) error {
+		ctx1, cancel := context.WithCancel(ctx)
+		defer cancel()
+		p1, err := conn.Pipeline(ctx1)
+		if err != nil {
+			return err
+		}
+		cancel()
+		p1.Send("SET", "a", "1")
+		_, err = conn.Pipeline(ctx)
+		if err == nil || errors.Is(err, context.Canceled) || err.Error() != "redisgo: a Send of the Pipeline before this one failed: context canceled" {
+			t.Errorf("expect the error of the first Pipeline, which is not context.Canceled, got %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Errorf("expect nil after the callback saw the error, got %v", err)
+	}
+	for _, of := range []error{context.Canceled, context.DeadlineExceeded, fmt.Errorf("send: %w", context.DeadlineExceeded)} {
+		if err := error(&sendError{of}); errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%v: expect neither context error", err)
+		}
+	}
+	if err := error(&sendError{fmt.Errorf("send: %w", ErrPending)}); !errors.Is(err, ErrPending) {
+		t.Errorf("%v: expect ErrPending", err)
+	}
+	// A second Pipeline of the Conn returns the error that the first one
+	// kept and no call returned, which would be lost with it.
+	cli = open(loop)
+	err = cli.WithConn(ctx, func(conn *Conn) error {
+		p1, err := conn.Pipeline(ctx)
+		if err != nil {
+			return err
+		}
+		p1.Send("SET", "b", time.Second)
+		if _, err := conn.Pipeline(ctx); !errors.Is(err, ErrInvalidArgType) ||
+			!strings.HasPrefix(err.Error(), "redisgo: a Send of the Pipeline before this one failed: redisgo: invalid argument: args[1] (time.Duration)") {
+			t.Errorf("expect the error of the first Pipeline, got %v", err)
+		}
+		p2, err := conn.Pipeline(ctx) // which the callback has seen now
+		if err != nil {
+			return err
+		}
+		p2.Send("SET", "a", "1")
+		return nil
+	})
+	if st := cli.Stats(); err != nil || st.Idle != 1 {
+		t.Errorf("got %v, %+v", err, st)
+	}
+	// A Pipeline kept after the callback returned does nothing to the
+	// call that gets its connection next.
+	var kept *Pipeline
+	_ = cli.WithConn(ctx, func(conn *Conn) error {
+		kept, _ = conn.Pipeline(ctx)
+		return nil
+	})
+	kept.Send("SET", "a", "b")
+	if err := kept.Err(); !errors.Is(err, ErrClosed) {
+		t.Errorf("a Pipeline kept: got %v", err)
+	}
+	kept.Send("SET", "a", "b")
+	for range 2 {
+		if err := cli.WithConn(ctx, func(conn *Conn) error { return conn.Exec(ctx, "PING") }); err != nil {
+			t.Errorf("after a Pipeline kept: got %v", err)
+		}
+	}
+
+	// A write that failed in a Send of the Pipeline, which kept the error.
+	for _, seen := range []bool{false, true} {
+		cli := open(func() net.Conn { return &failConn{} })
+		err := cli.WithConn(ctx, func(conn *Conn) error {
+			p, err := conn.Pipeline(ctx)
+			if err != nil {
+				return err
+			}
+			p.Send("SET", "k", strings.Repeat("v", 64)) // more than the buffer holds
+			if seen && p.Err() == nil {
+				t.Error("expect the write to fail")
+			}
+			return nil
+		})
+		if seen && err != nil || !seen && (err == nil || err.Error() != "write failed") {
+			t.Errorf("seen %v: got %v", seen, err)
+		}
+	}
+	// On a Conn that subscribed, a reply comes when it comes: none is waited for.
+	cli = open(func() net.Conn { return &FakeConn{} })
+	if err := cli.WithConn(ctx, func(conn *Conn) error { return conn.Send(ctx, "SUBSCRIBE", "ch") }); err != nil {
+		t.Fatalf("SUBSCRIBE: got %v", err)
 	}
 }

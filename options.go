@@ -219,7 +219,8 @@ func WithWriteTimeout(t time.Duration) ConnOption {
 	})
 }
 
-// WithTimeout sets both the read and write timeouts of a connection.
+// WithTimeout sets both the read and the write timeout of a connection
+// (default 30s each). Zero disables them. See WithReadTimeout.
 func WithTimeout(t time.Duration) ConnOption {
 	return connOptionFunc(func(o *connOptions) {
 		o.rtimeout = t

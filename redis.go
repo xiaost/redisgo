@@ -29,12 +29,14 @@ type Conn struct {
 	pipe  Pipeline // scratch for Client.Pipeline and Conn.Pipeline
 	tx    Tx       // scratch for Client.Tx and Conn.Tx
 
-	err    error
+	err    error // what a call gets: *closedError after a fatal error, ErrClosed after Close, errReturned in the pool
 	closed bool
+	quiet  bool   // pipe.err is of a Send that returns none, and no call returned it yet, see settle
 	hold   uint8  // who keeps other callers off the conn, see holdReply
 	pd     int    // replies pending from Send
 	writes uint64 // incremented whenever bytes are written to conn
 	state  uint8  // session state changed by commands, see track
+	scoped bool   // a Client lent c for more than one command, see ErrSessionCommand
 	ends   uint8  // states the reply endsIn replies from now ends, see endOnSuccess
 	endsIn int
 
@@ -120,7 +122,7 @@ func (c *Conn) NetConn() net.Conn {
 // Close closes the underlying network connection without flushing buffered
 // commands. Calling Close more than once is a no-op and returns nil.
 func (c *Conn) Close() error {
-	if c == nil || c.closed {
+	if c == nil || c.closed || c.err == errReturned {
 		return nil
 	}
 	if c.err == nil {
@@ -130,13 +132,37 @@ func (c *Conn) Close() error {
 	return c.conn.Close()
 }
 
-// Err returns the last fatal error on c, or ErrClosed if c is nil or closed.
-// Once Err is non-nil, the connection cannot be reused.
+// Err returns the fatal error that closed c, as the call that it failed
+// returned it, or ErrClosed if c is nil or was closed by Close. Once Err is
+// non-nil, the connection cannot be reused: every call returns ErrClosed,
+// with that error as the reason.
 func (c *Conn) Err() error {
 	if c == nil {
 		return ErrClosed
 	}
+	if ce, ok := c.err.(*closedError); ok {
+		return ce.reason
+	}
 	return c.err
+}
+
+// dead returns the error of a call on a c that cannot be used. The fatal
+// error that closed c was the result of an earlier call, so it is not
+// returned again as it is: a later call did not time out.
+func (c *Conn) dead() error {
+	if c == nil {
+		return ErrClosed
+	}
+	return c.err
+}
+
+// closedBy makes err, which a call returns in place of the error that
+// closed c, the reason that the calls after it give.
+func (c *Conn) closedBy(err error) error {
+	if ce, ok := c.err.(*closedError); ok {
+		ce.reason = err
+	}
+	return err
 }
 
 // Pending returns the number of commands sent whose replies have not yet been
@@ -153,8 +179,10 @@ func (c *Conn) seterr(err error) error {
 		return nil
 	}
 	if c.err == nil {
-		c.err = err
-	} else {
+		if c.err = err; err != ErrClosed {
+			c.err = &closedError{cause: err, reason: err}
+		}
+	} else if ce, ok := c.err.(*closedError); !ok || err != ce.cause {
 		err = c.err
 	}
 	if !c.closed {
@@ -205,8 +233,8 @@ func (c *Conn) exitCtx(scope ctxScope, err error) error {
 func (c *Conn) exitCtxSlow(scope ctxScope, err error) error {
 	c.ctx = nil
 	if scope.limited {
-		if err != nil && c.Err() != nil && c.timedOutByLimit(err) {
-			err = context.DeadlineExceeded
+		if err != nil && c.err != nil && c.timedOutByLimit(err) {
+			err = c.closedBy(context.DeadlineExceeded)
 		}
 		c.br.limit = scope.prevLimit
 		c.br.hasLimit = scope.prevHasLimit
@@ -264,8 +292,8 @@ func (c *Conn) Flush(ctx context.Context) error {
 // If Redis replies with a top-level RESP error, RecvReply returns RedisError
 // without calling fn. Canceling ctx interrupts the read and closes the Conn;
 // watching a ctx that can be canceled allocates on every call. The read
-// timeout applies as to any reply, so a Conn that waits for messages needs
-// WithReadTimeout(0).
+// timeout is for a reply: on a Conn that subscribed or runs MONITOR, the
+// wait for a message has none.
 func (c *Conn) RecvReply(ctx context.Context, fn func(r *Reply) error) error {
 	if c == nil {
 		return ErrClosed
@@ -286,6 +314,9 @@ func (c *Conn) RecvReply(ctx context.Context, fn func(r *Reply) error) error {
 		stop, cancelDone = c.interruptOn(ctx)
 		c.watched = true
 	}
+	if c.state&statePush != 0 && c.pd == 0 && c.br.block == 0 {
+		c.br.block, c.blockIn = -1, 1 // a message comes when it comes
+	}
 	err = c.recv(&c.reply)
 	c.watched = false
 	if stop != nil && !stop() {
@@ -295,6 +326,7 @@ func (c *Conn) RecvReply(ctx context.Context, fn func(r *Reply) error) error {
 		} else {
 			err = ctx.Err()
 			c.seterr(err)
+			c.closedBy(err)
 		}
 		c.br.canceled.Store(false)
 	}
@@ -316,12 +348,11 @@ func (c *Conn) RecvReply(ctx context.Context, fn func(r *Reply) error) error {
 // their replies without allocating a Reply per command. It returns ErrPending
 // if c already has unread pending replies from earlier Send calls.
 // The Pipeline uses ctx for all its I/O; read or Drain every reply before
-// using c for anything else. A Conn has one Pipeline, which a later call resets.
+// using c for anything else. A Conn has one Pipeline, which a later call
+// resets: if a Send of it failed and no call has returned that error, this
+// one does.
 func (c *Conn) Pipeline(ctx context.Context) (*Pipeline, error) {
-	if c == nil {
-		return nil, ErrClosed
-	}
-	if err := c.Err(); err != nil {
+	if err := c.dead(); err != nil {
 		return nil, err
 	}
 	if ctx != nil {
@@ -331,6 +362,10 @@ func (c *Conn) Pipeline(ctx context.Context) (*Pipeline, error) {
 	}
 	if c.pd > 0 || c.hold != 0 {
 		return nil, ErrPending
+	}
+	if c.quiet { // or it is lost with the Pipeline that kept it
+		c.quiet = false
+		return nil, &sendError{c.pipe.err}
 	}
 	c.pipe = Pipeline{c: c, ctx: ctx, writesBefore: c.writes}
 	return &c.pipe, nil
@@ -350,10 +385,7 @@ func (c *Conn) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 }
 
 func (c *Conn) runTx(fn func(tx *Tx) error) error {
-	if c == nil {
-		return ErrClosed
-	}
-	if err := c.Err(); err != nil {
+	if err := c.dead(); err != nil {
 		return err
 	}
 	if c.pd > 0 || c.hold != 0 {
@@ -419,7 +451,7 @@ const (
 // command, so pub/sub and MONITOR commands are rejected, as is any command on
 // a conn that already entered push mode.
 func (c *Conn) send(cmd string, args []any, mode uint8) error {
-	if err := c.Err(); err != nil {
+	if err := c.dead(); err != nil {
 		return err
 	}
 	if mode == sendIdle && (c.pd > 0 || c.hold != 0) {
@@ -438,8 +470,13 @@ func (c *Conn) send(cmd string, args []any, mode uint8) error {
 	if do && c.state&statePush != 0 {
 		return ErrPushMode
 	}
+	state := c.state
 	if err := c.track(cmd, n, args, do); err != nil {
 		return err
+	}
+	if c.state != state && c.cctx != nil && !c.scoped && (c.state^state)&^stateKill != 0 {
+		c.state, c.endsIn = state, 0 // nothing is sent, so no reply is to come
+		return sessionError(cmd, args)
 	}
 	c.pd++
 	need := cmdSize(cmd, size)
@@ -481,7 +518,7 @@ func (c *Conn) send(cmd string, args []any, mode uint8) error {
 }
 
 func (c *Conn) flush() error {
-	if err := c.Err(); err != nil {
+	if err := c.dead(); err != nil {
 		return err
 	}
 	if c.bw.Buffered() == 0 {
@@ -877,9 +914,80 @@ func (c *Conn) doExec(cmd string, args []any) error {
 	if err != nil {
 		return err
 	}
-	err = r.Err()
+	switch r.t {
+	case ReplyError, ReplyArray:
+		err = r.errIn()
+	case ReplyNil:
+		err = nilReply(cmd)
+	}
 	c.done()
 	return err
+}
+
+// nilReply is the error of Exec and Run for a nil reply to cmd: ErrNil, but
+// for a script or a function, whose nil is that it returned nothing, which
+// says nothing about what it did.
+//
+//go:noinline
+func nilReply(cmd string) error {
+	if isAny(cmd, "EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO") {
+		return nil
+	}
+	return ErrNil
+}
+
+// settle ends a callback of Client that returned err and left something
+// undone on c: replies unread, the error of a Send of its Pipeline that no
+// call returned, or a MULTI. If err is nil, it flushes what the callback
+// sent and reads the replies, as Pipeline.Drain does, so that returning nil
+// does not drop commands with the connection, and it returns what makes nil
+// untrue: that error of a Send, the first error reply, or that a MULTI is
+// open. A transaction after WATCH is not flushed: see txUnread.
+func (c *Conn) settle(err error) error {
+	var kept error
+	if c.quiet {
+		kept = c.pipe.err
+	}
+	c.pipe, c.quiet = Pipeline{}, false
+	if err != nil {
+		return err
+	}
+	if c.err != nil || c.state&statePush != 0 { // where a reply comes when it comes
+		return kept
+	}
+	if c.txUnread() {
+		if kept == nil {
+			kept = errTxUnread
+		}
+		return kept
+	}
+	var first error
+	for c.pd > 0 {
+		r, err := c.recvScratch()
+		if err != nil {
+			return err
+		}
+		if first == nil {
+			first = r.errIn()
+		}
+		c.done()
+	}
+	if kept == nil {
+		kept = first
+	}
+	if kept == nil && c.state&stateMulti != 0 {
+		kept = errTxOpen
+	}
+	return kept
+}
+
+// txUnread reports whether the replies yet to be read on c are of a
+// transaction sent by hand after WATCH. Only the reply of its EXEC says
+// whether it ran, and which of them that is c does not know, so a callback
+// of Client that leaves them unread gets errTxUnread instead of having
+// them read and dropped.
+func (c *Conn) txUnread() bool {
+	return c.pd > 0 && c.state&(stateWatch|stateMulti) == stateWatch|stateMulti
 }
 
 func (c *Conn) doOK(cmd string, args []any) (bool, error) {
@@ -1191,7 +1299,14 @@ func (c *Conn) doRun(cmd Command) error {
 	if err != nil {
 		return err
 	}
-	err = r.Err()
+	switch r.t {
+	case ReplyError, ReplyArray:
+		err = r.errIn()
+	case ReplyNil:
+		if cmd.script == nil {
+			err = nilReply(cmd.name)
+		}
+	}
 	c.done()
 	return err
 }
@@ -1243,9 +1358,11 @@ func (c *Conn) doScanPage(cmd string, args []any) (uint64, []string, error) {
 
 // Public Conn command methods — 100% signature-aligned with Client.
 
-// Exec sends cmd and discards the reply, returning an error reply as
-// RedisError. Nil replies ($-1 / *-1) return nil; use OK when you need to
-// distinguish "+OK" from nil (such as SET NX).
+// Exec sends cmd and discards the reply. An error reply is returned as a
+// RedisError, as is the first one in an array reply, which is how EXEC says
+// that a command failed, and a nil reply as ErrNil, as that of SET with NX
+// that did not set and of BLPOP that timed out: OK tells the former without
+// an error. A script that returns nothing is no error.
 func (c *Conn) Exec(ctx context.Context, cmd string, args ...any) error {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1304,7 +1421,9 @@ func (c *Conn) AppendBytes(ctx context.Context, dst []byte, cmd string, args ...
 	return v, c.exitCtx(scope, err)
 }
 
-// Int sends cmd and parses the reply as an int.
+// Int sends cmd and returns the reply as an int: an integer reply, or a
+// string that is a base-10 integer, as GET replies for a counter. A nil
+// reply is ErrNil.
 func (c *Conn) Int(ctx context.Context, cmd string, args ...any) (int, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1314,7 +1433,9 @@ func (c *Conn) Int(ctx context.Context, cmd string, args ...any) (int, error) {
 	return v, c.exitCtx(scope, err)
 }
 
-// Int64 sends cmd and parses the reply as an int64.
+// Int64 sends cmd and returns the reply as an int64: an integer reply, or a
+// string that is a base-10 integer, as GET replies for a counter. A nil
+// reply is ErrNil.
 func (c *Conn) Int64(ctx context.Context, cmd string, args ...any) (int64, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1324,7 +1445,9 @@ func (c *Conn) Int64(ctx context.Context, cmd string, args ...any) (int64, error
 	return v, c.exitCtx(scope, err)
 }
 
-// Float64 sends cmd and parses the reply as a float64.
+// Float64 sends cmd and returns the reply as a float64: an integer reply, or
+// a string that strconv.ParseFloat takes, as ZSCORE replies. A nil reply is
+// ErrNil.
 func (c *Conn) Float64(ctx context.Context, cmd string, args ...any) (float64, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1334,7 +1457,9 @@ func (c *Conn) Float64(ctx context.Context, cmd string, args ...any) (float64, e
 	return v, c.exitCtx(scope, err)
 }
 
-// Bool sends cmd and parses the reply as a bool.
+// Bool sends cmd and returns the reply as a bool: whether an integer reply
+// is not 0, as EXISTS and SISMEMBER reply, or what strconv.ParseBool makes
+// of a string. A nil reply is ErrNil.
 func (c *Conn) Bool(ctx context.Context, cmd string, args ...any) (bool, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1381,7 +1506,7 @@ func (c *Conn) StringMap(ctx context.Context, cmd string, args ...any) (map[stri
 }
 
 // Run executes a Command (from Cmd or Script.Cmd) and discards its reply,
-// returning an error reply as RedisError.
+// with the errors of Exec.
 func (c *Conn) Run(ctx context.Context, cmd Command) error {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1670,6 +1795,7 @@ const (
 	stateWatch                     // after WATCH, until EXEC, DISCARD, UNWATCH or RESET
 	stateChanged                   // after SELECT, CLIENT, ..., for good
 	statePush                      // after a pub/sub command or MONITOR, for good
+	stateKill                      // after CLIENT KILL, maybe of this conn, for good
 )
 
 // track updates the session state of c for cmd with args, which expand to
@@ -1707,7 +1833,9 @@ func (c *Conn) track4(cmd string, n int, args []any, do bool) error {
 			c.endMulti(n)
 		}
 	case 'h':
-		c.change(cmd, "HELLO")
+		if is(cmd, "HELLO") {
+			return c.hello(n, args)
+		}
 	case 'm':
 		if is(cmd, "MULTI") {
 			c.state |= stateMulti
@@ -2085,13 +2213,38 @@ func (c *Conn) push(do bool) error {
 	return nil
 }
 
+// hello is track for HELLO, which only asks about the server if it comes
+// alone or with the protocol this package reads.
+func (c *Conn) hello(n int, args []any) error {
+	if n == 0 {
+		return nil
+	}
+	v, _, ok := nthArgAt(args, 0, 0)
+	if !ok {
+		return errHelloMap
+	}
+	if ver, ok := v.int64(); ok && ver != 2 {
+		return errRESP3
+	}
+	if n > 1 { // AUTH or SETNAME
+		c.state |= stateChanged
+	}
+	return nil
+}
+
 func (c *Conn) client(n int, args []any) error {
 	sub, ok := nthArg(args, 0)
-	if !ok && n > 0 {
-		return errSubcommand // cannot tell CLIENT REPLY apart
+	if !ok {
+		if n > 0 {
+			return errSubcommand // cannot tell CLIENT REPLY apart
+		}
+		return nil // Redis rejects it
 	}
 	switch {
-	case isAny(sub, "ID", "INFO", "LIST", "GETNAME", "GETREDIR", "TRACKINGINFO"):
+	case isAny(sub, "ID", "INFO", "LIST", "GETNAME", "GETREDIR", "TRACKINGINFO",
+		"PAUSE", "UNPAUSE", "UNBLOCK", "HELP"): // not about this conn
+	case is(sub, "KILL"):
+		c.state |= stateKill
 	case is(sub, "REPLY"):
 		if mode, _ := nthArg(args, 1); !is(mode, "ON") {
 			return ErrClientReply

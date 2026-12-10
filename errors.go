@@ -1,6 +1,7 @@
 package redisgo
 
 import (
+	"context"
 	"errors"
 	"net"
 	"reflect"
@@ -14,7 +15,9 @@ var (
 	// ErrNil is returned when Redis replies with a nil bulk string or nil array.
 	ErrNil = errors.New("redisgo: nil")
 	// ErrClosed is returned when an operation is attempted on a closed Client,
-	// Conn, or Subscription.
+	// Conn, or Subscription. A Conn is closed by Close and by a fatal error,
+	// which the error then names, and it is of no use after the callback of
+	// Client that it was lent to.
 	ErrClosed = errors.New("redisgo: closed")
 	// ErrProtocol is returned when a malformed RESP reply is received, or one
 	// exceeding 512MB per bulk string or 64 levels of array nesting.
@@ -36,11 +39,18 @@ var (
 	ErrPending = errors.New("redisgo: conn busy with unread replies or a running callback")
 	// ErrPushMode is returned when a subscribe, unsubscribe, or MONITOR command
 	// is sent other than with Conn.Send, or a request/reply command is attempted
-	// on a Conn in Pub/Sub or MONITOR push mode. For Pub/Sub, Client.Subscribe
-	// is simpler.
-	ErrPushMode = errors.New("redisgo: pub/sub and MONITOR require Send and RecvReply")
+	// on a Conn in Pub/Sub or MONITOR push mode. For channels and patterns,
+	// Client.Subscribe and Client.PSubscribe are simpler.
+	ErrPushMode = errors.New("redisgo: pub/sub and MONITOR require Conn.Send and RecvReply, or Client.Subscribe and Client.PSubscribe for channels and patterns")
 	// ErrClientReply is returned when CLIENT REPLY OFF or SKIP is attempted.
 	ErrClientReply = errors.New("redisgo: CLIENT REPLY OFF and SKIP are not supported")
+	// ErrSessionCommand is returned when a Client method that runs a single
+	// command is given one that changes the state of its connection, such as
+	// SELECT, AUTH, MULTI, or WATCH. It would do nothing, since the next call
+	// may run on another connection. The error names what to use instead: an
+	// option such as WithDB, which is for every connection, Client.Tx,
+	// Client.Watch, or Client.WithConn, whose callback has one to itself.
+	ErrSessionCommand = errors.New("redisgo: command changes one pooled connection only")
 	// ErrNoPending is returned when reading from a Pipeline with no pending replies.
 	ErrNoPending = errors.New("redisgo: no pending pipeline reply")
 )
@@ -61,7 +71,8 @@ func (e RedisError) Code() string {
 	return string(e)
 }
 
-// detailError is ErrTypeMismatch or ErrInvalidArgType with what went wrong.
+// detailError is ErrTypeMismatch, ErrInvalidArgType, or ErrSessionCommand
+// with what went wrong.
 type detailError struct {
 	base   error
 	detail string
@@ -69,6 +80,35 @@ type detailError struct {
 
 func (e *detailError) Error() string { return e.base.Error() + ": " + e.detail }
 func (e *detailError) Unwrap() error { return e.base }
+
+// sendError is the error of Conn.Pipeline for a Send of the Pipeline before
+// it that failed, which no call has returned.
+type sendError struct{ err error }
+
+func (e *sendError) Error() string {
+	return "redisgo: a Send of the Pipeline before this one failed: " + e.err.Error()
+}
+
+// Is reports whether the Send failed with target, but for the end of its
+// context, which is not that of the call that returns e.
+func (e *sendError) Is(target error) bool {
+	return target != context.Canceled && target != context.DeadlineExceeded && errors.Is(e.err, target)
+}
+
+// closedError is ErrClosed for a call on a Conn that the fatal error cause
+// closed, with the error that the failing call returned as the reason. It
+// does not wrap either: errors.Is finds ErrClosed alone, so the timeout of
+// one call is not taken for that of the next.
+type closedError struct{ cause, reason error }
+
+func (e *closedError) Error() string {
+	return ErrClosed.Error() + " by an earlier error: " + e.reason.Error()
+}
+func (e *closedError) Is(target error) bool { return target == ErrClosed }
+
+// errReturned is the error of a pooled Conn in the pool, for whoever kept it
+// from a callback of Client that has returned.
+var errReturned error = &detailError{base: ErrClosed, detail: "the callback this Conn was lent to has returned: use Client.Dial for a Conn to keep"}
 
 func invalidArg(detail string) error {
 	return &detailError{base: ErrInvalidArgType, detail: detail}
@@ -85,6 +125,8 @@ var (
 	errNoKeys     = invalidArg("no keys to watch")
 	errSkipCount  = invalidArg("negative Skip count")
 	errSubcommand = invalidArg("the subcommand of CLIENT and SCRIPT must be a string")
+	errRESP3      = invalidArg("HELLO takes 2 here: this package reads RESP2 only")
+	errHelloMap   = invalidArg("HELLO takes its protocol first, and a map has no order: pass its keys and values in a []any")
 	errNilDest    = invalidArg("nil pointer")
 	errNoChannels = invalidArg("no channels to subscribe to")
 	errScanCount  = invalidArg("negative SCAN COUNT")
@@ -104,6 +146,28 @@ func unitError(cmd, what, why string) error {
 		cmd += " " + what
 	}
 	return invalidArg(cmd + " " + why)
+}
+
+// sessionError is ErrSessionCommand for cmd, with what to use instead.
+//
+//go:noinline
+func sessionError(cmd string, args []any) error {
+	use := "WithConn"
+	switch sub, _ := nthArg(args, 0); {
+	case is(cmd, "SELECT"):
+		use = "WithDB or WithConn"
+	case is(cmd, "AUTH"):
+		use = "WithPassword, WithUsername, or WithConn"
+	case is(cmd, "HELLO"):
+		use = "WithPassword, WithUsername, WithClientName, or WithConn"
+	case is(cmd, "CLIENT") && is(sub, "SETNAME"):
+		use = "WithClientName or WithConn"
+	case is(cmd, "MULTI"):
+		use = "Tx"
+	case is(cmd, "WATCH"):
+		use = "Watch"
+	}
+	return &detailError{base: ErrSessionCommand, detail: strings.ToUpper(cmd) + ": use " + use}
 }
 
 // typeName returns the name of the type of v without letting v escape.
