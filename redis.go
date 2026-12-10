@@ -630,7 +630,7 @@ func (c *Conn) interruptRead() {
 func (c *Conn) finishEnds(reply *Reply) {
 	if c.endsIn > 0 {
 		if c.endsIn--; c.endsIn == 0 && !reply.queued() && (reply.t != ReplyError || isExecAbortReply(reply)) {
-			c.state &^= c.ends &^ multiEnding // EXEC, DISCARD, UNWATCH, RESET, or EXECABORT ran
+			c.state &^= c.ends // EXEC, DISCARD, UNWATCH, RESET, or EXECABORT ran
 		}
 	}
 }
@@ -638,7 +638,7 @@ func (c *Conn) finishEnds(reply *Reply) {
 func (c *Conn) finishBulkEnd() {
 	if c.endsIn > 0 {
 		if c.endsIn--; c.endsIn == 0 {
-			c.state &^= c.ends &^ multiEnding
+			c.state &^= c.ends
 		}
 	}
 }
@@ -1668,11 +1668,6 @@ const (
 	statePush                      // after a pub/sub command or MONITOR, for good
 )
 
-// multiEnding is set in Conn.ends, with the states, by a command that ends a
-// MULTI as soon as Redis reads it, so that those sent after it are not
-// queued: EXEC, DISCARD, and RESET, but not UNWATCH. See blocks.
-const multiEnding uint8 = 1 << 7
-
 // track updates the session state of c for cmd with args, which expand to
 // n bulk strings, or rejects cmd.
 func (c *Conn) track(cmd string, n int, args []any, do bool) error {
@@ -1712,7 +1707,7 @@ func (c *Conn) track4(cmd string, n int, args []any, do bool) error {
 	case 'm':
 		if is(cmd, "MULTI") {
 			c.state |= stateMulti
-			c.keep(stateMulti | multiEnding)
+			c.keep(stateMulti)
 		} else if is(cmd, "MONITOR") {
 			return c.push(do)
 		}
@@ -1731,7 +1726,7 @@ func (c *Conn) track4(cmd string, n int, args []any, do bool) error {
 				c.state |= stateChanged
 			}
 		} else if is(cmd, "UNWATCH") && n == 0 {
-			c.endOnSuccess(stateMulti | stateWatch | c.ends&multiEnding)
+			c.endOnSuccess(stateMulti | stateWatch)
 		}
 	case 'q':
 		c.change(cmd, "QUIT")
@@ -1739,7 +1734,7 @@ func (c *Conn) track4(cmd string, n int, args []any, do bool) error {
 		if is(cmd, "RESET") {
 			c.state |= stateChanged
 			if n == 0 {
-				c.endOnSuccess(stateMulti | stateWatch | multiEnding) // it is never queued
+				c.endOnSuccess(stateMulti | stateWatch) // it is never queued
 			}
 		} else {
 			c.change(cmd, "READONLY", "READWRITE")
@@ -1773,9 +1768,11 @@ const blockSlack = time.Second
 // blocks makes the read timeout of c allow for a command that blocks for as
 // long as its i-th argument says, in unit: the replies up to its own get that
 // much longer and blockSlack, or no read timeout if it is zero, which blocks
-// forever. A context deadline bounds them as ever.
+// forever. A context deadline bounds them as ever. Not so in a Tx, where the
+// command is queued for sure, which a MULTI sent by hand does not tell: Redis
+// may have rejected it.
 func (c *Conn) blocks(args []any, i int, unit time.Duration) {
-	if c.state&stateMulti != 0 && c.ends&multiEnding == 0 {
+	if c.inTx() {
 		return // queued until EXEC, which does not block
 	}
 	v, _, ok := nthArgAt(args, i, 0)
@@ -2018,7 +2015,7 @@ func floatArg(f float64) basicArg { return basicArg{kind: reflect.Float64, n: ma
 
 func (c *Conn) endMulti(n int) {
 	if n == 0 && c.state&stateMulti != 0 {
-		c.endOnSuccess(stateMulti | stateWatch | multiEnding)
+		c.endOnSuccess(stateMulti | stateWatch)
 	}
 }
 

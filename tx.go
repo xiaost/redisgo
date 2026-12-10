@@ -213,7 +213,6 @@ func (tx *Tx) Discard() error {
 	if tx.c.writes == tx.writesBefore && tx.preBuffered == 0 && tx.c.Err() == nil {
 		tx.c.bw.Reset(tx.c.conn)
 		tx.c.pd = 0
-		tx.c.br.block, tx.c.blockIn = 0, 0
 		tx.c.state = tx.preState
 		tx.c.ends = tx.preEnds
 		tx.c.endsIn = tx.preEndsIn

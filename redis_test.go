@@ -145,6 +145,14 @@ func TestRedis(t *testing.T) {
 			t.Fatalf("BLPOP: got %v", err)
 		}
 	}
+	// A MULTI that Redis rejected begins no transaction: what follows it
+	// blocks.
+	if err := short.Exec(ctx, "MULTI", "now"); !errors.As(err, &re) {
+		t.Fatalf("expect MULTI with an argument to fail, got %v", err)
+	}
+	if _, err := short.Strings(dctx, "BLPOP", prefix+"queue", "0.01"); err != ErrNil {
+		t.Fatalf("BLPOP after a rejected MULTI: got %v", err)
+	}
 	// RESET ends a transaction at once: what follows it is not queued.
 	for _, cmd := range []string{"MULTI", "RESET"} {
 		if err := short.Exec(ctx, cmd); err != nil {
@@ -1028,6 +1036,22 @@ type recordDeadlineConn struct {
 func (c *recordDeadlineConn) SetReadDeadline(t time.Time) error  { c.rd = append(c.rd, t); return nil }
 func (c *recordDeadlineConn) SetWriteDeadline(t time.Time) error { c.wd = append(c.wd, t); return nil }
 
+// stepConn is a recordDeadlineConn that replies with the next of replies to
+// each read.
+type stepConn struct {
+	recordDeadlineConn
+	replies []string
+}
+
+func (c *stepConn) Read(b []byte) (int, error) {
+	if len(c.replies) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(b, c.replies[0])
+	c.replies = c.replies[1:]
+	return n, nil
+}
+
 func TestBlockingCommandReadDeadline(t *testing.T) {
 	const rt, wt = time.Second, 2 * time.Second
 	const brt = rt + time.Second      // of a blocking command, before its own timeout
@@ -1190,46 +1214,44 @@ func TestBlockingCommandReadDeadline(t *testing.T) {
 	}
 	check(t, start, rt)
 
-	// Queued in a transaction, a command does not block. Sent after EXEC, it
-	// does, also while the reply of EXEC is still to read.
 	recv := func() {
 		t.Helper()
 		if err := c.RecvReply(ctx, func(*Reply) error { return nil }); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, cmd := range [][]any{{"MULTI"}, {"BLPOP", "q", 0}, {"XREAD", "BLOCK", 0, "STREAMS", "s", "$"}, {"EXEC"}} {
+	// Queued in a Tx, a command does not block, whatever was queued before.
+	sc := &stepConn{replies: []string{"+OK\r\n", "+QUEUED\r\n", "+QUEUED\r\n", "+QUEUED\r\n", "*3\r\n+OK\r\n$-1\r\n$-1\r\n"}}
+	tc, err := NewConn(sc, WithReadTimeout(rt), WithWriteTimeout(wt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	if err := tc.Tx(ctx, func(tx *Tx) error {
+		tx.Send("UNWATCH")
+		tx.Send("BLPOP", "q", 0)
+		tx.Send("XREAD", "BLOCK", 0, "STREAMS", "s", "$")
+		return nil
+	}); err != nil || len(sc.rd) == 0 || len(sc.replies) != 0 {
+		t.Fatalf("got %v, %d read deadlines, %d replies left", err, len(sc.rd), len(sc.replies))
+	}
+	for _, d := range sc.rd {
+		if d := d.Sub(start); d < rt || d > rt+500*time.Millisecond {
+			t.Fatalf("expect the read deadlines of a Tx %v ahead, got %v", rt, d)
+		}
+	}
+	// A MULTI sent by hand may not have begun a transaction, for Redis may
+	// have rejected it: what follows it is taken to block.
+	for i, cmd := range [][]any{{"MULTI"}, {"BLPOP", "q", 2}, {"EXEC"}} {
 		start = time.Now()
 		if err := c.Send(ctx, cmd[0].(string), cmd[1:]...); err != nil {
 			t.Fatal(err)
 		}
 		recv()
-		check(t, start, rt)
+		check(t, start, []time.Duration{rt, brt + 2*time.Second, rt}[i])
 	}
 	if c.state != 0 {
 		t.Fatalf("expect the transaction ended, got state %b", c.state)
-	}
-	for _, cmd := range [][]any{{"MULTI"}, {"BLPOP", "q", 0}, {"EXEC"}, {"BLPOP", "q", 2}} {
-		if err := c.Send(ctx, cmd[0].(string), cmd[1:]...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	start = time.Now()
-	for range 4 {
-		recv()
-		check(t, start, brt+2*time.Second)
-	}
-
-	// UNWATCH is queued like any command, and so is what follows it.
-	for _, cmd := range [][]any{{"MULTI"}, {"UNWATCH"}, {"BLPOP", "q", 0}, {"EXEC"}} {
-		if err := c.Send(ctx, cmd[0].(string), cmd[1:]...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	start = time.Now()
-	for range 4 {
-		recv()
-		check(t, start, rt)
 	}
 	// RESET ends the transaction as Redis reads it: what follows it blocks,
 	// whether its reply was read or not.
