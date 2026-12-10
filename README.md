@@ -8,29 +8,9 @@ A high-performance, zero-dependency Redis client for Go, inspired by [redigo](ht
 go get github.com/xiaost/redisgo
 ```
 
-## Benchmarks
-
-Compared against [redigo](https://github.com/gomodule/redigo) (`v1.9.3`), [go-redis/v9](https://github.com/redis/go-redis) (`v9.24.1`), and [rueidis](https://github.com/redis/rueidis) (`v1.0.80`, `DisableCache: true`) over a zero-allocation, full-duplex in-memory RESP2/RESP3 `net.Conn` with a 100 MiB GC ballast (`go1.26.11`, Apple M5 Max, `GOMAXPROCS=18`, median of 3 runs):
-
-| Scenario | `redisgo` | `redigo` | `go-redis/v9` | `rueidis` |
-| :--- | ---: | ---: | ---: | ---: |
-| `Set` (`SET k v EX 60`) | **145.5 ns** (0) | 232.7 ns (2) | 476.5 ns (4) | 245.0 ns (0) |
-| `GetString` (100 B) | **120.6 ns** (1) | 223.7 ns (5) | 432.2 ns (3) | 227.8 ns (1) |
-| `GetString` (`AppendBytes`) | **111.1 ns** (0) | — | — | — |
-| `GetLarge16KB` (copy) | 912.5 ns (1) | **845.7 ns** (4)\* | 1,169 ns (3) | 1,090 ns (1) |
-| `GetLarge16KB` (`WithReply`) | **291.1 ns** (0) | — | — | — |
-| `HMGetScan` (4 fields) | **261.3 ns** (1) | 482.4 ns (18) | 817.8 ns (17) | 403.8 ns (5) |
-| `Pipeline10` (10× `SET`) | **822.5 ns** (0) | 1,091 ns (11) | 2,054 ns (51) | 1,281 ns (3) |
-| `Tx` (2× `INCR`) | **330.1 ns** (0) | 429.8 ns (10) | 943.0 ns (22) | 590.4 ns (8) |
-| `ParallelGet` (18 goroutines) | **299.9 ns** (1) | 627.1 ns (5) | 821.2 ns (3) | 347.3 ns (1) |
-
-*Cells show median latency (`ns/op`) with `(allocs/op)` in parentheses; bold marks the fastest result per row.*
-
-- **Zero-alloc escape hatches**: `redisgo` also reaches **120.7 ns** (0) on `GetString` (`WithReply`), **429.9 ns** (0) on `GetLarge16KB` (`AppendBytes`), and **294.4 ns** (0) on `ParallelGet` (`WithReply`).
-- **Large-payload I/O (`GetLarge16KB`\*)**: `redigo` issues `3.00 reads/op` (bypassing its 4 KB `bufio.Reader`) vs. `1.00 reads/op` for the others. Over real loopback TCP (`MOCK_TCP=1`), `redisgo-bytes` (**16.1 µs**) beats `redigo` (`16.4 µs`), `go-redis` (`17.7 µs`), and `rueidis` (`18.5 µs`).
-- **Concurrent TCP (`ParallelGet`)**: Over loopback TCP (`MOCK_TCP=1`), `rueidis`'s auto-pipelining coalesces calls (`0.32 reads/op`) to **3.95 µs** vs. `9.44 µs` for pooled clients, while `redisgo`'s explicit `Pipeline10` runs 10 commands in **14.5 µs** (0 allocs).
-
-See [benchmarks/README.md](benchmarks/README.md) for full in-memory and loopback TCP tables, `reads/op` & `writes/op` metrics, methodology, and run commands.
+It talks RESP2 to a single Redis server.
+Redis Cluster, Sentinel, RESP3, and client-side caching are not supported.
+See [Benchmarks](#benchmarks) for how it compares to other clients.
 
 ## Quick Start
 
@@ -49,9 +29,7 @@ import (
 func main() {
     client, err := redisgo.Open("127.0.0.1:6379",
         redisgo.WithPassword("secret"), // optional
-        redisgo.WithDB(0),
         redisgo.WithTimeout(5*time.Second),
-        redisgo.WithMaxIdle(16),
         redisgo.WithMaxActive(100),
     )
     if err != nil {
@@ -91,6 +69,11 @@ defer client.Close()
 
 For a standalone connection (not safe for concurrent use), call `redisgo.Dial(ctx, addr, opts...)`, `redisgo.DialURL(ctx, url, opts...)`, or `client.Dial(ctx, opts...)`.
 
+The defaults suit most services:
+30s read and write timeouts, up to 16 idle connections,
+and a connection unused for over 5 minutes replaced instead of reused.
+See [Connection Pool](#connection-pool) to tune them.
+
 Options are stratified by scope at compile time (`ConnOption ⊂ DialOption ⊂ Option`), so shared options like `WithTimeout` work everywhere while `NewConn` rejects dial/pool-only options like `WithPassword` or `WithMaxActive` at compile time.
 
 ## Common Commands
@@ -113,6 +96,9 @@ buf := make([]byte, 0, 256)
 buf, err = client.AppendBytes(ctx, buf[:0], "GET", "blob")
 ```
 
+The typed getters return values you own and are the default choice.
+`AppendBytes`, and [`WithReply`](#scoped-zero-copy-with-withreply) below, are for hot paths where the allocation of the result matters.
+
 ### Batch Arguments, Slices & Maps
 
 Slices (`[]string`, `[][]byte`, `[]bool`, `[]int`, `[]int32`, `[]int64`, `[]uint32`, `[]uint64`, `[]float32`, `[]float64`, `[]any`), maps (`map[string]string`, `map[string][]byte`, `map[string]int`, `map[string]int64`, `map[string]float64`, `map[string]any`), `bool` (`"1"`/`"0"`), and `time.Time` (RFC3339Nano) are encoded directly with zero argument heap escapes:
@@ -129,6 +115,24 @@ err = client.Exec(ctx, "HSET", "user:1", map[string]any{
 })
 user, err := client.StringMap(ctx, "HGETALL", "user:1")
 ```
+
+A `time.Duration` is sent as nanoseconds and a `net.IP` as its raw bytes, as go-redis sends them,
+and `Scan` reads them back into a `*time.Duration` and a `*net.IP`:
+
+```go
+err = client.Exec(ctx, "HSET", "host:1", "ttl", 90*time.Second, "ip", net.ParseIP("192.0.2.1"))
+
+var (
+    ttl time.Duration
+    ip  net.IP
+)
+err = client.Scan(ctx, redisgo.Cmd("HMGET", "host:1", "ttl", "ip"), &ttl, &ip)
+```
+
+Where Redis reads the duration, as the seconds of `EXPIRE`, pass the number.
+Any other named type is unsupported: convert it, as in `int64(id)`.
+An unsupported argument fails before anything is sent, with an error that names it,
+such as `redisgo: invalid argument: args[2] (main.UserID): unsupported type`.
 
 ### Unpacking Replies with `Scan` & `Optional[T]`
 
@@ -154,6 +158,24 @@ err = client.Scan(ctx, redisgo.Cmd("SMISMEMBER", "online:users", 101, 999), &hit
 ```
 
 Pass `nil` to skip a positional element (`&name, nil, &nick`).
+
+A flat field/value or member/score reply unpacks into a map, or into a slice of pairs that keeps the order of the reply:
+
+```go
+// A map is convenient for lookups ...
+var user map[string]string
+err = client.Scan(ctx, redisgo.Cmd("HGETALL", "user:1"), &user)
+
+// ... a slice of pairs keeps the order, which a sorted set needs.
+var top []redisgo.ZMember
+err = client.Scan(ctx, redisgo.Cmd("ZRANGE", "rank", 0, 9, "REV", "WITHSCORES"), &top)
+
+var fields []redisgo.FieldValue
+err = client.Scan(ctx, redisgo.Cmd("HGETALL", "user:1"), &fields)
+```
+
+A `Scan` that fails on a destination names it,
+such as `redisgo: type mismatch: dest[1] (*int64): got an array`.
 
 ### Scoped Zero-Copy with `WithReply`
 
@@ -241,6 +263,18 @@ err := client.Watch(ctx, []string{"balance:a"}, func(c *redisgo.Conn) error {
 })
 ```
 
+Run `Watch` again when it fails with `ErrTxAborted`:
+
+```go
+for range 10 {
+    err := client.Watch(ctx, keys, transfer)
+    if !errors.Is(err, redisgo.ErrTxAborted) {
+        return err
+    }
+}
+return errors.New("transfer: too much contention")
+```
+
 ## Scanning Keys, Sets, Hashes & Sorted Sets
 
 Iterate cleanly with Go range-over-func; `Client` iterators release their connection between pages so you can run other commands inside the loop without deadlocking:
@@ -293,7 +327,34 @@ In pipelines, use `p.SendEvalSHA(sc, keys, args...)` or `p.SendEval(sc, keys, ar
 
 ## Pub/Sub
 
-Use `client.Dial(ctx, redisgo.WithReadTimeout(0))` to open a dedicated connection that does not consume a `MaxActive` pool slot, and read pushed messages with `RecvReply` (which reuses the read buffer with zero buffer pinning and respects `ctx` cancellation):
+`Client.Subscribe` and `Client.PSubscribe` open a dedicated connection, which does not count toward `WithMaxActive`,
+and return once Redis confirmed the subscription, so messages published from then on are received:
+
+```go
+sub, err := client.Subscribe(ctx, "events", "alerts")
+if err != nil {
+    log.Fatal(err)
+}
+defer sub.Close()
+
+for {
+    msg, err := sub.Receive(ctx)
+    if err != nil {
+        log.Println("subscription ended:", err)
+        break
+    }
+    log.Println(msg.Channel, msg.Payload)
+}
+```
+
+The context of `Subscribe` bounds connecting and subscribing only, and the context of each `Receive` bounds that wait:
+when it ends, `Receive` returns its error and the `Subscription` stays usable, so a deadline makes a poll.
+`sub.Close()` from another goroutine, or `client.Close()`, ends a blocked `Receive` with `ErrClosed`.
+Any other error ends the `Subscription`: subscribe again to resume.
+
+`Receive` copies each message.
+To read payloads in place without a copy, or to change what a connection is subscribed to,
+drive a dedicated connection with `Send` and `RecvReply` instead:
 
 ```go
 conn, err := client.Dial(ctx, redisgo.WithReadTimeout(0))
@@ -307,12 +368,14 @@ if err := conn.Send(ctx, "SUBSCRIBE", "events"); err != nil {
 }
 for {
     err := conn.RecvReply(ctx, func(r *redisgo.Reply) error {
+        // A push such as ["subscribe", channel, count] or ["message", channel, payload],
+        // valid only inside this callback.
         aa, err := r.Array()
         if err != nil {
             return err
         }
-        kind, _ := aa[0].String()
-        log.Println("push:", kind)
+        kind, _ := aa[0].RawBytes()
+        log.Printf("push: %s", kind)
         return nil
     })
     if err != nil {
@@ -321,7 +384,64 @@ for {
 }
 ```
 
+## Timeouts & Blocking Commands
+
+`WithReadTimeout` and `WithWriteTimeout` (30s by default) bound each reply and each write,
+and a context deadline bounds the whole call, the wait for a pooled connection included.
+Whichever comes first applies.
+
+A blocking command adds its own timeout to the read timeout, or removes the read timeout if it blocks forever, so it needs no setup:
+
+```go
+kv, err := client.Strings(ctx, "BLPOP", "queue", 60)
+if errors.Is(err, redisgo.ErrNil) {
+    return nil // nothing was pushed within 60s
+}
+if err != nil {
+    return err
+}
+log.Println("popped", kv[1], "from", kv[0])
+```
+
+That covers `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `XREAD` and `XREADGROUP` with `BLOCK`, `WAIT`, and `WAITAOF`.
+For anything else that takes longer than the read timeout, use a connection from `client.Dial(ctx, redisgo.WithReadTimeout(d))`.
+
+Canceling a context ends the wait for a connection, for the reply to a blocking command, and for a message in `Subscription.Receive` or `Conn.RecvReply`.
+`client.Close()` ends the wait of blocking commands as well, with `ErrClosed`.
+A `Conn` interrupted while it waits for a reply is closed.
+Other I/O in progress runs to its timeout.
+
+## Connection Pool
+
+| Option | Default | Purpose |
+| :--- | :--- | :--- |
+| `WithMaxIdle(n)` | `16` | Idle connections kept for reuse; set it near peak concurrency to avoid redialing |
+| `WithMaxActive(n)` | unlimited | Total connections; at the limit, calls wait for one until their context ends |
+| `WithMaxIdleTime(d)` | `5m` | Replaces a connection unused for over `d` instead of reusing it; `0` disables it |
+| `WithMaxConnTime(d)` | off | Maximum lifetime of a connection |
+| `WithHealthCheck(d)` | off | `PING`s a connection unused for `d` before reusing it, at the cost of a round trip |
+
+`WithMaxIdleTime` keeps the pool from reusing a connection that a server or proxy closed for being idle,
+as long as `d` is below their idle timeout;
+add `WithHealthCheck` only to also catch connections broken by a restart or failover.
+
+`client.Stats()` reports the pool at a glance:
+
+```go
+st := client.Stats()
+log.Printf("%+v", st)
+// Open, InUse, Idle: connections right now
+// Dials, WaitCount, WaitDuration: totals since Open
+// MaxIdleClosed, MaxIdleTimeClosed, MaxConnTimeClosed: connections closed by those limits
+```
+
+`Dials` and `MaxIdleClosed` growing together mean `WithMaxIdle` is below peak concurrency, so connections are redialed instead of reused.
+A growing `WaitCount` means calls queue at the `WithMaxActive` limit.
+
 ## Performance & Zero-Copy Guide
+
+Reach for the scoped zero-copy APIs where a profile shows the allocation or the copy of a getter;
+the table says what each call costs.
 
 | API | Read Buffer | Allocation & Safety |
 | :--- | :--- | :--- |
@@ -331,6 +451,7 @@ for {
 | `Bytes`, `BytesSlice`, `String`, `Strings`, `StringMap`, `*Scan` iterators | Reused (≤ 64 KB) | Safe owned copies; collections pack small elements (≤ 2 KB) into ≤ 4 KB chunks (`+OK`/`+PONG`/`+QUEUED` and ≤ 1 B strings allocate 0) |
 | `Scan`, `Pipeline.RecvScan`, `Tx.ExecScan` | Reused (≤ 64 KB) | **0 allocs/op** for numeric, `bool`, `Optional[T]`, and reused `*[]byte`; packs `*string` / `*[][]byte` into ≤ 4 KB chunks |
 | `Pipeline`, `Tx` | Reused (in-place compact) | **0 allocs/op** for batching, draining, numeric `Recv*`, and `ExecScan` |
+| `Subscription.Receive` | Reused | Safe owned copy of each message (1 alloc for the payload, 1 more for the channel with `PSubscribe`); `Conn.RecvReply` reads it in place |
 
 Large commands (> 64 KB) stream through a pooled 64 KB chunk buffer without growing per-connection write buffers, and deep pipelines compact unread bytes in-place so replies straddling the read buffer boundary do not trigger buffer reallocations.
 
@@ -344,8 +465,34 @@ Large commands (> 64 KB) stream through a pooled 64 KB chunk buffer without grow
       // handle wrong key type
   }
   ```
-- **Context deadlines & cancellation**: `ctx.Deadline()` bounds pool wait and every read/write. `Conn.RecvReply` also interrupts blocking reads when a cancellable `ctx` is canceled.
+- **Invalid arguments & type mismatches**: `ErrInvalidArgType` and `ErrTypeMismatch` carry what went wrong (`args[2] (main.UserID): unsupported type`, `dest[1] (*int64): got an array`); match them with `errors.Is`.
+  A value that does not parse as its `Scan` destination fails with an error that names the destination and wraps the `*strconv.NumError`; find that with `errors.As`.
+- **Context deadlines & cancellation**: see [Timeouts & Blocking Commands](#timeouts--blocking-commands).
 - **Session isolation**: `Client` automatically closes connections whose session state was altered (`SELECT`, `AUTH`, `HELLO`, `RESET`, `CLIENT SETNAME`, `SUBSCRIBE`, `MONITOR`, or unfinished `MULTI`/`WATCH`).
 - **Safe `Close()`**: Both `Client.Close()` and `Conn.Close()` are idempotent (returning `nil` on repeated calls), and `Conn.Close()` never flushes unsent buffered commands.
-- **Observability & Health Check**: Call `client.Stats()` (`Open`/`InUse`/`Idle`) and `client.Ping(ctx)`. Opt into idle connection probing via `WithHealthCheck(interval)`.
+- **Observability & Health Check**: Call `client.Stats()` and `client.Ping(ctx)`; see [Connection Pool](#connection-pool).
 - **Protocol limits**: Bulk strings and arrays larger than 512 MB (`proto-max-bulk-len`) and array nesting deeper than 64 levels are rejected with `ErrProtocol`.
+
+## Benchmarks
+
+Compared against [redigo](https://github.com/gomodule/redigo) (`v1.9.3`), [go-redis/v9](https://github.com/redis/go-redis) (`v9.24.1`), and [rueidis](https://github.com/redis/rueidis) (`v1.0.80`, `DisableCache: true`) over a zero-allocation, full-duplex in-memory RESP2/RESP3 `net.Conn` with a 100 MiB GC ballast (`go1.26.11`, Apple M5 Max, `GOMAXPROCS=18`, median of 3 runs):
+
+| Scenario | `redisgo` | `redigo` | `go-redis/v9` | `rueidis` |
+| :--- | ---: | ---: | ---: | ---: |
+| `Set` (`SET k v EX 60`) | **145.5 ns** (0) | 232.7 ns (2) | 476.5 ns (4) | 245.0 ns (0) |
+| `GetString` (100 B) | **120.6 ns** (1) | 223.7 ns (5) | 432.2 ns (3) | 227.8 ns (1) |
+| `GetString` (`AppendBytes`) | **111.1 ns** (0) | — | — | — |
+| `GetLarge16KB` (copy) | 912.5 ns (1) | **845.7 ns** (4)\* | 1,169 ns (3) | 1,090 ns (1) |
+| `GetLarge16KB` (`WithReply`) | **291.1 ns** (0) | — | — | — |
+| `HMGetScan` (4 fields) | **261.3 ns** (1) | 482.4 ns (18) | 817.8 ns (17) | 403.8 ns (5) |
+| `Pipeline10` (10× `SET`) | **822.5 ns** (0) | 1,091 ns (11) | 2,054 ns (51) | 1,281 ns (3) |
+| `Tx` (2× `INCR`) | **330.1 ns** (0) | 429.8 ns (10) | 943.0 ns (22) | 590.4 ns (8) |
+| `ParallelGet` (18 goroutines) | **299.9 ns** (1) | 627.1 ns (5) | 821.2 ns (3) | 347.3 ns (1) |
+
+*Cells show median latency (`ns/op`) with `(allocs/op)` in parentheses; bold marks the fastest result per row.*
+
+- **Zero-alloc escape hatches**: `redisgo` also reaches **120.7 ns** (0) on `GetString` (`WithReply`), **429.9 ns** (0) on `GetLarge16KB` (`AppendBytes`), and **294.4 ns** (0) on `ParallelGet` (`WithReply`).
+- **Large-payload I/O (`GetLarge16KB`\*)**: `redigo` issues `3.00 reads/op` (bypassing its 4 KB `bufio.Reader`) vs. `1.00 reads/op` for the others. Over real loopback TCP (`MOCK_TCP=1`), `redisgo-bytes` (**16.1 µs**) beats `redigo` (`16.4 µs`), `go-redis` (`17.7 µs`), and `rueidis` (`18.5 µs`).
+- **Concurrent TCP (`ParallelGet`)**: Over loopback TCP (`MOCK_TCP=1`), `rueidis`'s auto-pipelining coalesces calls (`0.32 reads/op`) to **3.95 µs** vs. `9.44 µs` for pooled clients, while `redisgo`'s explicit `Pipeline10` runs 10 commands in **14.5 µs** (0 allocs).
+
+See [benchmarks/README.md](benchmarks/README.md) for full in-memory and loopback TCP tables, `reads/op` & `writes/op` metrics, methodology, and run commands.
