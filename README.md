@@ -101,7 +101,7 @@ The typed getters return values you own and are the default choice.
 
 ### Batch Arguments, Slices & Maps
 
-Slices (`[]string`, `[][]byte`, `[]bool`, `[]int`, `[]int32`, `[]int64`, `[]uint32`, `[]uint64`, `[]float32`, `[]float64`, `[]any`), maps (`map[string]string`, `map[string][]byte`, `map[string]int`, `map[string]int64`, `map[string]float64`, `map[string]any`), `bool` (`"1"`/`"0"`), and `time.Time` (RFC3339Nano) are encoded directly with zero argument heap escapes:
+Slices (`[]string`, `[][]byte`, `[]bool`, `[]int`, `[]int32`, `[]int64`, `[]uint32`, `[]uint64`, `[]float32`, `[]float64`, `[]any`), maps (`map[string]string`, `map[string][]byte`, `map[string]int`, `map[string]int64`, `map[string]float64`, `map[string]any`), and `bool` (`"1"`/`"0"`) are encoded directly with zero argument heap escapes:
 
 ```go
 added, err := client.Int64(ctx, "SADD", "online:users", []int64{101, 102, 103})
@@ -111,28 +111,45 @@ err = client.Exec(ctx, "HSET", "user:1", map[string]any{
     "name":   "alice",
     "age":    30,
     "active": true,
-    "seen":   time.Now().UTC(),
+    "seen":   time.Now().Unix(),
 })
 user, err := client.StringMap(ctx, "HGETALL", "user:1")
 ```
 
-A `time.Duration` is sent as nanoseconds and a `net.IP` as its raw bytes, as go-redis sends them,
-and `Scan` reads them back into a `*time.Duration` and a `*net.IP`:
+A `time.Duration` does not say which unit a command takes, so it is not an argument by itself.
+`Seconds` and `Milliseconds` send it in the unit you name:
 
 ```go
-err = client.Exec(ctx, "HSET", "host:1", "ttl", 90*time.Second, "ip", net.ParseIP("192.0.2.1"))
+ttl := 90 * time.Second
+err = client.Exec(ctx, "SET", "session:1", token, "EX", redisgo.Seconds(ttl)) // EX 90
+err = client.Exec(ctx, "PEXPIRE", "session:1", redisgo.Milliseconds(ttl))      // 90000
 
-var (
-    ttl time.Duration
-    ip  net.IP
-)
-err = client.Scan(ctx, redisgo.Cmd("HMGET", "host:1", "ttl", "ip"), &ttl, &ip)
+timeout := 1500 * time.Millisecond
+job, err := client.Strings(ctx, "BLPOP", "queue", redisgo.Seconds(timeout)) // 1.5
 ```
 
-Where Redis reads the duration, as the seconds of `EXPIRE`, pass the number.
+What Redis would take for another time than you wrote is an error instead of a command:
+
+- where `redisgo` knows how the command reads it, which is in the commands that set an expiry, that block, and that take the idle time of a stream entry:
+  - the wrong unit, as in `"PX", redisgo.Seconds(ttl)` or `BLPOP` with `Milliseconds`;
+  - a fraction of a second for `EXPIRE` and `EX`, which take whole seconds: use `PEXPIRE` and `PX` (a timeout may have one);
+  - a duration for a Unix time, as in `EXPIREAT` and `EXAT`: pass `t.Unix()`;
+  - a timeout of zero, which blocks forever for Redis: pass the number `0` to say so;
+- a duration that is not a whole number of milliseconds, among them `redisgo.Seconds(90)`, which is 90 nanoseconds;
+- the zero `redisgo.Duration`, which neither function made;
+- a `Duration` in a map, which has no order: its place among the arguments tells how it is read.
+
+A number is sent as it is: `"EX", 90` is 90 seconds.
+
+A map is sent as each key before its value.
+`ZADD` takes each score before its member, so it refuses a map: pass `[]any{1.5, "alice"}`.
+
 Any other named type is unsupported: convert it, as in `int64(id)`.
-An unsupported argument fails before anything is sent, with an error that names it,
-such as `redisgo: invalid argument: args[2] (main.UserID): unsupported type`.
+That includes the types that mean one thing in one command and another in the next:
+of a `time.Time`, pass `t.Unix()`, `t.UnixMilli()`, or `t.Format(layout)`;
+of a `net.IP`, pass `ip.String()` or `[]byte(ip)`.
+An unsupported argument fails before anything is sent, with an error that names it and says what to pass,
+such as `redisgo: invalid argument: args[2] (time.Duration): no unit: pass Seconds(d) or Milliseconds(d)`.
 
 ### Unpacking Replies with `Scan` & `Optional[T]`
 
@@ -465,7 +482,7 @@ Large commands (> 64 KB) stream through a pooled 64 KB chunk buffer without grow
       // handle wrong key type
   }
   ```
-- **Invalid arguments & type mismatches**: `ErrInvalidArgType` and `ErrTypeMismatch` carry what went wrong (`args[2] (main.UserID): unsupported type`, `dest[1] (*int64): got an array`); match them with `errors.Is`.
+- **Invalid arguments & type mismatches**: `ErrInvalidArgType` and `ErrTypeMismatch` carry what went wrong (`args[2] (main.UserID): unsupported type: pass int64(v)`, `dest[1] (*int64): got an array`); match them with `errors.Is`.
   A value that does not parse as its `Scan` destination fails with an error that names the destination and wraps the `*strconv.NumError`; find that with `errors.As`.
 - **Context deadlines & cancellation**: see [Timeouts & Blocking Commands](#timeouts--blocking-commands).
 - **Session isolation**: `Client` automatically closes connections whose session state was altered (`SELECT`, `AUTH`, `HELLO`, `RESET`, `CLIENT SETNAME`, `SUBSCRIBE`, `MONITOR`, or unfinished `MULTI`/`WATCH`).

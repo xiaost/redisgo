@@ -86,24 +86,185 @@ func TestRedis(t *testing.T) {
 		t.Fatal(scVal, err)
 	}
 
-	// A time.Duration and a net.IP are read back as they were sent.
-	ttl, ip := 90*time.Second, net.ParseIP("192.0.2.1")
-	if err := conn.Exec(ctx, "SET", prefix+"ok", ttl, "EX", 10); err != nil {
+	// A duration is sent in the unit it is given in, which Redis keeps.
+	ttl := 90 * time.Second
+	_ = conn.Exec(ctx, "DEL", prefix+"zset", prefix+"queue", prefix+"ttl")
+	for _, tc := range [][]any{
+		{"SET", prefix + "ttl", "v", "EX", Seconds(ttl)},
+		{"SET", prefix + "ttl", "v", "PX", Milliseconds(ttl)},
+		{"SETEX", prefix + "ttl", Seconds(ttl), "v"},
+		{"PSETEX", prefix + "ttl", Milliseconds(ttl), "v"},
+		{"EXPIRE", prefix + "ttl", Seconds(ttl)},
+		{"PEXPIRE", prefix + "ttl", Milliseconds(ttl)},
+		{"GETEX", prefix + "ttl", "EX", Seconds(ttl)},
+		{"GETEX", prefix + "ttl", []any{"PX", Milliseconds(ttl)}},
+	} {
+		if err := conn.Exec(ctx, "SET", prefix+"ttl", "v"); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Exec(ctx, tc[0].(string), tc[1:]...); err != nil {
+			t.Fatalf("%v: %v", tc, err)
+		}
+		if ms, err := conn.Int64(ctx, "PTTL", prefix+"ttl"); err != nil || ms > ttl.Milliseconds() || ms < ttl.Milliseconds()-5000 {
+			t.Fatalf("%v: expect %v to live, got %dms, %v", tc, ttl, ms, err)
+		}
+	}
+	// MSETEX, of Redis 8.4, takes its options after the keys and values
+	// it counts, which may come in a map.
+	for _, tc := range [][]any{
+		{"MSETEX", 1, prefix + "ttl", "v", "EX", Seconds(ttl)},
+		{"MSETEX", 1, map[string]string{prefix + "ttl": "v"}, "PX", Milliseconds(ttl)},
+	} {
+		if err := conn.Exec(ctx, "DEL", prefix+"ttl"); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Exec(ctx, tc[0].(string), tc[1:]...); errors.As(err, &re) && strings.Contains(string(re), "unknown command") {
+			break
+		} else if err != nil {
+			t.Fatalf("%v: %v", tc, err)
+		}
+		if ms, err := conn.Int64(ctx, "PTTL", prefix+"ttl"); err != nil || ms > ttl.Milliseconds() || ms < ttl.Milliseconds()-5000 {
+			t.Fatalf("%v: expect %v to live, got %dms, %v", tc, ttl, ms, err)
+		}
+	}
+	if err := conn.Exec(ctx, "SET", prefix+"ttl", "v", "EX", Seconds(ttl)); err != nil {
 		t.Fatal(err)
 	}
-	_ = conn.Exec(ctx, "DEL", prefix+"zset", prefix+"queue", prefix+"host")
-	if err := conn.Exec(ctx, "HSET", prefix+"host", "ttl", ttl, "ip", ip); err != nil {
+	// What Redis would take for another time is not sent: a time.Duration
+	// without its unit, the other unit, and a fraction of a second for an
+	// expiry, which Redis rejects, as it does when it comes as a number.
+	for _, arg := range []any{ttl, Milliseconds(ttl), Seconds(1500 * time.Millisecond), Duration{}} {
+		if err := conn.Exec(ctx, "EXPIRE", prefix+"ttl", arg); !errors.Is(err, ErrInvalidArgType) || conn.Err() != nil {
+			t.Fatalf("EXPIRE %v: expect ErrInvalidArgType, got %v, conn error %v", arg, err, conn.Err())
+		}
+	}
+	if err := conn.Exec(ctx, "EXPIRE", prefix+"ttl", 1.5); !errors.As(err, &re) {
+		t.Fatalf("expect a RedisError for 1.5 seconds, got %v", err)
+	}
+	// Nor is a duration sent for the time of day that Redis would take it
+	// for, which is long past, or in a map, where its option is anywhere.
+	for _, tc := range [][]any{
+		{"EXPIREAT", prefix + "ttl", Seconds(ttl)},
+		{"SET", prefix + "ttl", "v", "EXAT", Seconds(ttl)},
+		{"GETEX", prefix + "ttl", "PXAT", Milliseconds(ttl)},
+		{"MSETEX", 1, prefix + "ttl", "v", "PX", Seconds(ttl)},
+		{"SET", prefix + "ttl", "v", map[string]any{"EX": Milliseconds(ttl)}},
+		{"RESTORE", prefix + "ttl", Milliseconds(ttl), "dump", "REPLACE", "ABSTTL"},
+		{"RESTORE", prefix + "ttl", Milliseconds(ttl), "dump", "REPLACE", "IDLETIME", Milliseconds(ttl)},
+	} {
+		if err := conn.Exec(ctx, tc[0].(string), tc[1:]...); !errors.Is(err, ErrInvalidArgType) {
+			t.Fatalf("%v: expect ErrInvalidArgType, got %v", tc, err)
+		}
+	}
+	if ms, err := conn.Int64(ctx, "PTTL", prefix+"ttl"); err != nil || ms < ttl.Milliseconds()-5000 {
+		t.Fatalf("expect the expiry to be as it was, got %dms, %v", ms, err)
+	}
+	// RESTORE takes its ttl in milliseconds, and IDLETIME in seconds.
+	dump, err := conn.Bytes(ctx, "DUMP", prefix+"ttl")
+	if err != nil {
 		t.Fatal(err)
 	}
-	var gotTTL time.Duration
-	var gotIP net.IP
-	if err := conn.Scan(ctx, Cmd("HMGET", prefix+"host", "ttl", "ip"), &gotTTL, &gotIP); err != nil || gotTTL != ttl || !gotIP.Equal(ip) {
-		t.Fatal(gotTTL, gotIP, err)
+	if err := conn.Exec(ctx, "RESTORE", prefix+"ttl", Milliseconds(ttl), dump, "REPLACE", "IDLETIME", Seconds(90*time.Second)); err != nil {
+		t.Fatal(err)
 	}
-	if s, err := conn.String(ctx, "GET", prefix+"ok"); err != nil || s != "90000000000" {
-		t.Fatal(s, err)
+	if idle, err := conn.Int64(ctx, "OBJECT", "IDLETIME", prefix+"ttl"); err != nil || idle < 90 || idle > 95 {
+		t.Fatalf("expect 90s idle, got %ds, %v", idle, err)
 	}
+	if ms, err := conn.Int64(ctx, "PTTL", prefix+"ttl"); err != nil || ms > ttl.Milliseconds() || ms < ttl.Milliseconds()-5000 {
+		t.Fatalf("expect %v to live, got %dms, %v", ttl, ms, err)
+	}
+	// A float that is a whole number is sent as one, however large.
+	month := 30 * 24 * time.Hour
+	if err := conn.Exec(ctx, "EXPIRE", prefix+"ttl", month.Seconds()); err != nil {
+		t.Fatal(err)
+	}
+	if sec, err := conn.Int64(ctx, "TTL", prefix+"ttl"); err != nil || sec > 2592000 || sec < 2592000-5 {
+		t.Fatalf("expect a month to live, got %ds, %v", sec, err)
+	}
+	// The other time arguments this package checks are where it takes them
+	// to be, and in the unit it takes them to be in.
+	_ = conn.Exec(ctx, "DEL", prefix+"httl", prefix+"claim")
+	if err := conn.Exec(ctx, "HSET", prefix+"httl", "f", "v"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range [][]any{
+		{"HEXPIRE", prefix + "httl", Seconds(ttl), "FIELDS", 1, "f"},
+		{"HPEXPIRE", prefix + "httl", Milliseconds(ttl), "FIELDS", 1, "f"},
+		{"HSETEX", prefix + "httl", "EX", Seconds(ttl), "FIELDS", 1, "f", "v"},
+		{"HSETEX", prefix + "httl", "PX", Milliseconds(ttl), "FIELDS", 1, "f", "v"},
+		{"HGETEX", prefix + "httl", "EX", Seconds(ttl), "FIELDS", 1, "f"},
+		{"HGETEX", prefix + "httl", "PX", Milliseconds(ttl), "FIELDS", 1, "f"},
+		// Which may come after the fields.
+		{"HSETEX", prefix + "httl", "FIELDS", 1, "f", "v", "EX", Seconds(ttl)},
+		{"HGETEX", prefix + "httl", "FIELDS", 1, "f", "PX", Milliseconds(ttl)},
+	} {
+		if err := conn.Exec(ctx, "HPERSIST", prefix+"httl", "FIELDS", 1, "f"); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Exec(ctx, tc[0].(string), tc[1:]...); err != nil {
+			t.Fatalf("%v: %v", tc, err)
+		}
+		var left []int64
+		if err := conn.Scan(ctx, Cmd("HPTTL", prefix+"httl", "FIELDS", 1, "f"), &left); err != nil || len(left) != 1 ||
+			left[0] > ttl.Milliseconds() || left[0] < ttl.Milliseconds()-5000 {
+			t.Fatalf("%v: expect %v to live, got %vms, %v", tc, ttl, left, err)
+		}
+	}
+	if err := conn.Exec(ctx, "XGROUP", "CREATE", prefix+"claim", "g", "$", "MKSTREAM"); err != nil {
+		t.Fatal(err)
+	}
+	id, err := conn.String(ctx, "XADD", prefix+"claim", "*", "f", "v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Exec(ctx, "XREADGROUP", "GROUP", "g", "c1", "STREAMS", prefix+"claim", ">"); err != nil {
+		t.Fatal(err)
+	}
+	// Idle for less than an hour, the entry is not claimed.
+	if err := conn.WithReply(ctx, Cmd("XCLAIM", prefix+"claim", "g", "c2", Milliseconds(time.Hour), id), func(r *Reply) error {
+		if a, err := r.Array(); err != nil || len(a) != 0 {
+			t.Errorf("XCLAIM: expect nothing idle for an hour, got %d, %v", len(a), err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WithReply(ctx, Cmd("XAUTOCLAIM", prefix+"claim", "g", "c2", Milliseconds(time.Hour), "0"), func(r *Reply) error {
+		a, err := r.Array() // the cursor, the entries claimed, and those deleted
+		if err != nil || len(a) < 2 {
+			return fmt.Errorf("XAUTOCLAIM: got %d, %v", len(a), err)
+		}
+		if claimed, err := a[1].Array(); err != nil || len(claimed) != 0 {
+			t.Errorf("XAUTOCLAIM: expect nothing idle for an hour, got %d, %v", len(claimed), err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// IDLE is in milliseconds too: claimed as idle for an hour, the entry
+	// has been pending for more than half of one.
+	if err := conn.Exec(ctx, "XCLAIM", prefix+"claim", "g", "c2", Milliseconds(time.Hour), id, "IDLE", Seconds(time.Hour)); !errors.Is(err, ErrInvalidArgType) {
+		t.Fatalf("XCLAIM IDLE in seconds: got %v", err)
+	}
+	if ids, err := conn.Strings(ctx, "XCLAIM", prefix+"claim", "g", "c2", Milliseconds(0), id, "IDLE", Milliseconds(time.Hour), "JUSTID"); err != nil || len(ids) != 1 {
+		t.Fatalf("XCLAIM IDLE: got %v, %v", ids, err)
+	}
+	for idle, want := range map[time.Duration]int{30 * time.Minute: 1, 2 * time.Hour: 0} {
+		if err := conn.WithReply(ctx, Cmd("XPENDING", prefix+"claim", "g", "IDLE", Milliseconds(idle), "-", "+", 10), func(r *Reply) error {
+			if a, err := r.Array(); err != nil || len(a) != want {
+				t.Errorf("XPENDING IDLE %v: expect %d pending, got %d, %v", idle, want, len(a), err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = conn.Exec(ctx, "DEL", prefix+"httl", prefix+"claim")
 
+	// ZADD takes a score before its member, which is not how a map goes.
+	if err := conn.Exec(ctx, "ZADD", prefix+"zset", map[string]float64{"10": 20}); !errors.Is(err, ErrInvalidArgType) {
+		t.Fatalf("ZADD of a map: got %v", err)
+	}
 	// Pairs in the order of the reply.
 	if err := conn.Exec(ctx, "ZADD", prefix+"zset", 2.0, "b", 1.0, "a"); err != nil {
 		t.Fatal(err)
@@ -135,7 +296,7 @@ func TestRedis(t *testing.T) {
 	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	start := time.Now()
-	if _, err := short.Strings(dctx, "BLPOP", prefix+"queue", "0.3"); err != ErrNil || time.Since(start) < 200*time.Millisecond {
+	if _, err := short.Strings(dctx, "BLPOP", prefix+"queue", Seconds(300*time.Millisecond)); err != ErrNil || time.Since(start) < 200*time.Millisecond {
 		t.Fatalf("BLPOP: got %v after %v", err, time.Since(start))
 	}
 	// Redis answers up to a tick late, 100ms by default: in step with the
@@ -163,7 +324,7 @@ func TestRedis(t *testing.T) {
 		t.Fatalf("Tx after RESET: got %v", err)
 	}
 	start = time.Now()
-	if err := short.Exec(ctx, "XREAD", "BLOCK", 300, "STREAMS", prefix+"stream", "$"); err != nil || time.Since(start) < 200*time.Millisecond {
+	if err := short.Exec(ctx, "XREAD", "BLOCK", Milliseconds(300*time.Millisecond), "STREAMS", prefix+"stream", "$"); err != nil || time.Since(start) < 200*time.Millisecond {
 		t.Fatalf("XREAD: got %v after %v", err, time.Since(start))
 	}
 	if err := short.Exec(ctx, "PING"); err != nil {
@@ -217,7 +378,7 @@ func TestRedis(t *testing.T) {
 		t.Fatalf("a Subscription takes no pooled conn, got %+v", st)
 	}
 
-	_ = conn.Exec(ctx, "DEL", prefix+"ok", prefix+"num", prefix+"hash", prefix+"scan1", prefix+"scan2", prefix+"zset", prefix+"host")
+	_ = conn.Exec(ctx, "DEL", prefix+"ok", prefix+"num", prefix+"hash", prefix+"scan1", prefix+"scan2", prefix+"zset", prefix+"ttl")
 }
 
 type FakeConn struct {
@@ -1123,9 +1284,12 @@ func TestBlockingCommandReadDeadline(t *testing.T) {
 		// Too long to add up is forever.
 		{"BLPOP", []any{"q", maxBlock / int64(time.Second)}, brt + maxBlock/time.Second*time.Second},
 		{"BLPOP", []any{"q", maxBlock/int64(time.Second) + 1}, forever},
-		// A time.Duration counts as the nanoseconds that are sent.
-		{"BLPOP", []any{"q", time.Second}, forever},
-		{"WAIT", []any{1, time.Duration(250)}, brt + 250*time.Millisecond},
+		// A duration counts as the number that is sent for it.
+		{"BLPOP", []any{"q", Seconds(5 * time.Second)}, brt + 5*time.Second},
+		{"BLPOP", []any{"q", Seconds(1500 * time.Millisecond)}, brt + 1500*time.Millisecond},
+		{"BLMPOP", []any{[]any{Seconds(3 * time.Second), 1}, "q", "LEFT"}, brt + 3*time.Second},
+		{"XREAD", []any{"BLOCK", Milliseconds(250 * time.Millisecond), "STREAMS", "s", "$"}, brt + 250*time.Millisecond},
+		{"WAIT", []any{1, Milliseconds(2 * time.Second)}, brt + 2*time.Second},
 		// What is no timeout does not block.
 		{"XREAD", []any{"STREAMS", "a", "BLOCK", 0, 1}, rt},
 		{"XREAD", []any{"STREAMS", "BLOCK", "0"}, rt},
@@ -1327,12 +1491,16 @@ func TestBlockingCommandReadDeadline(t *testing.T) {
 	check(t, start, forever)
 
 	// Looking for the timeout costs no allocation.
-	timeout, block := time.Now().Second()+1000, time.Duration(time.Now().Second()+1000)
+	count := time.Now().Second() + 1000
+	timeout, block := Seconds(time.Duration(count)*time.Second), Milliseconds(time.Duration(count)*time.Millisecond)
 	allocs := testing.AllocsPerRun(100, func() {
+		if err := c.Exec(ctx, "BLPOP", "q1", "q2", count); err != nil {
+			t.Fatal(err)
+		}
 		if err := c.Exec(ctx, "BLPOP", "q1", "q2", timeout); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Exec(ctx, "XREADGROUP", "GROUP", "g", "c", "COUNT", timeout, "BLOCK", block, "STREAMS", "s", ">"); err != nil {
+		if err := c.Exec(ctx, "XREADGROUP", "GROUP", "g", "c", "COUNT", count, "BLOCK", block, "STREAMS", "s", ">"); err != nil {
 			t.Fatal(err)
 		}
 	})

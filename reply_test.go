@@ -601,96 +601,10 @@ func TestScanPairs(t *testing.T) {
 	}
 }
 
-func TestScanDurationAndIP(t *testing.T) {
-	ctx := context.Background()
-	ip := net.ParseIP("192.0.2.1")
-	hmget := "*2\r\n" + tstr("90000000000") + tstr(string(ip))
-	c := newTestConn(hmget+":-1500\r\n"+tstr("\n\x00\x00\x01")+"*2\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n"+
-		tstr("1m30s")+"*1\r\n*0\r\n*1\r\n*0\r\n"+hmget+strings.Repeat(":7\r\n", 101), 0)
-
-	// As they are sent: from nanoseconds, in a bulk string or an integer,
-	// and from the bytes, into the capacity there is.
-	var (
-		d   time.Duration
-		got = make(net.IP, 0, net.IPv6len)
-	)
-	buf := got[:1]
-	if err := c.Scan(ctx, Cmd("HMGET", "host", "ttl", "ip"), &d, &got); err != nil || d != 90*time.Second || !got.Equal(ip) || &buf[0] != &got[0] {
-		t.Fatalf("got %v, %v, %v", d, got, err)
-	}
-	if err := c.Scan(ctx, Cmd("TTL", "k"), &d); err != nil || d != -1500 {
-		t.Fatalf("got %v, %v", d, err)
-	}
-	if err := c.Scan(ctx, Cmd("GET", "ip"), &got); err != nil || !got.Equal(net.IP{10, 0, 0, 1}) {
-		t.Fatalf("got %v, %v", got, err)
-	}
-
-	// A nil element leaves the zero value, and a nil reply is ErrNil.
-	if err := c.Scan(ctx, Cmd("HMGET", "host", "ttl", "ip"), &d, &got); err != nil || d != 0 || got != nil {
-		t.Fatalf("got %v, %v, %v", d, got, err)
-	}
-	if err := c.Scan(ctx, Cmd("GET", "k"), &d); err != ErrNil {
-		t.Fatalf("expect ErrNil, got %v", err)
-	}
-	if err := c.Scan(ctx, Cmd("GET", "k"), &got); err != ErrNil {
-		t.Fatalf("expect ErrNil, got %v", err)
-	}
-
-	// What is not nanoseconds does not parse, and an array is neither.
-	var numErr *strconv.NumError
-	err := c.Scan(ctx, Cmd("GET", "k"), &d)
-	if !errors.As(err, &numErr) || numErr.Num != "1m30s" || !strings.Contains(err.Error(), "dest[0] (*time.Duration): ") {
-		t.Fatalf("expect the *strconv.NumError of dest[0], got %v", err)
-	}
-	if err := c.Scan(ctx, Cmd("LRANGE", "k", 0, -1), &d); !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), "dest[0] (*time.Duration): got an array") {
-		t.Fatalf("got %v", err)
-	}
-	if err := c.Scan(ctx, Cmd("LRANGE", "k", 0, -1), &got); !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), "dest[0] (*net.IP): got an array") {
-		t.Fatalf("got %v", err)
-	}
-
-	// Nil pointers, and what Scan does not read into.
-	var ttl testTTL
-	for _, tc := range []struct {
-		dest any
-		want string
-	}{
-		{(*time.Duration)(nil), "dest[0] (*time.Duration): nil pointer"},
-		{(*net.IP)(nil), "dest[1] (*net.IP): nil pointer"},
-		{&ttl, "dest[0] (*redisgo.testTTL): unsupported type"},
-		{&[]time.Duration{}, "dest[0] (*[]time.Duration): unsupported type"},
-		{&Optional[net.IP]{}, "dest[0] (*redisgo.Optional[net.IP]): unsupported type"},
-	} {
-		dest := []any{tc.dest}
-		if strings.HasPrefix(tc.want, "dest[1]") {
-			dest = []any{&d, tc.dest}
-		}
-		var r Reply
-		r.t, r.array = ReplyArray, []Reply{{t: ReplyInteger, i: 1}, {t: ReplyBulkString, b: []byte("ip")}}
-		if err := r.ScanElements(dest...); !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("got %v, want %q", err, tc.want)
-		}
-	}
-
-	// A time.Duration costs no allocation, and neither does a net.IP that fits.
-	if err := c.Scan(ctx, Cmd("HMGET", "host", "ttl", "ip"), &d, &got); err != nil {
-		t.Fatal(err)
-	}
-	cmd := Cmd("TTL", "k")
-	allocs := testing.AllocsPerRun(100, func() {
-		if err := c.Scan(ctx, cmd, &d); err != nil || d != 7 {
-			t.Fatal(d, err)
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("expect 0 allocs, got %v", allocs)
-	}
-}
-
 func TestScanErrorDetail(t *testing.T) {
 	ctx := context.Background()
 	hmget := "*3\r\n" + tstr("alice") + tstr("abc") + "*0\r\n"
-	c := newTestConn(strings.Repeat(hmget, 8)+tstr("bulk")+tstr("bulk")+tstr("bulk")+"*0\r\n+PONG\r\n"+
+	c := newTestConn(strings.Repeat(hmget, 14)+tstr("bulk")+tstr("bulk")+tstr("bulk")+"*0\r\n+PONG\r\n"+
 		"*2\r\n-ERR boom\r\n:1\r\n$-1\r\n", 0)
 
 	var (
@@ -700,6 +614,11 @@ func TestScanErrorDetail(t *testing.T) {
 		nilInt   *int64
 		list     []string
 		optional Optional[int]
+		ttl      time.Duration
+		ip       net.IP
+		at       time.Time
+		ttls     []time.Duration
+		maybe    Optional[time.Duration]
 	)
 	for _, tc := range []struct {
 		dest []any
@@ -709,6 +628,13 @@ func TestScanErrorDetail(t *testing.T) {
 		{[]any{&name, &age, &list, &age}, ErrTypeMismatch, "4 destinations for an array of length 3"},
 		{[]any{&name, nil, &age}, ErrTypeMismatch, "dest[2] (*int64): got an array"},
 		{[]any{&name, &small}, ErrInvalidArgType, "dest[1] (*int32): unsupported type"},
+		// What a number or a string stands for is the caller's to tell.
+		{[]any{&name, &ttl}, ErrInvalidArgType, "dest[1] (*time.Duration): no unit: scan into int64 and convert"},
+		{[]any{&ip}, ErrInvalidArgType, "dest[0] (*net.IP): text or bytes: scan into string or []byte and convert"},
+		{[]any{&at}, ErrInvalidArgType, "dest[0] (*time.Time): a Unix time or text: scan into int64 or string and convert"},
+		{[]any{nil, nil, &ttls}, ErrInvalidArgType, "dest[2] (*[]time.Duration): no unit: scan into []int64 and convert"},
+		{[]any{&maybe}, ErrInvalidArgType, "dest[0] (*redisgo.Optional[time.Duration]): no unit: scan into Optional[int64] and convert"},
+		{[]any{ttl}, ErrInvalidArgType, "dest[0] (time.Duration): not a pointer"},
 		{[]any{&name, age}, ErrInvalidArgType, "dest[1] (int64): not a pointer"},
 		{[]any{&name, nilInt}, ErrInvalidArgType, "dest[1] (*int64): nil pointer"},
 		{[]any{&list}, ErrTypeMismatch, "dest[0] (*[]string): got an array"},

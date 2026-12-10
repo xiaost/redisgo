@@ -8,7 +8,6 @@ import (
 	"math"
 	"net"
 	"os"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -427,9 +426,14 @@ func (c *Conn) send(cmd string, args []any, mode uint8) error {
 		return ErrPending
 	}
 	do := mode != sendAny
-	n, size, err := argsInfo(args)
+	n, size, flags, err := argsInfo(args)
 	if err != nil {
 		return err
+	}
+	if flags != 0 {
+		if err := checkArgs(cmd, args, flags); err != nil {
+			return err
+		}
 	}
 	if do && c.state&statePush != 0 {
 		return ErrPushMode
@@ -1685,9 +1689,9 @@ func (c *Conn) track4(cmd string, n int, args []any, do bool) error {
 		switch cmd[1] | 0x20 { // BITCOUNT and the like stop here
 		case 'l', 'r', 'z':
 			if isAny(cmd, "BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH", "BZPOPMIN", "BZPOPMAX") {
-				c.blocks(args, n-1, time.Second)
+				return c.blocks(cmd, args, n-1, &timeoutSeconds)
 			} else if isAny(cmd, "BLMPOP", "BZMPOP") {
-				c.blocks(args, 0, time.Second)
+				return c.blocks(cmd, args, 0, &timeoutSeconds)
 			}
 		}
 	case 'c':
@@ -1744,13 +1748,235 @@ func (c *Conn) track4(cmd string, n int, args []any, do bool) error {
 			c.state |= stateWatch
 			c.keep(stateWatch)
 		} else if is(cmd, "WAIT") {
-			c.blocks(args, 1, time.Millisecond)
+			return c.blocks(cmd, args, 1, &timeoutMillis)
 		} else if is(cmd, "WAITAOF") {
-			c.blocks(args, 2, time.Millisecond)
+			return c.blocks(cmd, args, 2, &timeoutMillis)
 		}
 	case 'x':
 		if isAny(cmd, "XREAD", "XREADGROUP") {
-			c.xblocks(args)
+			return c.xblocks(cmd, args)
+		}
+	}
+	return nil
+}
+
+// How a command reads a time argument.
+const (
+	inSeconds   uint8 = iota + 1 // an expiry, in whole seconds
+	inMillis                     // milliseconds
+	inTimeout                    // how long to block, in seconds, which may have a fraction
+	inBlock                      // how long to block, in milliseconds
+	atUnix                       // a Unix time in seconds, which a Duration is not
+	atUnixMilli                  // or in milliseconds
+	noTime                       // the value of an option, which is no option itself
+	absolute                     // an option without a value, with which the argument is a Unix time
+)
+
+// timeArg is an argument of a command, or the value of its option name, and
+// how the command reads it.
+type timeArg struct {
+	name string // in an error too, where the command alone does not tell
+	as   uint8
+	alt  string // for inSeconds, what takes the same time in milliseconds
+}
+
+var (
+	// The options of the commands that set a value and its expiry.
+	expiryOpts = []timeArg{
+		{"EX", inSeconds, "PX"}, {"PX", inMillis, ""}, {"EXAT", atUnix, ""}, {"PXAT", atUnixMilli, ""},
+		{"IFEQ", noTime, ""}, {"IFNE", noTime, ""}, {"IFDEQ", noTime, ""}, {"IFDNE", noTime, ""},
+	}
+	// Those of the commands that claim or list pending stream entries.
+	claimOpts = []timeArg{
+		{"IDLE", inMillis, ""}, {"TIME", atUnixMilli, ""}, {"RETRYCOUNT", noTime, ""}, {"LASTID", noTime, ""},
+	}
+	idleOpts = claimOpts[:1]
+	// Those of RESTORE, whose ttl is a Unix time with ABSTTL.
+	restoreOpts = []timeArg{{"IDLETIME", inSeconds, ""}, {"FREQ", noTime, ""}, {"ABSTTL", absolute, ""}}
+	absTTL      = timeArg{"ttl with ABSTTL", atUnixMilli, ""}
+
+	// The time of the blocking commands.
+	timeoutSeconds = timeArg{"timeout", inTimeout, ""}
+	timeoutMillis  = timeArg{"timeout", inBlock, ""}
+	blockOpt       = timeArg{"BLOCK", inBlock, ""}
+	claimOpt       = timeArg{"CLAIM", inMillis, ""}
+)
+
+// unitCmds are the commands, other than the blocking ones, of which this
+// package knows where they take a time and how: as arg, their argument at,
+// and after opts, which are among the arguments from from on.
+var unitCmds = [...]struct {
+	name   string
+	at     int
+	arg    timeArg
+	from   int // -1 for after the keys and values of MSETEX
+	opts   []timeArg
+	fields int // arguments that FIELDS and their number announce for each: 1, or 2 with values
+}{
+	{name: "SET", from: 2, opts: expiryOpts},
+	{name: "GETEX", from: 1, opts: expiryOpts},
+	{name: "HSETEX", from: 1, opts: expiryOpts, fields: 2},
+	{name: "HGETEX", from: 1, opts: expiryOpts, fields: 1},
+	{name: "MSETEX", from: -1, opts: expiryOpts},
+	{name: "EXPIRE", at: 1, arg: timeArg{as: inSeconds, alt: "PEXPIRE"}},
+	{name: "SETEX", at: 1, arg: timeArg{as: inSeconds, alt: "PSETEX"}},
+	{name: "HEXPIRE", at: 1, arg: timeArg{as: inSeconds, alt: "HPEXPIRE"}},
+	{name: "PEXPIRE", at: 1, arg: timeArg{as: inMillis}},
+	{name: "PSETEX", at: 1, arg: timeArg{as: inMillis}},
+	{name: "HPEXPIRE", at: 1, arg: timeArg{as: inMillis}},
+	{name: "EXPIREAT", at: 1, arg: timeArg{as: atUnix}},
+	{name: "HEXPIREAT", at: 1, arg: timeArg{as: atUnix}},
+	{name: "PEXPIREAT", at: 1, arg: timeArg{as: atUnixMilli}},
+	{name: "HPEXPIREAT", at: 1, arg: timeArg{as: atUnixMilli}},
+	{name: "RESTORE", at: 1, arg: timeArg{name: "ttl", as: inMillis}, from: 3, opts: restoreOpts},
+	{name: "XCLAIM", at: 3, arg: timeArg{name: "min-idle-time", as: inMillis}, from: 4, opts: claimOpts},
+	{name: "XAUTOCLAIM", at: 3, arg: timeArg{name: "min-idle-time", as: inMillis}},
+	{name: "XPENDING", from: 2, opts: idleOpts},
+}
+
+// Flags of argsInfo for what send has to look at with the command.
+const (
+	hasDuration uint8 = 1 << iota
+	hasMap
+)
+
+// checkArgs returns an error for the arguments that Redis would take for
+// other than they say, as far as this package knows cmd: a Duration, by
+// units, and the map of a command that takes each value before its key.
+func checkArgs(cmd string, args []any, flags uint8) error {
+	if flags&hasMap != 0 && is(cmd, "ZADD") {
+		return invalidArg("ZADD takes each score before its member, and a map sends its key first: " +
+			"pass scores and members in a []any")
+	}
+	if flags&hasDuration != 0 {
+		return units(cmd, args)
+	}
+	return nil
+}
+
+// units checks the Durations that cmd takes as an expiry or an idle time,
+// if it is one of unitCmds: each says its unit, and where Redis reads the
+// other one, whole seconds, or a Unix time, it is refused instead of taken
+// for another time. A number or a string is sent as it is, and so is a
+// Duration anywhere else. The time of a blocking command is for blocks.
+func units(cmd string, args []any) error {
+	for i := range unitCmds {
+		u := &unitCmds[i]
+		if !is(cmd, u.name) {
+			continue
+		}
+		arg, from := &u.arg, u.from
+		if from < 0 { // MSETEX numkeys key value [key value ...]
+			if from = argCount(args, 0, 2); from < 0 {
+				return nil
+			}
+		}
+	options:
+		for i := from; u.opts != nil; i++ {
+			opt, _, ok := nthArgAt(args, i, 0)
+			if !ok {
+				break
+			}
+			if u.fields != 0 && is(opt.s, "FIELDS") {
+				// The names of the fields, and their values, are no options.
+				skip := argCount(args, i+1, u.fields)
+				if skip < 0 {
+					break
+				}
+				i += skip
+				continue
+			}
+			for j := range u.opts {
+				o := &u.opts[j]
+				if !is(opt.s, o.name) {
+					continue
+				}
+				if o.as == absolute {
+					arg = &absTTL
+					continue options
+				}
+				i++
+				v, _, _ := nthArgAt(args, i, 0)
+				if err := v.inUnit(cmd, o); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		if arg.as != 0 {
+			v, _, _ := nthArgAt(args, u.at, 0)
+			return v.inUnit(cmd, arg)
+		}
+		return nil
+	}
+	return nil
+}
+
+// argCount returns how many arguments the count at index i announces with
+// each of them taking per, the count included, or -1 if it is no count.
+func argCount(args []any, i, per int) int {
+	v, _, _ := nthArgAt(args, i, 0)
+	n, ok := v.int64()
+	if !ok || n < 0 || n > math.MaxInt32/4 {
+		return -1
+	}
+	return 1 + per*int(n)
+}
+
+// int64 returns the integer that v is sent as, if it is sent as one.
+func (v basicArg) int64() (int64, bool) {
+	switch v.kind {
+	case argInt, argBool:
+		return int64(v.n), true
+	case argUint:
+		return int64(v.n), v.n <= math.MaxInt64
+	case argString:
+		n, err := strconv.ParseInt(v.s, 10, 64)
+		return n, err == nil
+	case argFloat:
+		f := math.Float64frombits(v.n)
+		return int64(f), f == math.Trunc(f) && math.Abs(f) < 1<<63
+	case argSeconds:
+		return int64(v.n) / int64(time.Second), int64(v.n)%int64(time.Second) == 0
+	case argMillis:
+		return int64(v.n) / int64(time.Millisecond), true
+	}
+	return 0, false
+}
+
+// inUnit returns an error if v is a Duration that cmd would take for another
+// time than it says, reading it as a says.
+func (v basicArg) inUnit(cmd string, a *timeArg) error {
+	if v.kind != argSeconds && v.kind != argMillis {
+		return nil
+	}
+	d := time.Duration(v.n)
+	switch a.as {
+	case atUnix:
+		return unitError(cmd, a.name, "takes a Unix time, not a duration: pass t.Unix()")
+	case atUnixMilli:
+		return unitError(cmd, a.name, "takes a Unix time, not a duration: pass t.UnixMilli()")
+	case inTimeout, inBlock:
+		if d == 0 {
+			return unitError(cmd, a.name, "of 0 blocks forever: pass the number 0 to say so")
+		}
+	case inSeconds:
+		if d%time.Second != 0 {
+			use := "round d"
+			if a.alt != "" {
+				use = "use " + a.alt + " with Milliseconds(d), or round d"
+			}
+			return unitError(cmd, a.name, "takes whole seconds, which "+d.String()+" is not: "+use)
+		}
+	}
+	switch a.as {
+	case inSeconds, inTimeout:
+		if v.kind == argMillis {
+			return unitError(cmd, a.name, "takes seconds: pass Seconds(d)")
+		}
+	case inMillis, inBlock:
+		if v.kind == argSeconds {
+			return unitError(cmd, a.name, "takes milliseconds: pass Milliseconds(d)")
 		}
 	}
 	return nil
@@ -1766,36 +1992,45 @@ const maxBlock = 1 << 55 // over a year
 const blockSlack = time.Second
 
 // blocks makes the read timeout of c allow for a command that blocks for as
-// long as its i-th argument says, in unit: the replies up to its own get that
-// much longer and blockSlack, or no read timeout if it is zero, which blocks
-// forever. A context deadline bounds them as ever.
+// long as its i-th argument says, read as a says: the replies up to its own
+// get that much longer and blockSlack, or no read timeout if it is the number
+// zero, which blocks forever. A context deadline bounds them as ever.
 //
 // In a Tx it does nothing: the Tx sent MULTI itself, so the command is queued
 // unless Redis rejected that MULTI, which fails the Tx anyway. A MULTI sent
 // by hand tells less, so a command after it extends the timeout like any.
-func (c *Conn) blocks(args []any, i int, unit time.Duration) {
-	if c.inTx() {
-		return // queued until EXEC, which does not block
-	}
+func (c *Conn) blocks(cmd string, args []any, i int, a *timeArg) error {
 	v, _, ok := nthArgAt(args, i, 0)
 	if !ok {
-		return
+		return nil
+	}
+	if err := v.inUnit(cmd, a); err != nil {
+		return err
+	}
+	if c.inTx() {
+		return nil // queued until EXEC, which does not block
+	}
+	unit := time.Second
+	if a.as == inBlock {
+		unit = time.Millisecond
 	}
 	var f float64
 	switch v.kind {
-	case reflect.String:
+	case argString:
 		var err error
 		if f, err = strconv.ParseFloat(v.s, 64); err != nil {
-			return
+			return nil
 		}
-	case reflect.Int64:
+	case argInt:
 		f = float64(int64(v.n))
-	case reflect.Uint64, reflect.Bool:
+	case argUint, argBool:
 		f = float64(v.n)
-	case reflect.Float32, reflect.Float64:
+	case argFloat:
 		f = math.Float64frombits(v.n)
+	case argSeconds, argMillis: // in unit, as checked
+		f = float64(int64(v.n)) / float64(unit)
 	default:
-		return
+		return nil
 	}
 	if f *= float64(unit); unit == time.Second {
 		f = math.Ceil(f/1e6) * 1e6 // to the millisecond, as Redis does
@@ -1804,27 +2039,34 @@ func (c *Conn) blocks(args []any, i int, unit time.Duration) {
 	case f == 0 || f > maxBlock:
 		c.br.block = -1
 	case !(f > 0):
-		return // Redis rejects what is not a timeout, and then nothing blocks
+		return nil // Redis rejects what is not a timeout, and then nothing blocks
 	case c.br.block >= 0:
 		c.br.block = max(c.br.block, time.Duration(f)+blockSlack)
 	}
 	c.blockIn, c.blocked = c.pd+1, true // send counts the command next
+	return nil
 }
 
 // xblocks is blocks for the BLOCK option of XREAD and XREADGROUP, which
 // comes before STREAMS among the other options, in any order. The last one
-// counts.
-func (c *Conn) xblocks(args []any) {
+// counts. CLAIM takes an idle time.
+func (c *Conn) xblocks(cmd string, args []any) error {
 	block := -1
 	for i := 0; ; i++ {
 		opt, _, ok := nthArgAt(args, i, 0)
-		if !ok || opt.kind != reflect.String || is(opt.s, "STREAMS") {
+		if !ok || opt.kind != argString || is(opt.s, "STREAMS") {
 			break
 		}
 		switch {
 		case is(opt.s, "BLOCK"):
 			i++
 			block = i
+		case is(opt.s, "CLAIM"):
+			i++
+			v, _, _ := nthArgAt(args, i, 0)
+			if err := v.inUnit(cmd, &claimOpt); err != nil {
+				return err
+			}
 		case is(opt.s, "GROUP"):
 			i += 2 // group and consumer
 		case is(opt.s, "NOACK"):
@@ -1832,7 +2074,7 @@ func (c *Conn) xblocks(args []any) {
 			i++ // COUNT and the like take a value
 		}
 	}
-	c.blocks(args, block, time.Millisecond)
+	return c.blocks(cmd, args, block, &blockOpt)
 }
 
 func (c *Conn) push(do bool) error {
@@ -1863,13 +2105,12 @@ func (c *Conn) client(n int, args []any) error {
 // nthArg returns the i-th bulk string args expand to, if it is a string or []byte.
 func nthArg(args []any, i int) (string, bool) {
 	v, _, ok := nthArgAt(args, i, 0)
-	return v.s, ok && v.kind == reflect.String
+	return v.s, ok && v.kind == argString
 }
 
 // nthArgAt returns the i-th bulk string args expand to, counted from 0. If
 // there is none, it returns how many more bulk strings come before it, or -1
-// if it is one with no value to return: a time.Time, or a map entry, which
-// has no order.
+// if it is a map entry, which has no order.
 func nthArgAt(args []any, i, depth int) (basicArg, int, bool) {
 	if i < 0 {
 		return basicArg{}, -1, false
@@ -2010,10 +2251,75 @@ func nthArgAt(args []any, i, depth int) (basicArg, int, bool) {
 	return basicArg{}, i, false
 }
 
-func strArg(s string) basicArg    { return basicArg{kind: reflect.String, s: s} }
-func intArg(n int64) basicArg     { return basicArg{kind: reflect.Int64, n: uint64(n)} }
-func uintArg(n uint64) basicArg   { return basicArg{kind: reflect.Uint64, n: n} }
-func floatArg(f float64) basicArg { return basicArg{kind: reflect.Float64, n: math.Float64bits(f)} }
+// basicArg is a scalar argument as nthArgAt returns it, for the code that
+// reads what a command was given.
+type basicArg struct {
+	kind argKind
+	s    string // of an argString
+	n    uint64 // the integer, the bits of the float, 1 for true, or the nanoseconds
+}
+
+type argKind uint8
+
+const (
+	argString argKind = iota + 1 // also bytes
+	argBool
+	argInt
+	argUint
+	argFloat
+	argSeconds // a Duration of Seconds
+	argMillis  // a Duration of Milliseconds
+)
+
+func strArg(s string) basicArg    { return basicArg{kind: argString, s: s} }
+func intArg(n int64) basicArg     { return basicArg{kind: argInt, n: uint64(n)} }
+func uintArg(n uint64) basicArg   { return basicArg{kind: argUint, n: n} }
+func floatArg(f float64) basicArg { return basicArg{kind: argFloat, n: math.Float64bits(f)} }
+
+// basicOf returns the scalar a as a basicArg.
+func basicOf(a any) (basicArg, bool) {
+	switch v := a.(type) {
+	case string:
+		return strArg(v), true
+	case []byte:
+		return strArg(ss(v)), true
+	case bool:
+		if v {
+			return basicArg{kind: argBool, n: 1}, true
+		}
+		return basicArg{kind: argBool}, true
+	case int:
+		return intArg(int64(v)), true
+	case int8:
+		return intArg(int64(v)), true
+	case int16:
+		return intArg(int64(v)), true
+	case int32:
+		return intArg(int64(v)), true
+	case int64:
+		return intArg(v), true
+	case uint:
+		return uintArg(uint64(v)), true
+	case uint8:
+		return uintArg(uint64(v)), true
+	case uint16:
+		return uintArg(uint64(v)), true
+	case uint32:
+		return uintArg(uint64(v)), true
+	case uint64:
+		return uintArg(v), true
+	case float32:
+		return floatArg(float64(v)), true
+	case float64:
+		return floatArg(v), true
+	case Duration:
+		if v.unit == unitMillis {
+			return basicArg{kind: argMillis, n: uint64(v.d)}, true
+		}
+		return basicArg{kind: argSeconds, n: uint64(v.d)}, true
+	}
+	return basicArg{}, false
+}
 
 func (c *Conn) endMulti(n int) {
 	if n == 0 && c.state&stateMulti != 0 {

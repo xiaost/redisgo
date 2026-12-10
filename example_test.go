@@ -40,6 +40,25 @@ func Example() {
 	}
 }
 
+// A time.Duration is sent in the unit that the command takes, which the
+// caller names: seconds for EX and for the timeout of BLPOP, milliseconds for
+// PEXPIRE.
+func ExampleSeconds() {
+	ttl, timeout := 90*time.Second, 1500*time.Millisecond
+
+	if err := client.Exec(ctx, "SET", "session:1", "token", "EX", redisgo.Seconds(ttl)); err != nil {
+		log.Fatal(err) // sent EX 90
+	}
+	if err := client.Exec(ctx, "PEXPIRE", "session:1", redisgo.Milliseconds(ttl)); err != nil {
+		log.Fatal(err) // sent 90000
+	}
+	kv, err := client.Strings(ctx, "BLPOP", "queue", redisgo.Seconds(timeout)) // sent 1.5
+	if errors.Is(err, redisgo.ErrNil) {
+		return // nothing was pushed in time
+	}
+	fmt.Println(kv, err)
+}
+
 // A hot path that reads many values can reuse one buffer instead of allocating
 // a string per call.
 func ExampleClient_AppendBytes() {

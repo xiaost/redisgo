@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -36,7 +38,7 @@ func tcmd(aa ...string) string {
 
 func encode(t *testing.T, cmd string, args ...any) string {
 	t.Helper()
-	n, size, err := argsInfo(args)
+	n, size, _, err := argsInfo(args)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,25 +52,7 @@ func encode(t *testing.T, cmd string, args ...any) string {
 	return string(b)
 }
 
-func TestCommandTimeZeroAlloc(t *testing.T) {
-	ctx := context.Background()
-	ts := time.Date(2026, 11, 29, 2, 30, 0, 123456789, time.UTC)
-	c, err := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	allocs := testing.AllocsPerRun(100, func() {
-		if err := c.Exec(ctx, "SET", "ts", ts); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("time.Time arg expect 0 allocs, got %v", allocs)
-	}
-}
-
 func TestCommand(t *testing.T) {
-	ts := time.Date(2026, 11, 29, 2, 30, 0, 0, time.UTC)
 	cases := []struct {
 		cmd  string
 		args []any
@@ -102,7 +86,14 @@ func TestCommand(t *testing.T) {
 		{"CMD", []any{map[string]float64{"f1": 2.5}}, tcmd(tstr("CMD"), tstr("f1"), tstr("2.5"))},
 		{"CMD", []any{map[string]any{"f1": true}}, tcmd(tstr("CMD"), tstr("f1"), tstr("1"))},
 		{"CMD", []any{map[string]string{}}, tcmd(tstr("CMD"))},
-		{"SET", []any{"ts", ts}, tcmd(tstr("SET"), tstr("ts"), tstr("2026-11-29T02:30:00Z"))},
+		// A float is sent in decimals, which a command that takes an integer
+		// accepts, and with an exponent only where the zeros would not end.
+		{"CMD", []any{2592000.0, 1e6, float32(1e6), 123456789.5, -0.5, 0.0},
+			tcmd(tstr("CMD"), tstr("2592000"), tstr("1000000"), tstr("1000000"), tstr("123456789.5"), tstr("-0.5"), tstr("0"))},
+		{"CMD", []any{1e20, 1e21, 1e-6, 1e-7, float32(1e21), float32(1e-7)},
+			tcmd(tstr("CMD"), tstr("100000000000000000000"), tstr("1e+21"), tstr("0.000001"), tstr("1e-07"), tstr("1e+21"), tstr("1e-07"))},
+		{"CMD", []any{-0.0000012345678901234567, math.Inf(1), math.Inf(-1), []float64{1e6}, map[string]float64{"f": 1e6}, map[string]any{"f": 1e6}},
+			tcmd(tstr("CMD"), tstr("-0.0000012345678901234567"), tstr("+Inf"), tstr("-Inf"), tstr("1000000"), tstr("f"), tstr("1000000"), tstr("f"), tstr("1000000"))},
 	}
 	for _, c := range cases {
 		if got := encode(t, c.cmd, c.args...); got != c.want {
@@ -149,7 +140,7 @@ func TestCommandInvalidArg(t *testing.T) {
 		cyc,
 		deep,
 	} {
-		_, _, err := argsInfo([]any{"k", a})
+		_, _, _, err := argsInfo([]any{"k", a})
 		if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), "args[1] (") {
 			t.Errorf("%T: expect ErrInvalidArgType naming args[1], got %v", a, err)
 		}
@@ -253,7 +244,7 @@ func TestWriteCommandMatchesAppendCommand(t *testing.T) {
 	}
 	for _, bufSize := range []int{16, 256, 2048, maxCmdBuf} {
 		for _, tc := range cases {
-			n, size, err := argsInfo(tc.args)
+			n, size, _, err := argsInfo(tc.args)
 			if err != nil {
 				t.Fatalf("%s: %v", tc.name, err)
 			}
@@ -402,7 +393,7 @@ func TestSendLargeCommandWriteCalls(t *testing.T) {
 		if err := c.Flush(ctx); err != nil {
 			t.Fatalf("%s: Flush: %v", tc.name, err)
 		}
-		n, _, err := argsInfo(tc.args)
+		n, _, _, err := argsInfo(tc.args)
 		if err != nil {
 			t.Fatalf("%s: argsInfo: %v", tc.name, err)
 		}
@@ -427,7 +418,7 @@ func BenchmarkCommand(b *testing.B) {
 		a1 := "key"
 		a2 := 1
 		args := []any{a1, a2}
-		n, _, _ := argsInfo(args)
+		n, _, _, _ := argsInfo(args)
 		buf = appendCommand(buf[:0], cmd, n, args)
 	}
 }
@@ -439,49 +430,77 @@ type (
 	testTTL    time.Duration
 	testOctet  uint8
 	testOctets []testOctet
+	testOctet4 [4]byte
+	testPoint  struct{ X, Y int }
+	testRatio  float32
+	testFlag   bool
+	testTree   map[string]testTree
+	testList   []testList
+	testLoop   *testLoop
+	testNames  []string
+	testPing   []testPong
+	testPong   []testPing
 	testLevel  int
 )
 
 func (testLevel) String() string { return "level" }
+func (testNames) String() string { return "names" }
 
-func TestCommandDurationAndIP(t *testing.T) {
-	// A time.Duration is sent as nanoseconds and a net.IP as its bytes,
-	// wherever a scalar is: as an argument, in []any, and as a
-	// map[string]any value.
-	ip := net.ParseIP("192.0.2.1")
-	got := encode(t, "CMD", time.Minute, ip, net.IP{10, 0, 0, 1}, net.IP(nil),
-		[]any{-time.Second, []any{ip}},
-		map[string]any{"ttl": time.Duration(math.MinInt64)}, map[string]any{"ip": ip})
-	want := tcmd(tstr("CMD"), tstr("60000000000"), tstr(string(ip)), tstr("\n\x00\x00\x01"), tstr(""),
-		tstr("-1000000000"), tstr(string(ip)),
-		tstr("ttl"), tstr("-9223372036854775808"), tstr("ip"), tstr(string(ip)))
-	if got != want {
-		t.Fatalf("got %q\nwant %q", got, want)
-	}
-	if len(ip) != net.IPv6len {
-		t.Fatalf("expect the 16 bytes of an IP, got %d", len(ip))
-	}
-
-	// Commands past maxCmdBuf are streamed by a second encoder, through a
-	// chunk buffer or straight into a large bufio.Writer.
-	big := strings.Repeat("x", maxCmdBuf+1)
-	args := []any{big, time.Duration(math.MaxInt64), ip, map[string]any{"k": time.Second},
-		[]any{time.Duration(-7), []any{ip, map[string]any{"ip": ip}}}}
-	n, _, err := argsInfo(args)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, size := range []int{256, maxCmdBuf} {
-		var streamed bytes.Buffer
-		bw := bufio.NewWriterSize(&streamed, size)
-		if err := writeCommand(bw, "CMD", n, args); err != nil {
+func TestCommandDurations(t *testing.T) {
+	// A duration is sent in the unit it is given in, as the number of them:
+	// in seconds with the milliseconds as decimals, if there are any.
+	for _, tc := range []struct {
+		arg  Duration
+		want string
+	}{
+		{Seconds(90 * time.Second), "90"},
+		{Seconds(time.Hour), "3600"},
+		{Seconds(1500 * time.Millisecond), "1.5"},
+		{Seconds(250 * time.Millisecond), "0.25"},
+		{Seconds(time.Millisecond), "0.001"},
+		{Seconds(1050 * time.Millisecond), "1.05"},
+		{Seconds(10010 * time.Millisecond), "10.01"},
+		{Seconds(0), "0"},
+		{Seconds(-time.Second), "-1"},
+		{Seconds(-1500 * time.Millisecond), "-1.5"},
+		{Seconds(-5 * time.Millisecond), "-0.005"},
+		{Seconds(math.MaxInt64 / time.Millisecond * time.Millisecond), "9223372036.854"},
+		{Seconds(math.MinInt64 / time.Millisecond * time.Millisecond), "-9223372036.854"},
+		{Milliseconds(90 * time.Second), "90000"},
+		{Milliseconds(1500 * time.Millisecond), "1500"},
+		{Milliseconds(time.Millisecond), "1"},
+		{Milliseconds(0), "0"},
+		{Milliseconds(-time.Second), "-1000"},
+		{Milliseconds(math.MaxInt64 / time.Millisecond * time.Millisecond), "9223372036854"},
+		{Milliseconds(math.MinInt64 / time.Millisecond * time.Millisecond), "-9223372036854"},
+	} {
+		if got := fmt.Sprint(tc.arg); got != tc.want {
+			t.Errorf("String: got %q, want %q", got, tc.want)
+		}
+		// By itself or in a []any, which keeps its place.
+		got := encode(t, "CMD", tc.arg, []any{[]any{tc.arg}})
+		if want := tcmd(tstr("CMD"), tstr(tc.want), tstr(tc.want)); got != want {
+			t.Errorf("%T(%v): got %q, want %q", tc.arg, tc.arg, got, want)
+		}
+		// Commands past maxCmdBuf are streamed by a second encoder, through
+		// a chunk buffer or straight into a large bufio.Writer.
+		args := []any{strings.Repeat("x", maxCmdBuf+1), tc.arg, []any{tc.arg}}
+		n, _, _, err := argsInfo(args)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := bw.Flush(); err != nil {
-			t.Fatal(err)
-		}
-		if want := string(appendCommand(nil, "CMD", n, args)); streamed.String() != want {
-			t.Fatalf("streamed encoding through a %d-byte writer differs from the buffered one", size)
+		for _, size := range []int{256, maxCmdBuf} {
+			var streamed bytes.Buffer
+			bw := bufio.NewWriterSize(&streamed, size)
+			if err := writeCommand(bw, "CMD", n, args); err != nil {
+				t.Fatal(err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if want := string(appendCommand(nil, "CMD", n, args)); streamed.String() != want {
+				t.Errorf("%T(%v): streamed encoding through a %d-byte writer differs from the buffered one", tc.arg, tc.arg, size)
+			}
 		}
 	}
 
@@ -490,30 +509,189 @@ func TestCommandDurationAndIP(t *testing.T) {
 	// or not the argument escapes.
 	c := newTestConn(strings.Repeat("+OK\r\n", 102), 0)
 	ctx := context.Background()
-	ttl := time.Duration(time.Now().UnixNano())
-	addr := net.IP(strconv.AppendInt(nil, int64(ttl), 10))
-	nested := []any{"nested", ttl, []any{addr}}
+	ttl := time.Duration(time.Now().Unix()) * time.Second
 	allocs := testing.AllocsPerRun(100, func() {
-		if err := c.Exec(ctx, "HSET", "host", "ttl", ttl, "ip", addr, nested); err != nil {
+		if err := c.Exec(ctx, "SET", "k", "v", "EX", Seconds(ttl), []any{"PX", Milliseconds(ttl)}); err != nil {
 			t.Fatal(err)
 		}
 	})
 	if allocs != 0 {
-		t.Fatalf("time.Duration and net.IP args: expect 0 allocs, got %v", allocs)
+		t.Fatalf("expect 0 allocs, got %v", allocs)
 	}
 
-	// No other named type is taken, whatever is under it and whatever its
-	// methods: what to send for it would be a guess.
-	for _, v := range []any{
-		testID(1), testStatus("on"), testRaw("raw"), testTTL(time.Second), testLevel(7), testOctets{1},
-		time.March, json.Number("1.50"), json.RawMessage(`{"a":1}`), net.HardwareAddr{1, 2},
-		[]time.Duration{time.Second}, []net.IP{ip}, &ttl, &ip,
+	// What Redis cannot keep, which is less than a millisecond, is no
+	// argument, and nor is a number taken for a duration, nor a Duration
+	// that neither Seconds nor Milliseconds made: an EXPIRE of 0 deletes.
+	const less, round = " is less than a millisecond, the shortest time Redis takes: pass a time.Duration, as in Seconds(90*time.Second)",
+		" is not a whole number of milliseconds, the shortest time Redis takes: round it, as in d.Round(time.Millisecond)"
+	for _, tc := range []struct {
+		arg  Duration
+		want string
+	}{
+		{Seconds(90), "90ns" + less},
+		{Seconds(-1), "-1ns" + less},
+		{Milliseconds(1500), "1.5µs" + less},
+		{Milliseconds(time.Millisecond - 1), "999.999µs" + less},
+		{Seconds(1500 * time.Microsecond), "1.5ms" + round},
+		{Milliseconds(time.Second + 1), "1.000000001s" + round},
+		{Seconds(-time.Second - 1), "-1.000000001s" + round},
+		{Duration{}, "zero value: pass Seconds(d) or Milliseconds(d)"},
+		{Duration{d: time.Second}, "zero value: pass Seconds(d) or Milliseconds(d)"},
 	} {
-		for _, args := range [][]any{{"k", v}, {[]any{"k", v}}, {map[string]any{"k": v}}} {
-			if _, _, err := argsInfo(args); !errors.Is(err, ErrInvalidArgType) {
-				t.Errorf("%T in %T: expect ErrInvalidArgType, got %v", v, args[len(args)-1], err)
+		// It prints as the time.Duration, not as what would be sent.
+		if got := tc.arg.String(); got != tc.arg.d.String() {
+			t.Errorf("String: got %q, want %q", got, tc.arg.d)
+		}
+		for _, args := range [][]any{{"k", tc.arg}, {[]any{"k", tc.arg}}, {map[string]any{"k": tc.arg}}} {
+			want := tc.want
+			if _, ok := args[0].(map[string]any); ok {
+				want = noOrder // which comes first: out of the map, it has a place
+			}
+			_, _, _, err := argsInfo(args)
+			if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), fmt.Sprintf("%T", tc.arg)) || !strings.HasSuffix(err.Error(), ": "+want) {
+				t.Errorf("%T in %T: got %v, want %q", tc.arg, args[len(args)-1], err, want)
 			}
 		}
+	}
+
+	// A type that means one thing in a command and another in the next is
+	// for the caller to convert, whatever is under it and whatever its
+	// methods: what to send for it would be a guess.
+	ip := net.ParseIP("192.0.2.1")
+	rawMessage := json.RawMessage(`{"a":1}`)
+	rawMessageHint := "unsupported type: pass []byte(v)"
+	if _, ok := any(rawMessage).(fmt.Stringer); ok {
+		rawMessageHint += ", or v.String() for its text"
+	}
+	for _, tc := range []struct {
+		arg  any
+		want string
+	}{
+		{time.Minute, "no unit: pass Seconds(d) or Milliseconds(d)"},
+		{ip, "text or bytes: pass its String() or []byte(ip)"},
+		{time.Unix(0, 0), "a Unix time or text: pass t.Unix(), t.UnixMilli(), or t.Format(layout)"},
+		// Nor is a type of the caller's taken for what is under it: the
+		// error says how to pass that, and its text if it has one.
+		{testTTL(time.Second), "unsupported type: pass int64(v)"},
+		{testID(1), "unsupported type: pass int64(v)"},
+		{testStatus("on"), "unsupported type: pass string(v)"},
+		{testRaw("raw"), "unsupported type: pass []byte(v)"},
+		{testLevel(7), "unsupported type: pass int64(v), or v.String() for its text"},
+		{testOctets{1}, "unsupported type: pass its elements in a []any, each as uint64(v)"},
+		{time.March, "unsupported type: pass int64(v), or v.String() for its text"},
+		{json.Number("1.50"), "unsupported type: pass string(v)"},
+		{rawMessage, rawMessageHint},
+		{net.HardwareAddr{1, 2}, "unsupported type: pass []byte(v), or v.String() for its text"},
+		{[4]byte{1}, "unsupported type: pass v[:]"},
+		{errors.New("e"), "unsupported type: pass v.Error()"},
+		{new(strings.Builder), "unsupported type: pass v.String()"},
+		{new(int), "unsupported type: pass *v"},
+		{new([]string), "unsupported type: pass *v"},
+		{struct{ A int }{}, "unsupported type: pass its text or bytes, as from json.Marshal"},
+		{map[string]bool{"k": true}, "unsupported type: pass a map[string]any, or its keys and values in a []any"},
+		// What it says to pass is an argument: no hint leads to another.
+		{new(testID), "unsupported type: pass int64(*v)"},
+		{new(testStatus), "unsupported type: pass string(*v)"},
+		{new(testRaw), "unsupported type: pass []byte(*v)"},
+		{new([4]byte), "unsupported type: pass v[:]"},
+		{new(testOctet4), "unsupported type: pass v[:]"},
+		{new(*int), "unsupported type: pass **v"},
+		{new(*testID), "unsupported type: pass int64(**v)"},
+		{new(*[4]byte), "unsupported type: pass (*v)[:]"},
+		{(*int)(nil), "nil pointer: leave it out, or pass an empty string"},
+		{(*strings.Builder)(nil), "nil pointer: leave it out, or pass an empty string"},
+		{(*time.Duration)(nil), "nil pointer: leave it out, or pass an empty string"},
+		// As it would be sent: a float32 has fewer digits than its float64.
+		{testRatio(0.1), "unsupported type: pass float32(v)"},
+		{Optional[string]{}, "unsupported type: pass v.Value"},
+		{new(Optional[int64]), "unsupported type: pass (*v).Value"},
+		{[]Optional[string]{{}}, "unsupported type: pass its elements in a []any, each as v.Value"},
+		{new(testLevel), "unsupported type: pass v.String()"},
+		{&struct{ A int }{}, "unsupported type: pass its text or bytes, as from json.Marshal"},
+		{new(testPoint), "unsupported type: pass its text or bytes, as from json.Marshal"},
+		{[]testStatus{"on"}, "unsupported type: pass its elements in a []any, each as string(v)"},
+		{[]testLevel{7}, "unsupported type: pass its elements in a []any, each as int64(v), or v.String() for its text"},
+		{[]testPoint{{}}, "unsupported type: pass its elements in a []any, each as its text or bytes, as from json.Marshal"},
+		{[]*string{nil}, "unsupported type: pass its elements in a []any, each as *v"},
+		{[][]testID{{1}}, "unsupported type: pass its elements in a []any, each as its elements in a []any, each as int64(v)"},
+		{[][]uint16{{1}}, "unsupported type: pass its elements in a []any, each as its elements in a []any"},
+		{[][]string{{"a"}}, "unsupported type: pass its elements in a []any"},
+		{[][]time.Duration{{1}}, "unsupported type: pass its elements in a []any, each as its elements in a []any, each as Seconds(d) or Milliseconds(d)"},
+		{map[string][]string{"k": {"a"}}, "unsupported type: pass its keys and values in a []any"},
+		{map[string][]testID{"k": {1}}, "unsupported type: pass its keys and values in a []any, each value as its elements in a []any, each as int64(v)"},
+		{map[int]string{1: "a"}, "unsupported type: pass its keys and values in a []any"},
+		// A key that is no argument is said too.
+		{map[testStatus]testID{"k": 1}, "unsupported type: pass its keys and values in a []any, each key as string(v), each value as int64(v)"},
+		{map[*string]string{nil: "a"}, "unsupported type: pass its keys and values in a []any, each key as *v"},
+		{map[testPoint]string{{}: "a"}, "unsupported type: pass its keys and values in a []any, each key as its text or bytes, as from json.Marshal"},
+		{map[time.Duration]string{1: "a"}, "unsupported type: pass its keys and values in a []any, each key as Seconds(d) or Milliseconds(d)"},
+		// A method is called through the pointers to what has it.
+		{new(*testLevel), "unsupported type: pass (*v).String()"},
+		{new(error), "unsupported type: pass (*v).Error()"},
+		{new(any), "unsupported type: pass *v"},
+		{testFlag(true), "unsupported type: pass bool(v)"},
+		// What is behind a pointer, or in an Optional, is no more of an
+		// argument for it.
+		{new(*time.Duration), "no unit: pass Seconds(d) or Milliseconds(d)"},
+		{[]*time.Duration{nil}, "unsupported type: pass its elements in a []any, each as Seconds(d) or Milliseconds(d)"},
+		{map[string]*time.Time{"k": nil}, "unsupported type: pass a map[string]any, or its keys and values in a []any, each value as t.Unix(), t.UnixMilli(), or t.Format(layout)"},
+		{[]*net.IP{nil}, "unsupported type: pass its elements in a []any, each as its String() or []byte(ip)"},
+		{Optional[time.Duration]{}, "unsupported type: pass Seconds(d) or Milliseconds(d)"},
+		{Optional[Duration]{}, "unsupported type: pass v.Value"},
+		{map[string]*time.Duration{"k": nil}, "unsupported type: pass its keys and values in a []any, each value as Seconds(d) or Milliseconds(d)"},
+		{map[string]Optional[time.Duration]{"k": {}}, "unsupported type: pass its keys and values in a []any, each value as Seconds(d) or Milliseconds(d)"},
+		{map[string]*Duration{"k": nil}, "unsupported type: pass its keys and values in a []any, each value as *v"},
+		{Optional[*string]{}, "unsupported type: pass *v.Value"},
+		{Optional[[4]byte]{}, "unsupported type: pass v.Value[:]"},
+		{map[string][2]int{"k": {}}, "unsupported type: pass its keys and values in a []any, each value as its elements in a []any"},
+		{testNames{"a"}, "unsupported type: pass its elements in a []any, or v.String() for its text"},
+		// A type that holds itself has an end.
+		{testTree{}, "unsupported type: pass its keys and values in a []any"},
+		{testList{}, "unsupported type: pass its elements in a []any"},
+		{[]testTree{nil}, "unsupported type: pass its elements in a []any, each as its keys and values in a []any"},
+		{Optional[testList]{}, "unsupported type: pass its elements in a []any"},
+		{testLoop(new(testLoop)), "unsupported type: pass a string, []byte, or number"},
+		{testPing{}, "unsupported type: pass its elements in a []any, each as its elements in a []any"},
+		{Optional[*Duration]{}, "unsupported type: pass *v.Value"},
+		{new(Optional[Duration]), "unsupported type: pass (*v).Value"},
+		{Optional[testID]{}, "unsupported type: pass int64(v.Value)"},
+		{Optional[testPoint]{}, "unsupported type: pass its text or bytes, as from json.Marshal"},
+		{[]error{nil}, "unsupported type: pass its elements in a []any, each as v.Error()"},
+		{[]uint16{1}, "unsupported type: pass its elements in a []any"},
+		{map[string]testID{"k": 1}, "unsupported type: pass a map[string]any, or its keys and values in a []any, each value as int64(v)"},
+		{complex(1, 1), "unsupported type: pass a string, []byte, or number"},
+		// Nor in what holds them.
+		{[]time.Duration{time.Second}, "holds time.Duration, which has no unit: pass Seconds(d) or Milliseconds(d) for each, in a []any"},
+		{map[string]time.Duration{"k": 1}, "holds time.Duration, which has no unit: pass Seconds(d) or Milliseconds(d) for each, in a []any"},
+		{&ttl, "no unit: pass Seconds(d) or Milliseconds(d)"},
+		{[]net.IP{ip}, "holds net.IP: text or bytes: pass its String() or []byte(ip)"},
+		{[]time.Time{{}}, "holds time.Time: a Unix time or text: pass t.Unix(), t.UnixMilli(), or t.Format(layout)"},
+		{&ip, "text or bytes: pass its String() or []byte(ip)"},
+		{[]Duration{Seconds(time.Second)}, "unsupported type: pass them in a []any"},
+		{map[string]Duration{"EX": Seconds(time.Second)}, "a map has no order, and a Duration is read by its place: pass it in a []any"},
+		{new(Duration), "unsupported type: pass *v"},
+		{new(*Duration), "unsupported type: pass **v"},
+		{[]testTTL{1}, "unsupported type: pass its elements in a []any, each as int64(v)"},
+	} {
+		for _, args := range [][]any{{"k", tc.arg}, {[]any{"k", tc.arg}}, {map[string]any{"k": tc.arg}}} {
+			want := tc.want
+			if _, ok := args[0].(map[string]any); ok && !strings.HasPrefix(want, "nil pointer") {
+				// A map cannot hold a duration, however it is wrapped.
+				switch tc.arg.(type) {
+				case time.Duration, *time.Duration, **time.Duration, Optional[time.Duration]:
+					want = "no unit, and a map has no order: pass Seconds(d) or Milliseconds(d) in a []any"
+				case *Duration, **Duration, Optional[Duration], Optional[*Duration], *Optional[Duration]:
+					want = "a map has no order, and a Duration is read by its place: pass " + strings.TrimPrefix(want, "unsupported type: pass ") + " in a []any"
+				}
+			}
+			_, _, _, err := argsInfo(args)
+			if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), fmt.Sprintf("%T", tc.arg)) || !strings.HasSuffix(err.Error(), ": "+want) {
+				t.Errorf("%T in %T: got %v, want %q", tc.arg, args[len(args)-1], err, want)
+			}
+		}
+	}
+	if err := c.Exec(ctx, "EXPIRE", "k", time.Minute); !errors.Is(err, ErrInvalidArgType) || c.Err() != nil || c.Pending() != 0 {
+		t.Fatalf("expect ErrInvalidArgType and a usable conn, got %v, conn error %v", err, c.Err())
 	}
 	if err := c.Exec(ctx, "CLIENT", testStatus("REPLY"), "OFF"); !errors.Is(err, ErrInvalidArgType) || c.Err() != nil {
 		t.Fatalf("expect ErrInvalidArgType and a usable conn, got %v, conn error %v", err, c.Err())
@@ -528,11 +706,17 @@ func TestCommandArgErrorDetail(t *testing.T) {
 		want string
 	}{
 		{[]any{"k", struct{}{}}, "args[1] (struct {}): unsupported type"},
-		{[]any{nil}, "args[0] (nil): unsupported type"},
-		{[]any{"k", "EX", time.Time{}, struct{}{}}, "args[3] (struct {}): unsupported type"},
+		{[]any{nil}, "args[0] (nil): unsupported type: leave it out, or pass an empty string"},
+		{[]any{"k", "EX", Seconds(time.Second), struct{}{}}, "args[3] (struct {}): unsupported type"},
 		{[]any{[]any{"a", struct{}{}}}, "args[0] ([]interface {}): holds struct {}: unsupported type"},
-		{[]any{map[string]any{"k": []int{1}}}, "args[0] (map[string]interface {}): holds []int: unsupported type"},
-		{[]any{[]time.Duration{1}}, "args[0] ([]time.Duration): unsupported type"},
+		// A map holds one argument for each key, and no Duration, whose
+		// place among the arguments says how the command reads it.
+		{[]any{map[string]any{"k": []int{1}}}, "args[0] (map[string]interface {}): holds []int: a map holds one argument for each key: pass these in a []any"},
+		{[]any{map[string]any{"k": []any{"a"}}}, "args[0] (map[string]interface {}): holds []interface {}: a map holds one argument for each key: pass these in a []any"},
+		{[]any{"k", "v", map[string]any{"EX": Seconds(time.Second)}}, "args[2] (map[string]interface {}): holds redisgo.Duration: a map has no order, and a Duration is read by its place: pass it in a []any"},
+		{[]any{map[string]any{"EX": Seconds(90)}}, "args[0] (map[string]interface {}): holds redisgo.Duration: a map has no order, and a Duration is read by its place: pass it in a []any"},
+		{[]any{Milliseconds(1234567)}, "args[0] (redisgo.Duration): 1.234567ms is not a whole number of milliseconds, the shortest time Redis takes: round it, as in d.Round(time.Millisecond)"},
+		{[]any{[]uint16{1}}, "args[0] ([]uint16): unsupported type"},
 		{[]any{&struct{}{}}, "args[0] (*struct {}): unsupported type"},
 		{[]any{map[string]any{"k": struct{}{}}}, "args[0] (map[string]interface {}): holds struct {}: unsupported type"},
 		{[]any{cyclicMap}, "args[0] (map[string]interface {}): holds map[string]interface {}: unsupported type"},
@@ -545,7 +729,7 @@ func TestCommandArgErrorDetail(t *testing.T) {
 		{[]any{testOctets{1}}, "args[0] (redisgo.testOctets): unsupported type"},
 		{[]any{[]any{[]testOctet{1}}}, "args[0] ([]interface {}): holds []redisgo.testOctet: unsupported type"},
 	} {
-		_, _, err := argsInfo(tc.args)
+		_, _, _, err := argsInfo(tc.args)
 		if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%v: got %v, want %q", tc.args, err, tc.want)
 		}
@@ -554,6 +738,26 @@ func TestCommandArgErrorDetail(t *testing.T) {
 	// The index counts the caller's arguments, not those a Script adds.
 	c := newTestConn("+OK\r\n", 0)
 	ctx := context.Background()
+	// A map sends each key before its value, which ZADD would take for
+	// the score of the next member: it is refused, whatever it holds.
+	for _, args := range [][]any{
+		{"z", map[string]float64{"10": 20}},
+		{"z", "NX", map[string]int{"a": 1}},
+		{[]any{"z", map[string]any{"a": 1.5}}},
+		{"z", map[string]string{}},
+	} {
+		err := c.Send(ctx, "zadd", args...)
+		if want := "redisgo: invalid argument: ZADD takes each score before its member, and a map sends its key first: " +
+			"pass scores and members in a []any"; !errors.Is(err, ErrInvalidArgType) || err.Error() != want || c.Pending() != 0 {
+			t.Errorf("ZADD %v: got %v", args, err)
+		}
+	}
+	for _, tc := range [][]any{{"ZADD", "z", []any{20, "10"}}, {"HSET", "h", map[string]float64{"10": 20}}, {"ZADDX", map[string]int{"a": 1}}} {
+		if err := c.Send(ctx, tc[0].(string), tc[1:]...); err != nil {
+			t.Errorf("%v: %v", tc, err)
+		}
+	}
+	c = newTestConn("+OK\r\n", 0)
 	sc := NewScript("return 1")
 	err := c.Run(ctx, sc.Cmd([]string{"key"}, "ok", struct{}{}))
 	if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), "args[1] (struct {})") {
@@ -589,5 +793,293 @@ func TestInvalidArgErrorsNameTheArgument(t *testing.T) {
 		if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), want) {
 			t.Errorf("got %v, want ErrInvalidArgType with %q", err, want)
 		}
+	}
+}
+
+func TestFloatArgBound(t *testing.T) {
+	// A float is sent in at most maxNumLen bytes and reads back as itself,
+	// with an exponent only where encoding/json writes one.
+	check := func(f float64, bits int) {
+		t.Helper()
+		var tmp [maxNumLen]byte
+		b := appendFloat(tmp[:0], f, bits)
+		if len(b) > maxNumLen {
+			t.Fatalf("%v: %q is %d bytes, over maxNumLen", f, b, len(b))
+		}
+		got, err := strconv.ParseFloat(string(b), bits)
+		if err != nil || got != f && !(math.IsNaN(got) && math.IsNaN(f)) {
+			t.Fatalf("%v: sent as %q, which reads back as %v, %v", f, b, got, err)
+		}
+		if abs := math.Abs(f); abs >= 1e-6 && abs < 1e21 && bytes.ContainsAny(b, "eE") {
+			t.Fatalf("%v: sent with an exponent as %q", f, b)
+		}
+	}
+	for _, f := range []float64{0, math.Copysign(0, -1), 1, -1, 2592000, 1e6, 1e15, 1e20, 999999999999999868928, 1e21, 1e-6, 999e-9,
+		-0.0000012345678901234567, -1.2345678901234567e-05, -123456789012345680000, 0.1, -math.MaxFloat64,
+		math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64, 2.2250738585072014e-308, math.MaxInt64, math.MinInt64,
+		math.Inf(1), math.Inf(-1), math.NaN()} {
+		check(f, 64)
+		check(float64(float32(f)), 32)
+	}
+	rnd := rand.New(rand.NewPCG(1, 2))
+	for range 200000 {
+		check(math.Float64frombits(rnd.Uint64()), 64)
+		check(float64(math.Float32frombits(rnd.Uint32())), 32)
+		// Around the bounds of the plain form, where it is longest.
+		check(-math.Float64frombits(rnd.Uint64()>>12|0x3ea<<52), 64) // 1e-6 and up
+		check(-math.Float64frombits(rnd.Uint64()>>12|0x444<<52), 64) // about 1e21
+	}
+}
+
+func TestStreamChunkBoundary(t *testing.T) {
+	// A number that ends anywhere near the end of the chunk a large command
+	// is streamed through is written as in a buffer that has the room.
+	for _, arg := range []any{
+		Seconds(-9223372036854 * time.Millisecond), Milliseconds(-9223372036854 * time.Millisecond),
+		int64(math.MinInt64), uint64(math.MaxUint64), -0.0000012345678901234567, float32(-1.2345678e-05), true,
+	} {
+		for k := range 80 {
+			args := []any{strings.Repeat("x", maxCmdBuf-80+k), arg, []any{arg}, map[string]any{"k": arg}}
+			if _, ok := arg.(Duration); ok {
+				args = args[:3] // which a map does not hold
+			}
+			n, _, _, err := argsInfo(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := appendCommand(nil, "CMD", n, args)
+			var out bytes.Buffer
+			bw := bufio.NewWriterSize(&out, 256)
+			if err := writeCommand(bw, "CMD", n, args); err != nil {
+				t.Fatal(err)
+			}
+			if err := bw.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(out.Bytes(), want) {
+				t.Fatalf("%T, %d bytes before the end: the streamed command differs", arg, 80-k)
+			}
+		}
+	}
+}
+
+func TestDurationUnit(t *testing.T) {
+	// Where this package knows the unit a command reads, a Duration in the
+	// other one is refused, and a fraction of a second where Redis takes
+	// whole seconds: it would take either for another time.
+	cw := &captureWriteConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
+	c, err := NewConn(cw, WithReadTimeout(time.Second), WithWriteTimeout(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	sec, ms, frac := Seconds(2*time.Second), Milliseconds(2*time.Second), Seconds(1500*time.Millisecond)
+	fracMs, zero, zeroMs := Milliseconds(1500*time.Millisecond), Seconds(0), Milliseconds(0)
+	const (
+		ok       = ""
+		takesSec = " takes seconds: pass Seconds(d)"
+		takesMs  = " takes milliseconds: pass Milliseconds(d)"
+		whole    = " takes whole seconds, which 1.5s is not: use "
+		withMs   = " with Milliseconds(d), or round d"
+		unix     = " takes a Unix time, not a duration: pass t.Unix()"
+		unixMs   = " takes a Unix time, not a duration: pass t.UnixMilli()"
+		forever  = " of 0 blocks forever: pass the number 0 to say so"
+	)
+	for _, tc := range []struct {
+		cmd  string
+		args []any
+		want string
+	}{
+		{"EXPIRE", []any{"k", sec}, ok},
+		{"EXPIRE", []any{"k", sec, "NX"}, ok},
+		{"EXPIRE", []any{"k", ms}, "EXPIRE" + takesSec},
+		{"expire", []any{"k", frac}, "EXPIRE" + whole + "PEXPIRE" + withMs},
+		{"EXPIRE", []any{"k", fracMs}, "EXPIRE" + whole + "PEXPIRE" + withMs},
+		{"EXPIRE", []any{[]any{"k", ms}}, "EXPIRE" + takesSec},
+		{"PEXPIRE", []any{"k", ms}, ok},
+		{"PEXPIRE", []any{"k", fracMs}, ok},
+		{"PEXPIRE", []any{"k", sec, "GT"}, "PEXPIRE" + takesMs},
+		{"SETEX", []any{"k", sec, "v"}, ok},
+		{"SETEX", []any{"k", ms, "v"}, "SETEX" + takesSec},
+		{"SETEX", []any{"k", frac, "v"}, "SETEX" + whole + "PSETEX" + withMs},
+		{"PSETEX", []any{"k", ms, "v"}, ok},
+		{"PSETEX", []any{"k", sec, "v"}, "PSETEX" + takesMs},
+		{"HEXPIRE", []any{"h", sec, "FIELDS", 1, "f"}, ok},
+		{"HEXPIRE", []any{"h", ms, "FIELDS", 1, "f"}, "HEXPIRE" + takesSec},
+		{"HEXPIRE", []any{"h", frac, "FIELDS", 1, "f"}, "HEXPIRE" + whole + "HPEXPIRE" + withMs},
+		{"HPEXPIRE", []any{"h", ms, "FIELDS", 1, "f"}, ok},
+		{"HPEXPIRE", []any{"h", sec, "FIELDS", 1, "f"}, "HPEXPIRE" + takesMs},
+		{"RESTORE", []any{"k", ms, "dump"}, ok},
+		{"RESTORE", []any{"k", sec, "dump"}, "RESTORE ttl" + takesMs},
+		{"RESTORE", []any{"k", ms, "dump", "REPLACE", "IDLETIME", sec, "FREQ", 1}, ok},
+		{"RESTORE", []any{"k", ms, "dump", "IDLETIME", ms}, "RESTORE IDLETIME" + takesSec},
+		{"RESTORE", []any{"k", ms, "dump", "IDLETIME", frac}, "RESTORE IDLETIME takes whole seconds, which 1.5s is not: round d"},
+		{"RESTORE", []any{"k", ms, "dump", "REPLACE", "ABSTTL"}, "RESTORE ttl with ABSTTL" + unixMs},
+		{"RESTORE", []any{"k", sec, "dump", "absttl"}, "RESTORE ttl with ABSTTL" + unixMs},
+		{"RESTORE", []any{"k", int64(1700000000000), "dump", "ABSTTL"}, ok},
+		{"RESTORE", []any{"k", ms, "ABSTTL"}, ok},
+		{"RESTORE", []any{"k", ms, "dump", "FREQ", "ABSTTL"}, ok},
+		// After an option, wherever it is among them.
+		{"SET", []any{"k", "v", "EX", sec}, ok},
+		{"SET", []any{"k", "v", "PX", ms}, ok},
+		{"SET", []any{"k", "v", "NX", "ex", ms}, "SET EX" + takesSec},
+		{"SET", []any{"k", "v", "px", sec, "GET"}, "SET PX" + takesMs},
+		{"SET", []any{"k", "v", "EX", frac}, "SET EX" + whole + "PX" + withMs},
+		{"set", []any{"k", "v", []any{"PX", sec}}, "SET PX" + takesMs},
+		{"SET", []any{"k", []byte("v"), []byte("EX"), ms}, "SET EX" + takesSec},
+		{"GETEX", []any{"k", "EX", sec}, ok},
+		{"GETEX", []any{"k", "PX", sec}, "GETEX PX" + takesMs},
+		{"GETEX", []any{"k", "EX", frac}, "GETEX EX" + whole + "PX" + withMs},
+		{"HSETEX", []any{"h", "EX", sec, "FIELDS", 1, "f", "v"}, ok},
+		{"HSETEX", []any{"h", "PX", sec, "FIELDS", 1, "f", "v"}, "HSETEX PX" + takesMs},
+		{"HSETEX", []any{"h", "FNX", "PX", sec, "FIELDS", 1, "f", "v"}, "HSETEX PX" + takesMs},
+		{"HGETEX", []any{"h", "PX", ms, "FIELDS", 1, "f"}, ok},
+		{"HGETEX", []any{"h", "EX", ms, "FIELDS", 1, "f"}, "HGETEX EX" + takesSec},
+		{"MSETEX", []any{1, "k", "v", "EX", sec}, ok},
+		{"MSETEX", []any{1, "k", "v", "PX", sec}, "MSETEX PX" + takesMs},
+		{"MSETEX", []any{"2", "a", "1", "b", "2", "XX", "EX", ms}, "MSETEX EX" + takesSec},
+		{"MSETEX", []any{1, map[string]string{"k": "v"}, "EX", ms}, "MSETEX EX" + takesSec},
+		// A key, a value, and a field are not options, whatever their name,
+		// nor is the value that another option compares with.
+		{"SET", []any{"EX", ms}, ok},
+		{"SET", []any{"PX", sec, "EX", sec}, ok},
+		{"SET", []any{"k", sec}, ok},
+		{"SET", []any{"k", "EX", "PX", sec}, "SET PX" + takesMs},
+		{"SET", []any{"k", "v", "IFEQ", "EX", "PX", ms}, ok},
+		{"SET", []any{"k", "v", "IFEQ", "PX", "EX", ms}, "SET EX" + takesSec},
+		{"SET", []any{"k", "v", "IFNE", "PX", "EX", ms}, "SET EX" + takesSec},
+		{"SET", []any{"k", "v", "IFDEQ", "PX", "EX", ms}, "SET EX" + takesSec},
+		{"SET", []any{"k", "v", "IFDNE", "PX", "EX", ms}, "SET EX" + takesSec},
+		{"GETEX", []any{"PX", "EX", sec}, ok},
+		{"GETEX", []any{"PX", "EX", ms}, "GETEX EX" + takesSec},
+		{"HSETEX", []any{"h", "EX", sec, "FIELDS", 1, "PX", sec}, ok},
+		{"HSETEX", []any{"h", "FIELDS", 2, "EX", ms, "PX", sec, "EX", sec}, ok},
+		{"HGETEX", []any{"h", "FIELDS", 2, "EX", "PX", "PX", ms}, ok},
+		{"HSETEX", []any{"h", "FIELDS", "x", "PX", sec}, ok},
+		{"HSETEX", []any{"h", "FIELDS", -1, "PX", sec}, ok},
+		{"HSETEX", []any{"h", "FIELDS", math.MaxInt32, "PX", sec}, ok},
+		{"HSETEX", []any{"h", "FIELDS", frac, "PX", sec}, ok},
+		// However the number of fields or keys is written, if it is one.
+		{"HSETEX", []any{"h", "FIELDS", 1.0, "PX", "EX", "PX", sec}, "HSETEX PX" + takesMs},
+		{"HGETEX", []any{"h", "FIELDS", Seconds(time.Second), "EX", "PX", sec}, "HGETEX PX" + takesMs},
+		{"HGETEX", []any{"h", "FIELDS", Milliseconds(2 * time.Millisecond), "EX", "PX", "EX", ms}, "HGETEX EX" + takesSec},
+		{"MSETEX", []any{true, "EX", "PX", "PX", sec}, "MSETEX PX" + takesMs},
+		{"MSETEX", []any{uint8(1), "EX", "PX", "EX", ms}, "MSETEX EX" + takesSec},
+		// An option may come after the fields.
+		{"HSETEX", []any{"h", "FIELDS", 1, "f", "v", "PX", sec}, "HSETEX PX" + takesMs},
+		{"HSETEX", []any{"h", "FIELDS", 2, "f", "v", "g", "w", "FNX", "EX", frac}, "HSETEX EX" + whole + "PX" + withMs},
+		{"HSETEX", []any{"h", "fields", "1", "PX", "EX", "EXAT", sec}, "HSETEX EXAT" + unix},
+		{"HGETEX", []any{"h", "FIELDS", 1, "f", "EX", ms}, "HGETEX EX" + takesSec},
+		{"HGETEX", []any{"h", "FIELDS", 2, "PX", "EX", "PXAT", ms}, "HGETEX PXAT" + unixMs},
+		{"HGETEX", []any{"h", "FIELDS", 1, "f", "PX", ms}, ok},
+		{"HSETEX", []any{"PX", "EX", ms, "FIELDS", 1, "f", "v"}, "HSETEX EX" + takesSec},
+		{"HGETEX", []any{"PX", "EX", ms, "FIELDS", 1, "f"}, "HGETEX EX" + takesSec},
+		{"MSETEX", []any{2, "EX", "PX", "PX", "EX", "EX", sec}, ok},
+		{"HSET", []any{"h", "EX", ms, "PX", sec}, ok},
+		// A Unix time is no duration.
+		{"EXPIREAT", []any{"k", sec}, "EXPIREAT" + unix},
+		{"PEXPIREAT", []any{"k", ms}, "PEXPIREAT" + unixMs},
+		{"HEXPIREAT", []any{"h", sec, "FIELDS", 1, "f"}, "HEXPIREAT" + unix},
+		{"HPEXPIREAT", []any{"h", ms, "FIELDS", 1, "f"}, "HPEXPIREAT" + unixMs},
+		{"SET", []any{"k", "v", "EXAT", sec}, "SET EXAT" + unix},
+		{"GETEX", []any{"k", "pxat", ms}, "GETEX PXAT" + unixMs},
+		{"HSETEX", []any{"h", "EXAT", sec, "FIELDS", 1, "f", "v"}, "HSETEX EXAT" + unix},
+		{"MSETEX", []any{1, "k", "v", "PXAT", ms}, "MSETEX PXAT" + unixMs},
+		{"EXPIREAT", []any{"k", 1700000000}, ok},
+		{"SET", []any{"k", "v", "EXAT", 1700000000}, ok},
+		// A timeout may be a fraction of a second.
+		{"BLPOP", []any{"q", sec}, ok},
+		{"BLPOP", []any{"q", frac}, ok},
+		{"BLPOP", []any{"q", ms}, "BLPOP timeout" + takesSec},
+		{"brpop", []any{"a", "b", ms}, "BRPOP timeout" + takesSec},
+		{"BLMOVE", []any{"a", "b", "LEFT", "RIGHT", ms}, "BLMOVE timeout" + takesSec},
+		{"BRPOPLPUSH", []any{"a", "b", ms}, "BRPOPLPUSH timeout" + takesSec},
+		{"BZPOPMIN", []any{"z", ms}, "BZPOPMIN timeout" + takesSec},
+		{"BZPOPMAX", []any{[]any{"z", ms}}, "BZPOPMAX timeout" + takesSec},
+		{"BLMPOP", []any{frac, 1, "q", "LEFT"}, ok},
+		{"BLMPOP", []any{ms, 1, "q", "LEFT"}, "BLMPOP timeout" + takesSec},
+		{"BZMPOP", []any{ms, 1, "z", "MIN"}, "BZMPOP timeout" + takesSec},
+		{"WAIT", []any{1, ms}, ok},
+		{"WAIT", []any{1, sec}, "WAIT timeout" + takesMs},
+		{"WAITAOF", []any{1, 0, sec}, "WAITAOF timeout" + takesMs},
+		{"XREAD", []any{"BLOCK", ms, "STREAMS", "s", "$"}, ok},
+		{"XREAD", []any{"COUNT", 1, "block", sec, "STREAMS", "s", "$"}, "XREAD BLOCK" + takesMs},
+		{"XREADGROUP", []any{"GROUP", "g", "c", "BLOCK", sec, "STREAMS", "s", ">"}, "XREADGROUP BLOCK" + takesMs},
+		// Zero is how Redis says forever, which a duration of zero is not.
+		{"BLPOP", []any{"q", zero}, "BLPOP timeout" + forever},
+		{"BLPOP", []any{"q", zeroMs}, "BLPOP timeout" + forever},
+		{"BLMPOP", []any{zero, 1, "q", "LEFT"}, "BLMPOP timeout" + forever},
+		{"WAIT", []any{1, zeroMs}, "WAIT timeout" + forever},
+		{"XREAD", []any{"BLOCK", zeroMs, "STREAMS", "s", "$"}, "XREAD BLOCK" + forever},
+		{"BLPOP", []any{"q", 0}, ok},
+		{"XREAD", []any{"BLOCK", 0, "STREAMS", "s", "$"}, ok},
+		{"EXPIRE", []any{"k", zero}, ok},
+		{"PEXPIRE", []any{"k", zeroMs}, ok},
+		// The idle times of pending stream entries.
+		{"XCLAIM", []any{"s", "g", "c", ms, "0-1"}, ok},
+		{"XCLAIM", []any{"s", "g", "c", zeroMs, "0-1"}, ok},
+		{"XCLAIM", []any{"s", "g", "c", sec, "0-1"}, "XCLAIM min-idle-time" + takesMs},
+		{"XCLAIM", []any{"s", "g", "c", ms, "0-1", "0-2", "RETRYCOUNT", 3, "IDLE", ms, "JUSTID"}, ok},
+		{"XCLAIM", []any{"s", "g", "c", ms, "0-1", "IDLE", sec}, "XCLAIM IDLE" + takesMs},
+		{"XCLAIM", []any{"s", "g", "c", ms, "0-1", "LASTID", "IDLE", "TIME", ms}, "XCLAIM TIME" + unixMs},
+		{"XAUTOCLAIM", []any{"s", "g", "c", sec, "0"}, "XAUTOCLAIM min-idle-time" + takesMs},
+		{"XPENDING", []any{"s", "g", "IDLE", ms, "-", "+", 10}, ok},
+		{"XPENDING", []any{"s", "g", "IDLE", sec, "-", "+", 10}, "XPENDING IDLE" + takesMs},
+		{"XREADGROUP", []any{"GROUP", "g", "c", "CLAIM", zeroMs, "STREAMS", "s", ">"}, ok},
+		{"XREADGROUP", []any{"GROUP", "g", "c", "CLAIM", sec, "STREAMS", "s", ">"}, "XREADGROUP CLAIM" + takesMs},
+		// A number or a string is the caller's own, and so is a Duration
+		// where it is a value, or in a command this package does not know.
+		{"EXPIRE", []any{"k", 1.5}, ok},
+		{"PEXPIRE", []any{"k", "90"}, ok},
+		{"SET", []any{"k", "v", "PX", 90}, ok},
+		{"BLPOP", []any{"q", 0.5}, ok},
+		{"EXPIRE", []any{ms, 1}, ok},
+		{"RPUSH", []any{"q", sec, ms, frac}, ok},
+		{"TOUCH", []any{sec, ms}, ok},
+	} {
+		written, buffered, pending, block, blockIn := cw.buf.Len(), c.bw.Buffered(), c.Pending(), c.br.block, c.blockIn
+		err := c.Send(ctx, tc.cmd, tc.args...)
+		if tc.want == ok {
+			if err != nil || c.Pending() != pending+1 {
+				t.Errorf("%s %v: %v", tc.cmd, tc.args, err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrInvalidArgType) || err.Error() != "redisgo: invalid argument: "+tc.want {
+			t.Errorf("%s %v: got %v, want %q", tc.cmd, tc.args, err, tc.want)
+		}
+		// Nothing of it was sent or counted, and it extends no read timeout.
+		if c.Err() != nil || c.Pending() != pending || cw.buf.Len() != written || c.bw.Buffered() != buffered ||
+			c.br.block != block || c.blockIn != blockIn {
+			t.Fatalf("%s %v: a refused command left its mark: pending %d, error %v", tc.cmd, tc.args, c.Pending(), c.Err())
+		}
+	}
+
+	// A refused blocking command does not extend the read timeout, also in
+	// a transaction, where it would not block.
+	c = newTestConn("+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n", 0)
+	if err := c.Exec(ctx, "BLPOP", "q", ms); !errors.Is(err, ErrInvalidArgType) || c.br.block != 0 || c.blockIn != 0 || c.blocked {
+		t.Fatalf("BLPOP in milliseconds: got %v, block %v", err, c.br.block)
+	}
+	err = c.Tx(ctx, func(tx *Tx) error {
+		tx.Send("SET", "k", "v", "EX", sec)
+		tx.Send("BLPOP", "q", ms)
+		return nil
+	})
+	if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), "BLPOP timeout"+takesSec) {
+		t.Fatalf("BLPOP in milliseconds in a Tx: got %v", err)
+	}
+	// Nor does a Command or a Pipeline take one.
+	c = newTestConn("+OK\r\n", 0)
+	if err := c.Run(ctx, Cmd("PEXPIRE", "k", sec)); !errors.Is(err, ErrInvalidArgType) {
+		t.Fatalf("Run: got %v", err)
+	}
+	p, err := c.Pipeline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Send("EXPIRE", "k", ms)
+	if err := p.Flush(); !errors.Is(err, ErrInvalidArgType) {
+		t.Fatalf("Pipeline: got %v", err)
 	}
 }

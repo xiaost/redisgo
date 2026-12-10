@@ -2,9 +2,7 @@ package redisgo
 
 import (
 	"math"
-	"net"
 	"strconv"
-	"time"
 )
 
 // replyNoun names a reply of each type in error messages.
@@ -901,8 +899,6 @@ func isOptionalScalarDest(dst any) bool {
 // Supported destination types are:
 //   - Scalars: *string, *[]byte, *int, *int64, *uint64, *float64, *bool
 //   - Optional scalars: *Optional[T] for each scalar T above
-//   - *time.Duration and *net.IP, as they are sent: from nanoseconds and from
-//     the bytes
 //   - Slices: *[]string, *[][]byte, *[]int, *[]int64, *[]uint64, *[]float64,
 //     *[]bool, and *[]Optional[T] for each scalar T
 //   - Maps: *map[string]string, *map[string]int64, *map[string]float64, for a
@@ -1133,32 +1129,6 @@ func scanValue(r *Reply, dst any, allowNil bool, sp *stringPacker) error {
 			return err
 		}
 		*d = v
-	case *time.Duration:
-		if d == nil {
-			return errNilDest
-		}
-		if isNil {
-			*d = 0
-			return nil
-		}
-		v, err := r.Int64()
-		if err != nil {
-			return err
-		}
-		*d = time.Duration(v)
-	case *net.IP:
-		if d == nil {
-			return errNilDest
-		}
-		if isNil {
-			*d = nil
-			return nil
-		}
-		b, err := r.RawBytes()
-		if err != nil {
-			return err
-		}
-		copyBytesInto((*[]byte)(d), b)
 	case *Optional[string]:
 		if d == nil {
 			return errNilDest

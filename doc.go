@@ -22,13 +22,24 @@
 //
 // # Arguments
 //
-// Arguments may be string, []byte, bool, int, uint, and float types of any
-// size, and time.Time. []string, [][]byte, []bool, []int, []int32, []int64,
-// []uint32, []uint64, []float32, []float64, []any, and map[string]T with T
-// string, []byte, int, int64, float64, or any (holding scalars) are flattened
-// into separate arguments. A time.Duration is sent as nanoseconds and a
-// net.IP as its bytes, which Scan reads back. Other types fail with
-// [ErrInvalidArgType], other named types included: convert them.
+// Arguments may be string, []byte, bool ("1" or "0"), and int, uint, and
+// float types of any size. []string, [][]byte, []bool, []int, []int32,
+// []int64, []uint32, []uint64, []float32, []float64, []any, and map[string]T
+// with T string, []byte, int, int64, float64, or any (holding scalars) are
+// flattened into separate arguments, a map as each key before its value.
+// Other types fail with [ErrInvalidArgType], named types included: convert
+// them. The error says which argument, and what to pass.
+//
+// That goes for the types that mean one thing in one command and another in
+// the next, which only the caller can tell. Of a time.Duration, pass
+// [Seconds] or [Milliseconds]; of a time.Time, its Unix time or its text; of
+// a net.IP, its text or its bytes.
+//
+//	err := client.Exec(ctx, "EXPIRE", "key", redisgo.Seconds(ttl))
+//
+// So does what Redis would take for other than it says, where this package
+// knows the command: see [Seconds] for a time, and ZADD takes no map, for
+// its scores come before their members.
 //
 // # Convenience and allocations
 //
