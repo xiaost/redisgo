@@ -40,11 +40,14 @@ type reader struct {
 	// no deadline update. The Conn arms its write deadline the same way.
 	dl       readDeadliner
 	timeout  time.Duration
-	limit    time.Time // see Conn.setLimit
+	block    time.Duration // added to timeout during await, or removing it if negative, see Conn.blocks
+	await    bool          // the read under way waits for a reply a blocking command may delay
+	limit    time.Time     // see Conn.setLimit
 	hasLimit bool
 	armed    bool
 	dlset    bool // a read deadline is set on dl
 	byLimit  bool // the last deadline set, read or write, is limit
+	broken   bool // the net.Conn was closed to interrupt a read, for want of read deadlines
 	canceled atomic.Bool
 }
 
@@ -207,7 +210,13 @@ func (r *reader) read() (int, error) {
 // earlier reply if no deadline applies.
 func (r *reader) arm() error {
 	r.armed = true
-	t := r.deadline(r.timeout)
+	timeout := r.timeout
+	if r.await && timeout > 0 {
+		if timeout += r.block; r.block < 0 || timeout < 0 {
+			timeout = 0 // no timeout, also if the sum overflows
+		}
+	}
+	t := r.deadline(timeout)
 	if err := r.dl.SetReadDeadline(t); err != nil {
 		return err
 	}

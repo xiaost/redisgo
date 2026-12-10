@@ -443,6 +443,19 @@ func BenchmarkPoolPipelineRecvScan(b *testing.B) {
 	}
 }
 
+func BenchmarkSubscriptionReceive(b *testing.B) {
+	b.ReportAllocs()
+	c := benchConn(tpush("message", "news", value100))
+	sub := &Subscription{cli: &Client{}, c: c, nc: c.conn, names: map[string]string{"news": "news"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for b.Loop() {
+		if _, err := sub.Receive(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkNewConn(b *testing.B) {
 	b.ReportAllocs()
 	fc := &FakeConn{}

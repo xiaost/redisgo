@@ -2,6 +2,9 @@ package redisgo
 
 import (
 	"bufio"
+	"math"
+	"net"
+	"reflect"
 	"strconv"
 	"sync"
 	"time"
@@ -51,8 +54,9 @@ func bulkSize(n int) int {
 //   - float32, float64
 //   - []string, [][]byte, []bool, []int, []int32, []int64, []uint32, []uint64, []float32, []float64, []any
 //   - map[string]string, map[string][]byte, map[string]int, map[string]int64, map[string]float64, map[string]any (scalar values)
+//   - time.Duration (nanoseconds) and net.IP (its bytes), see basicOf
 func argsInfo(args []any) (n, size int, err error) {
-	for _, a := range args {
+	for i, a := range args {
 		switch v := a.(type) {
 		case string:
 			n++
@@ -80,6 +84,9 @@ func argsInfo(args []any) (n, size int, err error) {
 		default:
 			cn, cs, err := argInfoExtra(a, 0)
 			if err != nil {
+				if err == ErrInvalidArgType {
+					err = argError(i, a)
+				}
 				return 0, 0, err
 			}
 			n += cn
@@ -87,6 +94,110 @@ func argsInfo(args []any) (n, size int, err error) {
 		}
 	}
 	return n, size, nil
+}
+
+// basicArg is a scalar argument as the basic value that is sent for it.
+type basicArg struct {
+	kind reflect.Kind // String, Int64, Uint64, Float32, Float64, or Bool
+	s    string
+	n    uint64 // the integer, the bits of the float, or 1 for true
+}
+
+// basicOf returns the scalar a as a basicArg. A time.Duration is sent as
+// nanoseconds and a net.IP as its bytes, which Scan reads back, as go-redis
+// does; no other named type is taken, whose value to send would be a guess.
+func basicOf(a any) (basicArg, bool) {
+	switch v := a.(type) {
+	case string:
+		return strArg(v), true
+	case []byte:
+		return strArg(ss(v)), true
+	case net.IP:
+		return strArg(ss(v)), true
+	case bool:
+		if v {
+			return basicArg{kind: reflect.Bool, n: 1}, true
+		}
+		return basicArg{kind: reflect.Bool}, true
+	case int:
+		return intArg(int64(v)), true
+	case int8:
+		return intArg(int64(v)), true
+	case int16:
+		return intArg(int64(v)), true
+	case int32:
+		return intArg(int64(v)), true
+	case int64:
+		return intArg(v), true
+	case time.Duration:
+		return intArg(int64(v)), true
+	case uint:
+		return uintArg(uint64(v)), true
+	case uint8:
+		return uintArg(uint64(v)), true
+	case uint16:
+		return uintArg(uint64(v)), true
+	case uint32:
+		return uintArg(uint64(v)), true
+	case uint64:
+		return uintArg(v), true
+	case float32:
+		return basicArg{kind: reflect.Float32, n: math.Float64bits(float64(v))}, true
+	case float64:
+		return floatArg(v), true
+	}
+	return basicArg{}, false
+}
+
+// size returns an upper bound of the encoded size of b.
+func (b *basicArg) size() int {
+	switch b.kind {
+	case reflect.String:
+		return bulkSize(len(b.s))
+	case reflect.Bool:
+		return maxBoolBulk
+	case reflect.Float32, reflect.Float64:
+		return maxFloatBulk
+	}
+	return maxIntBulk
+}
+
+func appendBasicArg(b []byte, a any) []byte {
+	v, _ := basicOf(a) // argsInfo checked a
+	switch v.kind {
+	case reflect.String:
+		return appendBulkString(b, v.s)
+	case reflect.Bool:
+		return appendBulkBool(b, v.n != 0)
+	case reflect.Int64:
+		return appendBulkInt(b, int64(v.n))
+	case reflect.Uint64:
+		return appendBulkUint(b, v.n)
+	case reflect.Float32:
+		return appendBulkFloat(b, math.Float64frombits(v.n), 32)
+	case reflect.Float64:
+		return appendBulkFloat(b, math.Float64frombits(v.n), 64)
+	}
+	return b
+}
+
+func (w *cmdWriter) writeBasicArg(a any) error {
+	v, _ := basicOf(a) // argsInfo checked a
+	switch v.kind {
+	case reflect.String:
+		return w.writeBulkString(v.s)
+	case reflect.Bool:
+		return w.writeBulkBool(v.n != 0)
+	case reflect.Int64:
+		return w.writeBulkInt(int64(v.n))
+	case reflect.Uint64:
+		return w.writeBulkUint(v.n)
+	case reflect.Float32:
+		return w.writeBulkFloat(math.Float64frombits(v.n), 32)
+	case reflect.Float64:
+		return w.writeBulkFloat(math.Float64frombits(v.n), 64)
+	}
+	return nil
 }
 
 // flatArgs wraps a caller's []any slice so internal wrappers (such as
@@ -176,13 +287,16 @@ func argInfoExtra(a any, depth int) (n, size int, err error) {
 			size += bulkSize(len(k)) + vsz
 		}
 	default:
+		if b, ok := basicOf(a); ok {
+			return 1, b.size(), nil
+		}
 		return 0, 0, ErrInvalidArgType
 	}
 	return n, size, nil
 }
 
 func argInfoElem(a any, depth int) (int, int, error) {
-	if sz, err := scalarArgSize(a); err == nil {
+	if sz, ok := plainArgSize(a); ok {
 		return 1, sz, nil
 	}
 	if s, ok := a.([]string); ok {
@@ -196,24 +310,34 @@ func argInfoElem(a any, depth int) (int, int, error) {
 }
 
 func scalarArgSize(a any) (int, error) {
+	if sz, ok := plainArgSize(a); ok {
+		return sz, nil
+	}
+	if b, ok := basicOf(a); ok {
+		return b.size(), nil
+	}
+	return 0, ErrInvalidArgType
+}
+
+// plainArgSize returns the size bound of a scalar of a type the type switches list.
+func plainArgSize(a any) (int, bool) {
 	switch v := a.(type) {
 	case string:
-		return bulkSize(len(v)), nil
+		return bulkSize(len(v)), true
 	case []byte:
-		return bulkSize(len(v)), nil
+		return bulkSize(len(v)), true
 	case bool:
-		return maxBoolBulk, nil
+		return maxBoolBulk, true
 	case int, int64, uint, uint64:
-		return maxIntBulk, nil
+		return maxIntBulk, true
 	case int8, int16, int32, uint8, uint16, uint32:
-		return maxInt32Bulk, nil
+		return maxInt32Bulk, true
 	case float32, float64:
-		return maxFloatBulk, nil
+		return maxFloatBulk, true
 	case time.Time:
-		return maxTimeBulk, nil
-	default:
-		return 0, ErrInvalidArgType
+		return maxTimeBulk, true
 	}
+	return 0, false
 }
 
 // cmdSize returns an upper bound of the encoded size of a command,
@@ -351,6 +475,8 @@ func appendArgExtra(b []byte, a any) []byte {
 			b = appendBulkString(b, k)
 			b = appendScalarArg(b, val)
 		}
+	default:
+		return appendBasicArg(b, a)
 	}
 	return b
 }
@@ -390,7 +516,7 @@ func appendScalarArg(b []byte, a any) []byte {
 	case time.Time:
 		return appendBulkTime(b, v)
 	}
-	return b
+	return appendBasicArg(b, a)
 }
 
 func appendBulkBool(b []byte, v bool) []byte {
@@ -743,6 +869,8 @@ func (w *cmdWriter) writeArgExtra(a any) error {
 				return err
 			}
 		}
+	default:
+		return w.writeBasicArg(a)
 	}
 	return nil
 }
@@ -782,5 +910,5 @@ func (w *cmdWriter) writeScalarArg(a any) error {
 	case time.Time:
 		return w.writeBulkTime(v)
 	}
-	return nil
+	return w.writeBasicArg(a)
 }

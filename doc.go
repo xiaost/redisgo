@@ -1,5 +1,6 @@
 // Package redisgo is a zero-dependency Redis client (RESP2) with safe defaults
-// and allocation-free hot paths.
+// and allocation-free hot paths. It talks to a single Redis server: Cluster,
+// Sentinel, and RESP3 are not supported.
 //
 // Create a [Client] with [Open] or [OpenURL] and share it across goroutines:
 //
@@ -15,9 +16,9 @@
 //	s, err := client.String(ctx, "GET", "key") // ErrNil if the key is missing
 //
 // Use [Client.Pipeline] to batch commands, [Client.Tx] and [Client.Watch] for
-// transactions, and [Client.Scan] with [Cmd] to unpack a reply into typed
-// destinations. A [Conn] is a single connection with the same command methods,
-// not safe for concurrent use.
+// transactions, [Client.Scan] with [Cmd] to unpack a reply into typed
+// destinations, and [Client.Subscribe] for Pub/Sub. A [Conn] is a single
+// connection with the same command methods, not safe for concurrent use.
 //
 // # Arguments
 //
@@ -25,23 +26,28 @@
 // size, and time.Time. []string, [][]byte, []bool, []int, []int32, []int64,
 // []uint32, []uint64, []float32, []float64, []any, and map[string]T with T
 // string, []byte, int, int64, float64, or any (holding scalars) are flattened
-// into separate arguments. Other types fail with [ErrInvalidArgType].
+// into separate arguments. A time.Duration is sent as nanoseconds and a
+// net.IP as its bytes, which Scan reads back. Other types fail with
+// [ErrInvalidArgType], other named types included: convert them.
 //
-// # Allocations
+// # Convenience and allocations
 //
-// Getters return values the caller owns. Typical allocations per call:
+// The getters return values the caller owns, which is the simple and safe
+// default. Where a hot path must not allocate, there is a scoped alternative:
 //
 //   - [Client.Exec], [Client.OK], [Client.Int64], [Client.Float64], and
 //     [Client.Bool] do not allocate.
-//   - [Client.String] and [Client.Bytes] allocate only the returned value.
-//   - [Client.AppendBytes] does not allocate when the caller's buffer has room.
-//   - [Client.WithReply] with [Reply.RawBytes] reads the reply in place; the
+//   - [Client.String] and [Client.Bytes] allocate the returned value.
+//     [Client.AppendBytes] appends to the caller's buffer instead, and
+//     [Client.WithReply] with [Reply.RawBytes] reads the reply in place; the
 //     bytes are valid only inside the callback.
-//   - [Client.Scan] does not allocate for numeric and bool destinations, plain
-//     or [Optional], and for reused *[]byte destinations.
 //   - [Client.Strings], [Client.BytesSlice], and [Client.StringMap] allocate
 //     what they return; [Reply.Array] inside [Client.WithReply] reads the
 //     elements in place.
+//   - [Client.Scan] does not allocate for numeric and bool destinations, plain
+//     or [Optional], and for reused *[]byte destinations.
+//   - [Subscription.Receive] copies each message; [Conn.RecvReply] reads it in
+//     place.
 //
 // The same applies to [Conn] and the Recv methods of [Pipeline]. A reply over
 // 64KB, or over [WithReadBuffer] if larger, also allocates a temporary read
@@ -49,8 +55,16 @@
 //
 // # Contexts and timeouts
 //
-// A context deadline bounds the wait for a pooled connection and every read
-// and write of the call, together with [WithReadTimeout] and
-// [WithWriteTimeout]. Canceling the context ends that wait but does not
-// interrupt I/O in progress, except a blocked read in [Conn.RecvReply].
+// [WithReadTimeout] and [WithWriteTimeout] bound each reply and each write,
+// and a context deadline bounds the whole call, the wait for a pooled
+// connection included; whichever comes first applies. A blocking command such
+// as BLPOP or XREAD BLOCK adds its own timeout to the read timeout, or
+// removes the read timeout if it blocks forever, so it needs no setup.
+//
+// Canceling the context ends the wait for a connection, for the reply to a
+// blocking command, and for a message in [Subscription.Receive] or
+// [Conn.RecvReply]. [Client.Close] ends them too, but for a message in
+// Conn.RecvReply and on a Conn of [Client.Dial]. Other I/O in progress runs
+// to its timeout. Watching a context that can be canceled makes a blocking
+// command allocate.
 package redisgo

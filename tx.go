@@ -56,7 +56,7 @@ func (tx *Tx) SendEvalSHA(sc *Script, keys []string, args ...any) {
 		return
 	}
 	if sc == nil {
-		tx.err = ErrInvalidArgType
+		tx.err = errNilScript
 		return
 	}
 	tx.Send("EVALSHA", sc.hash, len(keys), keys, flatArgs(args))
@@ -68,7 +68,7 @@ func (tx *Tx) SendEval(sc *Script, keys []string, args ...any) {
 		return
 	}
 	if sc == nil {
-		tx.err = ErrInvalidArgType
+		tx.err = errNilScript
 		return
 	}
 	tx.Send("EVAL", sc.src, len(keys), keys, flatArgs(args))
@@ -161,7 +161,7 @@ func (tx *Tx) Exec() error {
 			}
 		}
 	} else {
-		elemErr = ErrTypeMismatch
+		elemErr = errGot[r.t]
 	}
 	tx.c.done()
 	return elemErr
@@ -170,7 +170,8 @@ func (tx *Tx) Exec() error {
 // ExecScan commits the transaction and unpacks the EXEC reply array strictly
 // positionally into dest using Reply.ScanElements. Passing nil skips a command
 // result while still surfacing any RedisError in that slot. An unpacking error
-// does not undo the commit.
+// does not undo the commit. ExecReply reads the replies in place, for nested
+// replies or to avoid copies.
 func (tx *Tx) ExecScan(dest ...any) error {
 	r, err := tx.execRaw()
 	if err != nil {
@@ -181,11 +182,12 @@ func (tx *Tx) ExecScan(dest ...any) error {
 	return err
 }
 
-// ExecReply commits the transaction and passes the EXEC array Reply to fn.
+// ExecReply commits the transaction and passes the EXEC array Reply to fn, to
+// read the replies in place or to read nested ones; ExecScan is simpler.
 // Do not retain *Reply or slices from RawBytes or Array beyond fn.
 func (tx *Tx) ExecReply(fn func(r *Reply) error) error {
 	if fn == nil {
-		return ErrInvalidArgType
+		return errNilFunc
 	}
 	r, err := tx.execRaw()
 	if err != nil {
@@ -211,6 +213,7 @@ func (tx *Tx) Discard() error {
 	if tx.c.writes == tx.writesBefore && tx.preBuffered == 0 && tx.c.Err() == nil {
 		tx.c.bw.Reset(tx.c.conn)
 		tx.c.pd = 0
+		tx.c.br.block, tx.c.blockIn = 0, 0
 		tx.c.state = tx.preState
 		tx.c.ends = tx.preEnds
 		tx.c.endsIn = tx.preEndsIn

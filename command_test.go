@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"math"
+	"net"
 	"strconv"
 	"strings"
 	"testing"
@@ -146,8 +149,9 @@ func TestCommandInvalidArg(t *testing.T) {
 		cyc,
 		deep,
 	} {
-		if _, _, err := argsInfo([]any{"k", a}); err != ErrInvalidArgType {
-			t.Errorf("%T: expect ErrInvalidArgType, got %v", a, err)
+		_, _, err := argsInfo([]any{"k", a})
+		if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), "args[1] (") {
+			t.Errorf("%T: expect ErrInvalidArgType naming args[1], got %v", a, err)
 		}
 	}
 }
@@ -155,7 +159,7 @@ func TestCommandInvalidArg(t *testing.T) {
 func TestSendInvalidArgKeepsConn(t *testing.T) {
 	ctx := context.Background()
 	c := newTestConn("+PONG\r\n", 0)
-	if err := c.Send(ctx, "SET", "k", struct{}{}); err != ErrInvalidArgType {
+	if err := c.Send(ctx, "SET", "k", struct{}{}); !errors.Is(err, ErrInvalidArgType) {
 		t.Fatal(err)
 	}
 	if c.Err() != nil || c.pd != 0 || c.bw.Buffered() != 0 {
@@ -425,5 +429,165 @@ func BenchmarkCommand(b *testing.B) {
 		args := []any{a1, a2}
 		n, _, _ := argsInfo(args)
 		buf = appendCommand(buf[:0], cmd, n, args)
+	}
+}
+
+type (
+	testID     int64
+	testStatus string
+	testRaw    []byte
+	testTTL    time.Duration
+	testOctet  uint8
+	testOctets []testOctet
+	testLevel  int
+)
+
+func (testLevel) String() string { return "level" }
+
+func TestCommandDurationAndIP(t *testing.T) {
+	// A time.Duration is sent as nanoseconds and a net.IP as its bytes,
+	// wherever a scalar is: as an argument, in []any, and as a
+	// map[string]any value.
+	ip := net.ParseIP("192.0.2.1")
+	got := encode(t, "CMD", time.Minute, ip, net.IP{10, 0, 0, 1}, net.IP(nil),
+		[]any{-time.Second, []any{ip}},
+		map[string]any{"ttl": time.Duration(math.MinInt64)}, map[string]any{"ip": ip})
+	want := tcmd(tstr("CMD"), tstr("60000000000"), tstr(string(ip)), tstr("\n\x00\x00\x01"), tstr(""),
+		tstr("-1000000000"), tstr(string(ip)),
+		tstr("ttl"), tstr("-9223372036854775808"), tstr("ip"), tstr(string(ip)))
+	if got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	if len(ip) != net.IPv6len {
+		t.Fatalf("expect the 16 bytes of an IP, got %d", len(ip))
+	}
+
+	// Commands past maxCmdBuf are streamed by a second encoder, through a
+	// chunk buffer or straight into a large bufio.Writer.
+	big := strings.Repeat("x", maxCmdBuf+1)
+	args := []any{big, time.Duration(math.MaxInt64), ip, map[string]any{"k": time.Second},
+		[]any{time.Duration(-7), []any{ip, map[string]any{"ip": ip}}}}
+	n, _, err := argsInfo(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{256, maxCmdBuf} {
+		var streamed bytes.Buffer
+		bw := bufio.NewWriterSize(&streamed, size)
+		if err := writeCommand(bw, "CMD", n, args); err != nil {
+			t.Fatal(err)
+		}
+		if err := bw.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if want := string(appendCommand(nil, "CMD", n, args)); streamed.String() != want {
+			t.Fatalf("streamed encoding through a %d-byte writer differs from the buffered one", size)
+		}
+	}
+
+	// They cost no allocation, like the basic types. The values are not
+	// constants, which convert to an interface without allocating whether
+	// or not the argument escapes.
+	c := newTestConn(strings.Repeat("+OK\r\n", 102), 0)
+	ctx := context.Background()
+	ttl := time.Duration(time.Now().UnixNano())
+	addr := net.IP(strconv.AppendInt(nil, int64(ttl), 10))
+	nested := []any{"nested", ttl, []any{addr}}
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := c.Exec(ctx, "HSET", "host", "ttl", ttl, "ip", addr, nested); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("time.Duration and net.IP args: expect 0 allocs, got %v", allocs)
+	}
+
+	// No other named type is taken, whatever is under it and whatever its
+	// methods: what to send for it would be a guess.
+	for _, v := range []any{
+		testID(1), testStatus("on"), testRaw("raw"), testTTL(time.Second), testLevel(7), testOctets{1},
+		time.March, json.Number("1.50"), json.RawMessage(`{"a":1}`), net.HardwareAddr{1, 2},
+		[]time.Duration{time.Second}, []net.IP{ip}, &ttl, &ip,
+	} {
+		for _, args := range [][]any{{"k", v}, {[]any{"k", v}}, {map[string]any{"k": v}}} {
+			if _, _, err := argsInfo(args); !errors.Is(err, ErrInvalidArgType) {
+				t.Errorf("%T in %T: expect ErrInvalidArgType, got %v", v, args[len(args)-1], err)
+			}
+		}
+	}
+	if err := c.Exec(ctx, "CLIENT", testStatus("REPLY"), "OFF"); !errors.Is(err, ErrInvalidArgType) || c.Err() != nil {
+		t.Fatalf("expect ErrInvalidArgType and a usable conn, got %v, conn error %v", err, c.Err())
+	}
+}
+
+func TestCommandArgErrorDetail(t *testing.T) {
+	cyclicMap := map[string]any{}
+	cyclicMap["self"] = cyclicMap
+	for _, tc := range []struct {
+		args []any
+		want string
+	}{
+		{[]any{"k", struct{}{}}, "args[1] (struct {}): unsupported type"},
+		{[]any{nil}, "args[0] (nil): unsupported type"},
+		{[]any{"k", "EX", time.Time{}, struct{}{}}, "args[3] (struct {}): unsupported type"},
+		{[]any{[]any{"a", struct{}{}}}, "args[0] ([]interface {}): holds struct {}: unsupported type"},
+		{[]any{map[string]any{"k": []int{1}}}, "args[0] (map[string]interface {}): holds []int: unsupported type"},
+		{[]any{[]time.Duration{1}}, "args[0] ([]time.Duration): unsupported type"},
+		{[]any{&struct{}{}}, "args[0] (*struct {}): unsupported type"},
+		{[]any{map[string]any{"k": struct{}{}}}, "args[0] (map[string]interface {}): holds struct {}: unsupported type"},
+		{[]any{cyclicMap}, "args[0] (map[string]interface {}): holds map[string]interface {}: unsupported type"},
+		{[]any{[]any{cyclicMap}}, "args[0] ([]interface {}): holds map[string]interface {}: holds map[string]interface {}: unsupported type"},
+		// A named type is not taken, nor is a slice of one flattened or
+		// taken for bytes.
+		{[]any{"k", testID(1)}, "args[1] (redisgo.testID): unsupported type"},
+		{[]any{[]any{testLevel(1)}}, "args[0] ([]interface {}): holds redisgo.testLevel: unsupported type"},
+		{[]any{[]testID{1}}, "args[0] ([]redisgo.testID): unsupported type"},
+		{[]any{testOctets{1}}, "args[0] (redisgo.testOctets): unsupported type"},
+		{[]any{[]any{[]testOctet{1}}}, "args[0] ([]interface {}): holds []redisgo.testOctet: unsupported type"},
+	} {
+		_, _, err := argsInfo(tc.args)
+		if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: got %v, want %q", tc.args, err, tc.want)
+		}
+	}
+
+	// The index counts the caller's arguments, not those a Script adds.
+	c := newTestConn("+OK\r\n", 0)
+	ctx := context.Background()
+	sc := NewScript("return 1")
+	err := c.Run(ctx, sc.Cmd([]string{"key"}, "ok", struct{}{}))
+	if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), "args[1] (struct {})") {
+		t.Fatalf("script args: got %v", err)
+	}
+	pipe, _ := c.Pipeline(ctx)
+	pipe.SendEvalSHA(sc, nil, struct{}{})
+	if err := pipe.Err(); !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), "args[0] (struct {})") {
+		t.Fatalf("pipeline script args: got %v", err)
+	}
+	if c.Err() != nil || c.Pending() != 0 {
+		t.Fatalf("rejected args must not touch the conn: err=%v pending=%d", c.Err(), c.Pending())
+	}
+}
+
+func TestInvalidArgErrorsNameTheArgument(t *testing.T) {
+	ctx := context.Background()
+	c := newTestConn("+OK\r\n", 0)
+	cli, err := Open("", WithDialer(func(context.Context) (*Conn, error) { return newTestConn("+OK\r\n", 0), nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	pipe, _ := c.Pipeline(ctx)
+	for want, err := range map[string]error{
+		"nil callback":                     cli.WithConn(ctx, nil),
+		"nil Script":                       cli.LoadScript(ctx, nil),
+		"no keys to watch":                 cli.Watch(ctx, nil, func(*Conn) error { return nil }),
+		"Command without a name or Script": c.Run(ctx, Command{}),
+		"negative Skip count":              pipe.Skip(-1),
+		"subcommand of CLIENT and SCRIPT":  c.Exec(ctx, "CLIENT", 1),
+	} {
+		if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), want) {
+			t.Errorf("got %v, want ErrInvalidArgType with %q", err, want)
+		}
 	}
 }

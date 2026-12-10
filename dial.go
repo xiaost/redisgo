@@ -130,6 +130,9 @@ func dialWithOptions(ctx context.Context, addr string, o dialOptions) (*Conn, er
 	if addr == "" {
 		return nil, errors.New("redisgo: empty address")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if o.network == "" {
 		o.network = "tcp"
 	}

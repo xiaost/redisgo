@@ -142,7 +142,7 @@ func TestScriptLoadRunWithReplyAndPipeline(t *testing.T) {
 	}); err != nil || got != "val" {
 		t.Fatalf("WithReply got %q err=%v", got, err)
 	}
-	if err := cli.LoadScript(ctx, nil); err != ErrInvalidArgType {
+	if err := cli.LoadScript(ctx, nil); !errors.Is(err, ErrInvalidArgType) {
 		t.Fatalf("expect ErrInvalidArgType for nil script, got %v", err)
 	}
 

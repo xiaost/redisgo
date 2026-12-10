@@ -90,8 +90,9 @@ var defaultDialOptions = dialOptions{
 }
 
 var defaultClientOptions = clientOptions{
-	dial:    defaultDialOptions,
-	maxIdle: 16,
+	dial:        defaultDialOptions,
+	maxIdle:     16,
+	maxIdleTime: 5 * time.Minute,
 }
 
 func applyConnOptions(base connOptions, ops []ConnOption) (connOptions, error) {
@@ -201,8 +202,9 @@ func WithWriteBuffer(sz int) ConnOption {
 	})
 }
 
-// WithReadTimeout sets the per-reply read timeout of a connection (default 30s).
-// Zero disables the read timeout, as Pub/Sub and long blocking commands need.
+// WithReadTimeout sets the read timeout of each reply (default 30s). Zero
+// disables it. A blocking command such as BLPOP or XREAD BLOCK gets its own
+// timeout on top, or no read timeout if it blocks forever.
 func WithReadTimeout(t time.Duration) ConnOption {
 	return connOptionFunc(func(o *connOptions) {
 		o.rtimeout = t
@@ -308,9 +310,10 @@ func WithMaxActive(n int) Option {
 	})
 }
 
-// WithMaxIdleTime sets the maximum duration a connection may stay idle in the pool,
-// checked when it is next borrowed.
-// Zero (default) disables idle expiration and avoids reading the clock on the hot path.
+// WithMaxIdleTime replaces a pooled connection unused for longer than t
+// instead of reusing it (default 5m; zero disables it). Keep t below any
+// server or proxy idle timeout. WithHealthCheck also catches other broken
+// connections, at the cost of a round trip.
 func WithMaxIdleTime(t time.Duration) Option {
 	return clientOptionFunc(func(o *clientOptions) {
 		o.maxIdleTime = t
@@ -326,9 +329,10 @@ func WithMaxConnTime(t time.Duration) Option {
 	})
 }
 
-// WithHealthCheck probes pooled connections with PING when borrowed after having
-// been idle for at least interval. Zero (default) disables health checking and
-// avoids reading the clock on the hot path.
+// WithHealthCheck PINGs a pooled connection unused for interval before
+// reusing it. Zero (default) disables it. Each probe costs a round trip: use
+// it to catch connections broken by a restart or failover, which
+// WithMaxIdleTime does not.
 func WithHealthCheck(interval time.Duration) Option {
 	return clientOptionFunc(func(o *clientOptions) {
 		o.healthCheck = interval

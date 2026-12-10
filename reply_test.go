@@ -5,9 +5,11 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // chunkConn serves a fixed RESP stream in reads of at most chunk bytes,
@@ -482,5 +484,276 @@ func TestReplyOptionalBytesPreservesCap(t *testing.T) {
 	}
 	if &opt.Value[:cap(opt.Value)][0] != ptr {
 		t.Fatal("Optional[[]byte] reallocated backing buffer instead of preserving capacity")
+	}
+}
+
+func TestScanPairs(t *testing.T) {
+	ctx := context.Background()
+	zrange := "*4\r\n" + tstr("u2") + tstr("-2.25") + tstr("u1") + tstr("1.5")
+	hgetall := "*4\r\n" + tstr("name") + tstr("alice") + tstr("nick") + "$-1\r\n"
+	c := newTestConn(zrange+hgetall+"*0\r\n*0\r\n*-1\r\n*3\r\n"+tstr("a")+tstr("1")+tstr("b")+
+		"*2\r\n"+tstr("a")+tstr("x")+
+		"*2\r\n"+zrange+"*-1\r\n", 0)
+
+	// The order of the reply is kept, which a map destination loses.
+	var zms []ZMember
+	if err := c.Scan(ctx, Cmd("ZRANGE", "rank", 0, -1, "WITHSCORES"), &zms); err != nil {
+		t.Fatal(err)
+	}
+	if len(zms) != 2 || zms[0] != (ZMember{"u2", -2.25}) || zms[1] != (ZMember{"u1", 1.5}) {
+		t.Fatalf("ZMember scan got %+v", zms)
+	}
+	var fvs []FieldValue
+	if err := c.Scan(ctx, Cmd("HGETALL", "user"), &fvs); err != nil {
+		t.Fatal(err)
+	}
+	if len(fvs) != 2 || fvs[0] != (FieldValue{"name", "alice"}) || fvs[1] != (FieldValue{"nick", ""}) {
+		t.Fatalf("FieldValue scan got %+v", fvs)
+	}
+
+	// An empty array is an empty slice, a nil reply is ErrNil.
+	zms, fvs = nil, nil
+	if err := c.Scan(ctx, Cmd("ZRANGE", "none", 0, -1, "WITHSCORES"), &zms); err != nil || zms == nil || len(zms) != 0 {
+		t.Fatalf("empty ZMember scan: %v %v", zms, err)
+	}
+	if err := c.Scan(ctx, Cmd("HGETALL", "none"), &fvs); err != nil || fvs == nil || len(fvs) != 0 {
+		t.Fatalf("empty FieldValue scan: %v %v", fvs, err)
+	}
+	if err := c.Scan(ctx, Cmd("ZRANGE", "nil"), &zms); err != ErrNil {
+		t.Fatalf("expect ErrNil, got %v", err)
+	}
+
+	// Malformed pairs are a type mismatch that names the destination.
+	err := c.Scan(ctx, Cmd("HGETALL", "odd"), &fvs)
+	if !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), "dest[0] (*[]redisgo.FieldValue): odd number of elements") {
+		t.Fatalf("odd pairs: got %v", err)
+	}
+	var numErr *strconv.NumError
+	err = c.Scan(ctx, Cmd("ZRANGE", "bad", 0, -1, "WITHSCORES"), &zms)
+	if !errors.As(err, &numErr) || !strings.Contains(err.Error(), "dest[0] (*[]redisgo.ZMember): strconv.ParseFloat") {
+		t.Fatalf("expect the *strconv.NumError of a score that is not a number, got %v", err)
+	}
+
+	// As an element of an EXEC reply, with nil for a nil element.
+	fvs = []FieldValue{{"stale", "stale"}}
+	if err := c.WithReply(ctx, Cmd("EXEC"), func(r *Reply) error {
+		return r.ScanElements(&zms, &fvs)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(zms) != 2 || zms[0].Member != "u2" || fvs != nil {
+		t.Fatalf("ScanElements pairs: %+v %+v", zms, fvs)
+	}
+
+	// An array per member and score, as ZMPOP and BZMPOP reply, with nil
+	// for a nil reply.
+	c = newTestConn("*2\r\n"+tstr("zset")+"*2\r\n*2\r\n"+tstr("a")+tstr("1")+"*2\r\n"+tstr("b")+tstr("2.5")+
+		"*2\r\n"+tstr("zset")+"*1\r\n*2\r\n"+tstr("c")+tstr("3")+
+		"*2\r\n"+tstr("zset")+"$-1\r\n"+
+		"*2\r\n*2\r\n"+tstr("a")+tstr("1")+"*3\r\n"+tstr("b")+tstr("2")+tstr("c")+
+		"*2\r\n*2\r\n"+tstr("a")+tstr("1")+tstr("b"), 0)
+	var key string
+	if err := c.Scan(ctx, Cmd("ZMPOP", 1, "zset", "MIN", "COUNT", 2), &key, &zms); err != nil {
+		t.Fatal(err)
+	}
+	if key != "zset" || len(zms) != 2 || zms[0] != (ZMember{"a", 1}) || zms[1] != (ZMember{"b", 2.5}) {
+		t.Fatalf("ZMPOP got %q %+v", key, zms)
+	}
+	if err := c.Scan(ctx, Cmd("BZMPOP", 0, 1, "zset", "MIN"), &key, &zms); err != nil || len(zms) != 1 || zms[0] != (ZMember{"c", 3}) {
+		t.Fatalf("BZMPOP got %+v %v", zms, err)
+	}
+	if err := c.Scan(ctx, Cmd("ZMPOP", 1, "zset", "MIN"), &key, &zms); err != nil || zms != nil {
+		t.Fatalf("expect nil for a nil element, got %+v %v", zms, err)
+	}
+	for _, want := range []string{"not an array of a member and a score", "got a bulk string"} {
+		err := c.Scan(ctx, Cmd("ZMPOP", 1, "zset", "MIN"), &zms)
+		if !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), "dest[0] (*[]redisgo.ZMember): "+want) {
+			t.Fatalf("expect a type mismatch of dest[0]: %s, got %v", want, err)
+		}
+	}
+	c = newTestConn("*1\r\n*2\r\n$-1\r\n"+tstr("1")+"*1\r\n*2\r\n"+tstr("a")+tstr("x"), 0)
+	if err := c.Scan(ctx, Cmd("ZMPOP", 1, "zset", "MIN"), &zms); err != ErrNil {
+		t.Fatalf("expect ErrNil for a nil member, got %v", err)
+	}
+	if err := c.Scan(ctx, Cmd("ZMPOP", 1, "zset", "MIN"), &zms); !errors.As(err, &numErr) {
+		t.Fatalf("expect the *strconv.NumError of a score that is not a number, got %v", err)
+	}
+
+	// Elements that make no pair: a nil member or score and an error of the
+	// server come back as they are, and an element that is no array is a
+	// type mismatch of its destination.
+	c = newTestConn("*2\r\n$-1\r\n"+tstr("1")+"*2\r\n"+tstr("m")+"$-1\r\n"+
+		"*2\r\n-ERR boom\r\n"+tstr("v")+"*2\r\n"+tstr("f")+"-ERR boom\r\n"+
+		"*2\r\n"+tstr("bulk")+"*0\r\n", 0)
+	for _, want := range []error{ErrNil, ErrNil} {
+		if err := c.Scan(ctx, Cmd("ZRANGE", "rank", 0, -1, "WITHSCORES"), &zms); err != want {
+			t.Fatalf("expect %v, got %v", want, err)
+		}
+	}
+	for range 2 {
+		if err := c.Scan(ctx, Cmd("HGETALL", "user"), &fvs); err != RedisError("ERR boom") {
+			t.Fatalf("expect the RedisError of the element, got %v", err)
+		}
+	}
+	err = c.WithReply(ctx, Cmd("EXEC"), func(r *Reply) error { return r.ScanElements(&fvs, &zms) })
+	if !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), "dest[0] (*[]redisgo.FieldValue): got a bulk string") {
+		t.Fatalf("expect a type mismatch of dest[0], got %v", err)
+	}
+}
+
+func TestScanDurationAndIP(t *testing.T) {
+	ctx := context.Background()
+	ip := net.ParseIP("192.0.2.1")
+	hmget := "*2\r\n" + tstr("90000000000") + tstr(string(ip))
+	c := newTestConn(hmget+":-1500\r\n"+tstr("\n\x00\x00\x01")+"*2\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n"+
+		tstr("1m30s")+"*1\r\n*0\r\n*1\r\n*0\r\n"+hmget+strings.Repeat(":7\r\n", 101), 0)
+
+	// As they are sent: from nanoseconds, in a bulk string or an integer,
+	// and from the bytes, into the capacity there is.
+	var (
+		d   time.Duration
+		got = make(net.IP, 0, net.IPv6len)
+	)
+	buf := got[:1]
+	if err := c.Scan(ctx, Cmd("HMGET", "host", "ttl", "ip"), &d, &got); err != nil || d != 90*time.Second || !got.Equal(ip) || &buf[0] != &got[0] {
+		t.Fatalf("got %v, %v, %v", d, got, err)
+	}
+	if err := c.Scan(ctx, Cmd("TTL", "k"), &d); err != nil || d != -1500 {
+		t.Fatalf("got %v, %v", d, err)
+	}
+	if err := c.Scan(ctx, Cmd("GET", "ip"), &got); err != nil || !got.Equal(net.IP{10, 0, 0, 1}) {
+		t.Fatalf("got %v, %v", got, err)
+	}
+
+	// A nil element leaves the zero value, and a nil reply is ErrNil.
+	if err := c.Scan(ctx, Cmd("HMGET", "host", "ttl", "ip"), &d, &got); err != nil || d != 0 || got != nil {
+		t.Fatalf("got %v, %v, %v", d, got, err)
+	}
+	if err := c.Scan(ctx, Cmd("GET", "k"), &d); err != ErrNil {
+		t.Fatalf("expect ErrNil, got %v", err)
+	}
+	if err := c.Scan(ctx, Cmd("GET", "k"), &got); err != ErrNil {
+		t.Fatalf("expect ErrNil, got %v", err)
+	}
+
+	// What is not nanoseconds does not parse, and an array is neither.
+	var numErr *strconv.NumError
+	err := c.Scan(ctx, Cmd("GET", "k"), &d)
+	if !errors.As(err, &numErr) || numErr.Num != "1m30s" || !strings.Contains(err.Error(), "dest[0] (*time.Duration): ") {
+		t.Fatalf("expect the *strconv.NumError of dest[0], got %v", err)
+	}
+	if err := c.Scan(ctx, Cmd("LRANGE", "k", 0, -1), &d); !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), "dest[0] (*time.Duration): got an array") {
+		t.Fatalf("got %v", err)
+	}
+	if err := c.Scan(ctx, Cmd("LRANGE", "k", 0, -1), &got); !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), "dest[0] (*net.IP): got an array") {
+		t.Fatalf("got %v", err)
+	}
+
+	// Nil pointers, and what Scan does not read into.
+	var ttl testTTL
+	for _, tc := range []struct {
+		dest any
+		want string
+	}{
+		{(*time.Duration)(nil), "dest[0] (*time.Duration): nil pointer"},
+		{(*net.IP)(nil), "dest[1] (*net.IP): nil pointer"},
+		{&ttl, "dest[0] (*redisgo.testTTL): unsupported type"},
+		{&[]time.Duration{}, "dest[0] (*[]time.Duration): unsupported type"},
+		{&Optional[net.IP]{}, "dest[0] (*redisgo.Optional[net.IP]): unsupported type"},
+	} {
+		dest := []any{tc.dest}
+		if strings.HasPrefix(tc.want, "dest[1]") {
+			dest = []any{&d, tc.dest}
+		}
+		var r Reply
+		r.t, r.array = ReplyArray, []Reply{{t: ReplyInteger, i: 1}, {t: ReplyBulkString, b: []byte("ip")}}
+		if err := r.ScanElements(dest...); !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("got %v, want %q", err, tc.want)
+		}
+	}
+
+	// A time.Duration costs no allocation, and neither does a net.IP that fits.
+	if err := c.Scan(ctx, Cmd("HMGET", "host", "ttl", "ip"), &d, &got); err != nil {
+		t.Fatal(err)
+	}
+	cmd := Cmd("TTL", "k")
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := c.Scan(ctx, cmd, &d); err != nil || d != 7 {
+			t.Fatal(d, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expect 0 allocs, got %v", allocs)
+	}
+}
+
+func TestScanErrorDetail(t *testing.T) {
+	ctx := context.Background()
+	hmget := "*3\r\n" + tstr("alice") + tstr("abc") + "*0\r\n"
+	c := newTestConn(strings.Repeat(hmget, 8)+tstr("bulk")+tstr("bulk")+tstr("bulk")+"*0\r\n+PONG\r\n"+
+		"*2\r\n-ERR boom\r\n:1\r\n$-1\r\n", 0)
+
+	var (
+		name     string
+		age      int64
+		small    int32
+		nilInt   *int64
+		list     []string
+		optional Optional[int]
+	)
+	for _, tc := range []struct {
+		dest []any
+		base error
+		want string
+	}{
+		{[]any{&name, &age, &list, &age}, ErrTypeMismatch, "4 destinations for an array of length 3"},
+		{[]any{&name, nil, &age}, ErrTypeMismatch, "dest[2] (*int64): got an array"},
+		{[]any{&name, &small}, ErrInvalidArgType, "dest[1] (*int32): unsupported type"},
+		{[]any{&name, age}, ErrInvalidArgType, "dest[1] (int64): not a pointer"},
+		{[]any{&name, nilInt}, ErrInvalidArgType, "dest[1] (*int64): nil pointer"},
+		{[]any{&list}, ErrTypeMismatch, "dest[0] (*[]string): got an array"},
+		{[]any{nil, nil, &optional}, ErrTypeMismatch, "dest[2] (*redisgo.Optional[int]): got an array"},
+	} {
+		err := c.Scan(ctx, Cmd("HMGET", "user", "name", "age", "tags"), tc.dest...)
+		if !errors.Is(err, tc.base) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("got %v, want %v with %q", err, tc.base, tc.want)
+		}
+	}
+	// A value that does not parse: the strconv error, with its destination.
+	var numErr *strconv.NumError
+	err := c.Scan(ctx, Cmd("HMGET", "user", "name", "age"), &name, &age)
+	if !errors.As(err, &numErr) || numErr.Num != "abc" || errors.Is(err, ErrTypeMismatch) ||
+		err.Error() != `redisgo: dest[1] (*int64): strconv.ParseInt: parsing "abc": invalid syntax` {
+		t.Fatalf("expect the *strconv.NumError of dest[1], got %v", err)
+	}
+
+	// Scalars: the number of destinations, their type, and typed getters.
+	err = c.Scan(ctx, Cmd("GET", "k"), &name, &age)
+	if !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), "2 destinations for a bulk string") {
+		t.Fatalf("got %v", err)
+	}
+	err = c.Scan(ctx, Cmd("GET", "k"), &list)
+	if !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), "dest[0] (*[]string): got a bulk string") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err = c.Strings(ctx, "GET", "k"); !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), "got a bulk string") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err = c.Int64(ctx, "LRANGE", "k", 0, -1); !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), "got an array") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err = c.OK(ctx, "PING"); !errors.Is(err, ErrTypeMismatch) || !strings.Contains(err.Error(), `got a simple string "PONG"`) {
+		t.Fatalf("got %v", err)
+	}
+
+	// Errors of the server and nil replies are returned as they are.
+	if err := c.Scan(ctx, Cmd("EXEC"), &name, &age); err != RedisError("ERR boom") {
+		t.Fatalf("expect the RedisError of the element, got %v", err)
+	}
+	if err := c.Scan(ctx, Cmd("GET", "missing"), &name); err != ErrNil {
+		t.Fatalf("expect ErrNil, got %v", err)
+	}
+	if c.Err() != nil {
+		t.Fatalf("scan errors must leave the conn usable, got %v", c.Err())
 	}
 }

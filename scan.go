@@ -1,7 +1,5 @@
 package redisgo
 
-import "errors"
-
 type scanOptKind uint8
 
 const (
@@ -57,13 +55,13 @@ func buildScanOptions(opts []ScanOption, allowType bool) (scanOptions, error) {
 			hasMatch = opt.str != ""
 		case scanOptCount:
 			if opt.num < 0 {
-				return scanOptions{}, errors.New("redisgo: negative SCAN COUNT")
+				return scanOptions{}, errScanCount
 			}
 			count = opt.num
 			hasCount = opt.num > 0
 		case scanOptType:
 			if opt.str != "" && !allowType {
-				return scanOptions{}, errors.New("redisgo: WithType is only supported by ScanKeys")
+				return scanOptions{}, errScanType
 			}
 			typ = opt.str
 			hasType = opt.str != ""

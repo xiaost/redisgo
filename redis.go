@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"math"
 	"net"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,10 +39,27 @@ type Conn struct {
 	ends   uint8  // states the reply endsIn replies from now ends, see endOnSuccess
 	endsIn int
 
-	createdAt time.Time // set by Client when dialed
-
 	wtimeout time.Duration
 	wdlset   bool // a write deadline is set on conn
+
+	// Kept by Client, on the pool clock.
+	createdAt time.Duration // when it was dialed
+	usedAt    time.Duration // when it was last used, see Client.put
+	stamped   uint64        // writes at usedAt
+	blocked   bool          // a blocking command was sent since usedAt
+
+	blockIn int // replies to read until the one to the last blocking command, see blocks
+
+	// The contexts whose end interrupts the wait for the reply to a blocking
+	// command, see await. Of the call under way: ctx of the method of c, if
+	// it can be canceled, or else cctx of the Client call that borrowed c.
+	// And owner, which ends when the Client of c is closed: it calls
+	// interrupt then, until disown is called.
+	ctx, cctx, owner context.Context
+	disown           func() bool
+	amu              sync.Mutex // orders awaiting and the interrupts of a read
+	awaiting         bool       // c waits for a reply in await
+	watched          bool       // RecvReply watches ctx, which await need not then
 }
 
 // NewConn wraps an existing net.Conn as a Redis Conn. It sends no handshake;
@@ -145,10 +165,12 @@ func (c *Conn) seterr(err error) error {
 	return err
 }
 
+// ctxScope is what a call under a context changed on its Conn, to undo.
 type ctxScope struct {
 	prevLimit    time.Time
 	prevHasLimit bool
-	applied      bool
+	applied      bool // the call set ctx
+	limited      bool // and the limit
 }
 
 func (c *Conn) enterCtx(ctx context.Context) (ctxScope, error) {
@@ -165,19 +187,12 @@ func (c *Conn) enterCtxSlow(ctx context.Context) (ctxScope, error) {
 	if err := ctx.Err(); err != nil {
 		return ctxScope{}, err
 	}
-	d, ok := ctx.Deadline()
-	if !ok {
-		return ctxScope{}, nil
+	scope := ctxScope{applied: true}
+	c.ctx = ctx
+	if d, ok := ctx.Deadline(); ok && (!c.br.hasLimit || d.Before(c.br.limit)) {
+		scope.prevLimit, scope.prevHasLimit, scope.limited = c.br.limit, c.br.hasLimit, true
+		c.setLimit(d)
 	}
-	if c.br.hasLimit && !d.Before(c.br.limit) {
-		return ctxScope{}, nil
-	}
-	scope := ctxScope{
-		prevLimit:    c.br.limit,
-		prevHasLimit: c.br.hasLimit,
-		applied:      true,
-	}
-	c.setLimit(d)
 	return scope, nil
 }
 
@@ -189,11 +204,14 @@ func (c *Conn) exitCtx(scope ctxScope, err error) error {
 }
 
 func (c *Conn) exitCtxSlow(scope ctxScope, err error) error {
-	if err != nil && c.Err() != nil && c.timedOutByLimit(err) {
-		err = context.DeadlineExceeded
+	c.ctx = nil
+	if scope.limited {
+		if err != nil && c.Err() != nil && c.timedOutByLimit(err) {
+			err = context.DeadlineExceeded
+		}
+		c.br.limit = scope.prevLimit
+		c.br.hasLimit = scope.prevHasLimit
 	}
-	c.br.limit = scope.prevLimit
-	c.br.hasLimit = scope.prevHasLimit
 	return err
 }
 
@@ -241,20 +259,20 @@ func (c *Conn) Flush(ctx context.Context) error {
 
 // RecvReply flushes buffered commands, receives the next reply from Redis, and
 // passes it to fn. The Reply aliases the read buffer and is valid only until
-// fn returns. Intended for low-level Send/RecvReply loops such as Pub/Sub and
-// MONITOR.
+// fn returns. Use it for MONITOR, and for Pub/Sub that reads messages in place
+// or changes subscriptions; Client.Subscribe is simpler otherwise.
 //
 // If Redis replies with a top-level RESP error, RecvReply returns RedisError
-// without calling fn. When ctx has a Done channel (e.g. context.WithCancel),
-// canceling ctx unblocks a waiting read via SetReadDeadline and closes the
-// Conn; watching such a ctx allocates on every call. Dial with
-// WithReadTimeout(0) for Pub/Sub.
+// without calling fn. Canceling ctx interrupts the read and closes the Conn;
+// watching a ctx that can be canceled allocates on every call. The read
+// timeout applies as to any reply, so a Conn that waits for messages needs
+// WithReadTimeout(0).
 func (c *Conn) RecvReply(ctx context.Context, fn func(r *Reply) error) error {
 	if c == nil {
 		return ErrClosed
 	}
 	if fn == nil {
-		return ErrInvalidArgType
+		return errNilFunc
 	}
 	if c.hold != 0 {
 		return ErrPending
@@ -265,28 +283,19 @@ func (c *Conn) RecvReply(ctx context.Context, fn func(r *Reply) error) error {
 	}
 	var stop func() bool
 	var cancelDone chan struct{}
-	if ctx != nil && ctx.Done() != nil && c.conn != nil {
-		cancelDone = make(chan struct{})
-		c.br.canceled.Store(false)
-		nc := c.conn
-		br := &c.br
-		stop = context.AfterFunc(ctx, func() {
-			br.canceled.Store(true)
-			_ = nc.SetReadDeadline(time.Unix(1, 0))
-			close(cancelDone)
-		})
+	if ctx != nil && ctx.Done() != nil {
+		stop, cancelDone = c.interruptOn(ctx)
+		c.watched = true
 	}
 	err = c.recv(&c.reply)
-	if stop != nil {
-		if !stop() {
-			<-cancelDone
-			if err == nil {
-				c.br.dlset = true
-			} else if errors.Is(err, os.ErrDeadlineExceeded) {
-				if cerr := ctx.Err(); cerr != nil {
-					err = cerr
-				}
-			}
+	c.watched = false
+	if stop != nil && !stop() {
+		<-cancelDone
+		if err == nil && !c.br.broken {
+			c.br.dlset = true
+		} else {
+			err = ctx.Err()
+			c.seterr(err)
 		}
 		c.br.canceled.Store(false)
 	}
@@ -332,7 +341,7 @@ func (c *Conn) Pipeline(ctx context.Context) (*Pipeline, error) {
 // and abort rules.
 func (c *Conn) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 	if fn == nil {
-		return ErrInvalidArgType
+		return errNilFunc
 	}
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -509,6 +518,11 @@ func (c *Conn) recv(reply *Reply) error {
 	}
 	c.br.reclaim()
 	c.br.disarm() // the read timeout covers this reply only
+	if c.br.block != 0 {
+		if err := c.await(); err != nil {
+			return c.seterr(err)
+		}
+	}
 	if err := c.read(reply, 0); err != nil {
 		return c.seterr(err)
 	}
@@ -517,10 +531,106 @@ func (c *Conn) recv(reply *Reply) error {
 	return nil
 }
 
+// await waits for the start of a reply that a blocking command may delay,
+// for as long as the command says on top of the read timeout. The end of the
+// context of the call interrupts the wait, and so does closing the Client of
+// c. The rest of the reply is read under the read timeout.
+func (c *Conn) await() error {
+	err := c.awaitStart()
+	if c.blockIn--; c.blockIn <= 0 {
+		c.br.block = 0 // the replies to the blocking commands were read
+	}
+	return err
+}
+
+func (c *Conn) awaitStart() error {
+	if c.br.buffered() > 0 {
+		return nil
+	}
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = c.cctx
+	}
+	var stop func() bool
+	var done chan struct{}
+	if ctx != nil && ctx.Done() != nil && !c.watched {
+		stop, done = c.interruptOn(ctx)
+	}
+	if c.owner != nil {
+		c.amu.Lock()
+		c.awaiting = true
+		c.amu.Unlock()
+		if c.owner.Err() != nil {
+			c.interrupt() // which missed the wait
+		}
+	}
+	c.br.await = true
+	err := c.br.fillmore()
+	c.br.await = false
+	c.br.disarm() // the read timeout alone is for the rest
+
+	interrupted := stop != nil && !stop()
+	if interrupted {
+		<-done
+	}
+	closed := false
+	if c.owner != nil {
+		c.amu.Lock()
+		c.awaiting = false
+		c.amu.Unlock()
+		closed = c.owner.Err() != nil
+	}
+	if interrupted || closed {
+		c.br.dlset = true // maybe in the past
+		c.br.canceled.Store(false)
+		if err != nil || c.br.broken {
+			if err = ErrClosed; !closed {
+				err = ctx.Err()
+			}
+		}
+	}
+	return err
+}
+
+// interruptOn makes the end of ctx interrupt a read of c, by setting a read
+// deadline in the past. The caller calls stop when it is done reading. If
+// stop reports false, done is closed once the deadline is set, and the next
+// read that is to go on must set its own first; the caller then resets
+// canceled.
+func (c *Conn) interruptOn(ctx context.Context) (stop func() bool, done chan struct{}) {
+	done = make(chan struct{})
+	return context.AfterFunc(ctx, func() {
+		c.amu.Lock()
+		c.interruptRead()
+		c.amu.Unlock()
+		close(done)
+	}), done
+}
+
+// interrupt is called when the Client of c is closed: it ends the wait of c
+// for the reply to a blocking command, if there is one.
+func (c *Conn) interrupt() {
+	c.amu.Lock()
+	if c.awaiting {
+		c.interruptRead()
+	}
+	c.amu.Unlock()
+}
+
+// interruptRead makes a read of c in another goroutine fail, and those to
+// come until canceled is reset. The caller holds amu.
+func (c *Conn) interruptRead() {
+	c.br.canceled.Store(true)
+	if c.conn.SetReadDeadline(time.Unix(1, 0)) != nil {
+		c.br.broken = true
+		c.conn.Close() // the only way left to end the read
+	}
+}
+
 func (c *Conn) finishEnds(reply *Reply) {
 	if c.endsIn > 0 {
 		if c.endsIn--; c.endsIn == 0 && !reply.queued() && (reply.t != ReplyError || isExecAbortReply(reply)) {
-			c.state &^= c.ends // EXEC, DISCARD, UNWATCH, or EXECABORT ran
+			c.state &^= c.ends &^ multiEnding // EXEC, DISCARD, UNWATCH, RESET, or EXECABORT ran
 		}
 	}
 }
@@ -528,7 +638,7 @@ func (c *Conn) finishEnds(reply *Reply) {
 func (c *Conn) finishBulkEnd() {
 	if c.endsIn > 0 {
 		if c.endsIn--; c.endsIn == 0 {
-			c.state &^= c.ends
+			c.state &^= c.ends &^ multiEnding
 		}
 	}
 }
@@ -705,7 +815,7 @@ func (c *Conn) doCommand(cmd Command) (*Reply, error) {
 		return cmd.script.do(c, cmd.keys, cmd.args)
 	}
 	if cmd.name == "" {
-		return nil, ErrInvalidArgType
+		return nil, errNoCommand
 	}
 	return c.do(cmd.name, cmd.args)
 }
@@ -752,8 +862,7 @@ func (c *Conn) inTx() bool {
 func (c *Conn) finishReply(scope ctxScope) {
 	c.done()
 	if scope.applied {
-		c.br.limit = scope.prevLimit
-		c.br.hasLimit = scope.prevHasLimit
+		c.exitCtxSlow(scope, nil)
 	}
 }
 
@@ -852,6 +961,11 @@ func (c *Conn) recvHeader() (byte, []byte, error) {
 	}
 	c.br.reclaim()
 	c.br.disarm()
+	if c.br.block != 0 {
+		if err := c.await(); err != nil {
+			return 0, nil, c.seterr(err)
+		}
+	}
 	line, err := c.br.Readline()
 	if err != nil {
 		return 0, nil, c.seterr(err)
@@ -1090,7 +1204,7 @@ func (c *Conn) doScan(cmd Command, dest []any) error {
 
 func (c *Conn) doWithReply(cmd Command, fn func(r *Reply) error) error {
 	if fn == nil {
-		return ErrInvalidArgType
+		return errNilFunc
 	}
 	r, err := c.doCommand(cmd)
 	if err != nil {
@@ -1108,7 +1222,7 @@ func (c *Conn) doWithReply(cmd Command, fn func(r *Reply) error) error {
 
 func (c *Conn) doLoadScript(sc *Script) error {
 	if sc == nil {
-		return ErrInvalidArgType
+		return errNilScript
 	}
 	return c.doExec("SCRIPT", []any{"LOAD", sc.src})
 }
@@ -1146,9 +1260,10 @@ func (c *Conn) OK(ctx context.Context, cmd string, args ...any) (bool, error) {
 	return v, c.exitCtx(scope, err)
 }
 
-// String sends cmd and returns the reply as a string (1 alloc), or ErrNil for
-// a nil reply. To avoid the allocation, use AppendBytes, or WithReply for
-// replies up to 64KB.
+// String sends cmd and returns the reply as a string the caller owns (1
+// alloc), or ErrNil for a nil reply. Prefer it unless the allocation matters:
+// then AppendBytes reuses a buffer, and WithReply reads a reply of up to 64KB
+// in place.
 func (c *Conn) String(ctx context.Context, cmd string, args ...any) (string, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1158,9 +1273,10 @@ func (c *Conn) String(ctx context.Context, cmd string, args ...any) (string, err
 	return v, c.exitCtx(scope, err)
 }
 
-// Bytes sends cmd and returns the reply as an owned []byte (1 alloc), or ErrNil
-// for a nil reply. To avoid the allocation, use AppendBytes, or WithReply for
-// replies up to 64KB.
+// Bytes sends cmd and returns the reply as a []byte the caller owns (1 alloc),
+// or ErrNil for a nil reply. Prefer it unless the allocation matters: then
+// AppendBytes reuses a buffer, and WithReply reads a reply of up to 64KB in
+// place.
 func (c *Conn) Bytes(ctx context.Context, cmd string, args ...any) ([]byte, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1171,7 +1287,8 @@ func (c *Conn) Bytes(ctx context.Context, cmd string, args ...any) ([]byte, erro
 }
 
 // AppendBytes sends cmd and appends the reply to dst, like append. It does not
-// allocate when dst has room:
+// allocate when dst has room, which suits a hot path that keeps a buffer;
+// Bytes is simpler where a new slice per call is fine.
 //
 //	buf, err = conn.AppendBytes(ctx, buf[:0], "GET", key)
 func (c *Conn) AppendBytes(ctx context.Context, dst []byte, cmd string, args ...any) ([]byte, error) {
@@ -1223,7 +1340,9 @@ func (c *Conn) Bool(ctx context.Context, cmd string, args ...any) (bool, error) 
 	return v, c.exitCtx(scope, err)
 }
 
-// Strings sends cmd and returns the array reply as []string.
+// Strings sends cmd and returns the array reply as []string, with "" for nil
+// elements (Scan into a []Optional[string] tells those apart). Where the
+// copies matter, WithReply with Reply.Array reads the elements in place.
 func (c *Conn) Strings(ctx context.Context, cmd string, args ...any) ([]string, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1233,7 +1352,9 @@ func (c *Conn) Strings(ctx context.Context, cmd string, args ...any) ([]string, 
 	return v, c.exitCtx(scope, err)
 }
 
-// BytesSlice sends cmd and returns copied byte slices for the array reply.
+// BytesSlice sends cmd and returns the array reply as byte slices the caller
+// owns, with nil for nil elements. Where the copies matter, WithReply with
+// Reply.Array reads the elements in place.
 func (c *Conn) BytesSlice(ctx context.Context, cmd string, args ...any) ([][]byte, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1243,7 +1364,9 @@ func (c *Conn) BytesSlice(ctx context.Context, cmd string, args ...any) ([][]byt
 	return v, c.exitCtx(scope, err)
 }
 
-// StringMap sends cmd and returns a flat field/value array reply as map[string]string.
+// StringMap sends cmd and returns a flat field/value array reply, such as
+// HGETALL, as map[string]string. Scan into a []FieldValue keeps the order of
+// the reply and builds no map.
 func (c *Conn) StringMap(ctx context.Context, cmd string, args ...any) (map[string]string, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1264,7 +1387,9 @@ func (c *Conn) Run(ctx context.Context, cmd Command) error {
 }
 
 // Scan executes a Command (from Cmd or Script.Cmd) and unpacks the reply into
-// dest using Reply.Scan.
+// dest using Reply.Scan. Use it for several values at once, for values that
+// may be nil (Optional), and for a Script; for one value of a plain command
+// the typed getters, such as String and Int64, are shorter.
 func (c *Conn) Scan(ctx context.Context, cmd Command, dest ...any) error {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1274,9 +1399,11 @@ func (c *Conn) Scan(ctx context.Context, cmd Command, dest ...any) error {
 }
 
 // WithReply executes a Command (from Cmd or Script.Cmd) and passes the reply
-// to fn. If Redis replies with a top-level RESP error, WithReply returns
-// RedisError without calling fn. Inside fn, Reply.RawBytes reads the reply in
-// place, without a copy; do not retain *Reply, RawBytes, or Array beyond fn.
+// to fn, where Reply.RawBytes and Reply.Array read it in place, without a copy:
+// use it to decode a value (json.Unmarshal) or to read a nested reply. The
+// getters and Scan are simpler and return values the caller owns. If
+// Redis replies with a top-level RESP error, WithReply returns RedisError
+// without calling fn. Do not retain *Reply, RawBytes, or Array beyond fn.
 func (c *Conn) WithReply(ctx context.Context, cmd Command, fn func(r *Reply) error) error {
 	if ctx == nil || ctx.Done() == nil {
 		return c.doWithReply(cmd, fn)
@@ -1286,7 +1413,7 @@ func (c *Conn) WithReply(ctx context.Context, cmd Command, fn func(r *Reply) err
 
 func (c *Conn) withReplyCtx(ctx context.Context, cmd Command, fn func(r *Reply) error) error {
 	if fn == nil {
-		return ErrInvalidArgType
+		return errNilFunc
 	}
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1316,7 +1443,9 @@ func (c *Conn) LoadScript(ctx context.Context, sc *Script) error {
 }
 
 // ScanPage executes a single page of SCAN/SSCAN/HSCAN/ZSCAN and returns the
-// next cursor and elements. HSCAN and ZSCAN pairs are returned flat.
+// next cursor and elements. HSCAN and ZSCAN pairs are returned flat. Use it
+// to resume from a cursor kept across calls; ScanKeys, SScan, HScan, and ZScan
+// are simpler otherwise.
 func (c *Conn) ScanPage(ctx context.Context, cmd string, args ...any) (uint64, []string, error) {
 	scope, err := c.enterCtx(ctx)
 	if err != nil {
@@ -1327,6 +1456,7 @@ func (c *Conn) ScanPage(ctx context.Context, cmd string, args ...any) (uint64, [
 }
 
 // ScanKeys iterates over keys returned by Redis SCAN starting from cursor 0.
+// To resume from a cursor kept across calls, use ScanPage.
 func (c *Conn) ScanKeys(ctx context.Context, opts ...ScanOption) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
 		so, err := buildScanOptions(opts, true)
@@ -1358,6 +1488,7 @@ func (c *Conn) ScanKeys(ctx context.Context, opts ...ScanOption) iter.Seq2[strin
 }
 
 // SScan iterates over members of set key returned by Redis SSCAN.
+// To resume from a cursor kept across calls, use ScanPage.
 func (c *Conn) SScan(ctx context.Context, key string, opts ...ScanOption) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
 		so, err := buildScanOptions(opts, false)
@@ -1389,6 +1520,7 @@ func (c *Conn) SScan(ctx context.Context, key string, opts ...ScanOption) iter.S
 }
 
 // HScan iterates over field/value pairs of hash key returned by Redis HSCAN.
+// To resume from a cursor kept across calls, use ScanPage.
 func (c *Conn) HScan(ctx context.Context, key string, opts ...ScanOption) iter.Seq2[FieldValue, error] {
 	return func(yield func(FieldValue, error) bool) {
 		so, err := buildScanOptions(opts, false)
@@ -1420,6 +1552,7 @@ func (c *Conn) HScan(ctx context.Context, key string, opts ...ScanOption) iter.S
 }
 
 // ZScan iterates over member/score pairs of sorted set key returned by Redis ZSCAN.
+// To resume from a cursor kept across calls, use ScanPage.
 func (c *Conn) ZScan(ctx context.Context, key string, opts ...ScanOption) iter.Seq2[ZMember, error] {
 	return func(yield func(ZMember, error) bool) {
 		so, err := buildScanOptions(opts, false)
@@ -1535,6 +1668,11 @@ const (
 	statePush                      // after a pub/sub command or MONITOR, for good
 )
 
+// multiEnding is set in Conn.ends, with the states, by a command that ends a
+// MULTI as soon as Redis reads it, so that those sent after it are not
+// queued: EXEC, DISCARD, and RESET, but not UNWATCH. See blocks.
+const multiEnding uint8 = 1 << 7
+
 // track updates the session state of c for cmd with args, which expand to
 // n bulk strings, or rejects cmd.
 func (c *Conn) track(cmd string, n int, args []any, do bool) error {
@@ -1548,6 +1686,15 @@ func (c *Conn) track4(cmd string, n int, args []any, do bool) error {
 	switch cmd[0] | 0x20 { // lower case
 	case 'a':
 		c.change(cmd, "AUTH", "ASKING")
+	case 'b':
+		switch cmd[1] | 0x20 { // BITCOUNT and the like stop here
+		case 'l', 'r', 'z':
+			if isAny(cmd, "BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH", "BZPOPMIN", "BZPOPMAX") {
+				c.blocks(args, n-1, time.Second)
+			} else if isAny(cmd, "BLMPOP", "BZMPOP") {
+				c.blocks(args, 0, time.Second)
+			}
+		}
 	case 'c':
 		if is(cmd, "CLIENT") {
 			return c.client(n, args)
@@ -1565,7 +1712,7 @@ func (c *Conn) track4(cmd string, n int, args []any, do bool) error {
 	case 'm':
 		if is(cmd, "MULTI") {
 			c.state |= stateMulti
-			c.keep(stateMulti)
+			c.keep(stateMulti | multiEnding)
 		} else if is(cmd, "MONITOR") {
 			return c.push(do)
 		}
@@ -1578,25 +1725,115 @@ func (c *Conn) track4(cmd string, n int, args []any, do bool) error {
 		} else if is(cmd, "SCRIPT") {
 			sub, ok := nthArg(args, 0)
 			if !ok && n > 0 {
-				return ErrInvalidArgType // cannot tell SCRIPT DEBUG apart
+				return errSubcommand // cannot tell SCRIPT DEBUG apart
 			}
 			if is(sub, "DEBUG") {
 				c.state |= stateChanged
 			}
 		} else if is(cmd, "UNWATCH") && n == 0 {
-			c.endOnSuccess(stateMulti | stateWatch)
+			c.endOnSuccess(stateMulti | stateWatch | c.ends&multiEnding)
 		}
 	case 'q':
 		c.change(cmd, "QUIT")
 	case 'r':
-		c.change(cmd, "RESET", "READONLY", "READWRITE")
+		if is(cmd, "RESET") {
+			c.state |= stateChanged
+			if n == 0 {
+				c.endOnSuccess(stateMulti | stateWatch | multiEnding) // it is never queued
+			}
+		} else {
+			c.change(cmd, "READONLY", "READWRITE")
+		}
 	case 'w':
 		if is(cmd, "WATCH") {
 			c.state |= stateWatch
 			c.keep(stateWatch)
+		} else if is(cmd, "WAIT") {
+			c.blocks(args, 1, time.Millisecond)
+		} else if is(cmd, "WAITAOF") {
+			c.blocks(args, 2, time.Millisecond)
+		}
+	case 'x':
+		if isAny(cmd, "XREAD", "XREADGROUP") {
+			c.xblocks(args)
 		}
 	}
 	return nil
+}
+
+// maxBlock is the longest a blocking command extends the read timeout by.
+// One that blocks for longer removes it, as does one that blocks forever.
+const maxBlock = 1 << 55 // over a year
+
+// blockSlack is how late Redis may answer a blocking command that timed out:
+// it looks at the timeouts once per tick, of which there are hz in a second,
+// and at least one.
+const blockSlack = time.Second
+
+// blocks makes the read timeout of c allow for a command that blocks for as
+// long as its i-th argument says, in unit: the replies up to its own get that
+// much longer and blockSlack, or no read timeout if it is zero, which blocks
+// forever. A context deadline bounds them as ever.
+func (c *Conn) blocks(args []any, i int, unit time.Duration) {
+	if c.state&stateMulti != 0 && c.ends&multiEnding == 0 {
+		return // queued until EXEC, which does not block
+	}
+	v, _, ok := nthArgAt(args, i, 0)
+	if !ok {
+		return
+	}
+	var f float64
+	switch v.kind {
+	case reflect.String:
+		var err error
+		if f, err = strconv.ParseFloat(v.s, 64); err != nil {
+			return
+		}
+	case reflect.Int64:
+		f = float64(int64(v.n))
+	case reflect.Uint64, reflect.Bool:
+		f = float64(v.n)
+	case reflect.Float32, reflect.Float64:
+		f = math.Float64frombits(v.n)
+	default:
+		return
+	}
+	if f *= float64(unit); unit == time.Second {
+		f = math.Ceil(f/1e6) * 1e6 // to the millisecond, as Redis does
+	}
+	switch {
+	case f == 0 || f > maxBlock:
+		c.br.block = -1
+	case !(f > 0):
+		return // Redis rejects what is not a timeout, and then nothing blocks
+	case c.br.block >= 0:
+		c.br.block = max(c.br.block, time.Duration(f)+blockSlack)
+	}
+	c.blockIn, c.blocked = c.pd+1, true // send counts the command next
+}
+
+// xblocks is blocks for the BLOCK option of XREAD and XREADGROUP, which
+// comes before STREAMS among the other options, in any order. The last one
+// counts.
+func (c *Conn) xblocks(args []any) {
+	block := -1
+	for i := 0; ; i++ {
+		opt, _, ok := nthArgAt(args, i, 0)
+		if !ok || opt.kind != reflect.String || is(opt.s, "STREAMS") {
+			break
+		}
+		switch {
+		case is(opt.s, "BLOCK"):
+			i++
+			block = i
+		case is(opt.s, "GROUP"):
+			i += 2 // group and consumer
+		case is(opt.s, "NOACK"):
+		default:
+			i++ // COUNT and the like take a value
+		}
+	}
+	c.blocks(args, block, time.Millisecond)
 }
 
 func (c *Conn) push(do bool) error {
@@ -1610,7 +1847,7 @@ func (c *Conn) push(do bool) error {
 func (c *Conn) client(n int, args []any) error {
 	sub, ok := nthArg(args, 0)
 	if !ok && n > 0 {
-		return ErrInvalidArgType // cannot tell CLIENT REPLY apart
+		return errSubcommand // cannot tell CLIENT REPLY apart
 	}
 	switch {
 	case isAny(sub, "ID", "INFO", "LIST", "GETNAME", "GETREDIR", "TRACKINGINFO"):
@@ -1626,71 +1863,94 @@ func (c *Conn) client(n int, args []any) error {
 
 // nthArg returns the i-th bulk string args expand to, if it is a string or []byte.
 func nthArg(args []any, i int) (string, bool) {
-	s, _, ok := nthArgAt(args, i, 0)
-	return s, ok
+	v, _, ok := nthArgAt(args, i, 0)
+	return v.s, ok && v.kind == reflect.String
 }
 
-func nthArgAt(args []any, i, depth int) (string, int, bool) {
+// nthArgAt returns the i-th bulk string args expand to, counted from 0. If
+// there is none, it returns how many more bulk strings come before it, or -1
+// if it is one with no value to return: a time.Time, or a map entry, which
+// has no order.
+func nthArgAt(args []any, i, depth int) (basicArg, int, bool) {
+	if i < 0 {
+		return basicArg{}, -1, false
+	}
 	for _, a := range args {
 		switch v := a.(type) {
 		case string:
 			if i == 0 {
-				return v, 0, true
+				return strArg(v), 0, true
+			}
+			i--
+		case int:
+			if i == 0 {
+				return intArg(int64(v)), 0, true
+			}
+			i--
+		case int64:
+			if i == 0 {
+				return intArg(v), 0, true
+			}
+			i--
+		case float64:
+			if i == 0 {
+				return floatArg(v), 0, true
 			}
 			i--
 		case []byte:
 			if i == 0 {
-				return ss(v), 0, true
+				return strArg(ss(v)), 0, true
 			}
 			i--
 		case []string:
 			if i < len(v) {
-				return v[i], 0, true
+				return strArg(v[i]), 0, true
 			}
 			i -= len(v)
 		case [][]byte:
 			if i < len(v) {
-				return ss(v[i]), 0, true
+				return strArg(ss(v[i])), 0, true
 			}
 			i -= len(v)
 		case []bool:
 			if i < len(v) {
-				return "", -1, false
+				b, ok := basicOf(v[i])
+				return b, 0, ok
 			}
 			i -= len(v)
 		case []int:
 			if i < len(v) {
-				return "", -1, false
+				return intArg(int64(v[i])), 0, true
 			}
 			i -= len(v)
 		case []int32:
 			if i < len(v) {
-				return "", -1, false
+				return intArg(int64(v[i])), 0, true
 			}
 			i -= len(v)
 		case []int64:
 			if i < len(v) {
-				return "", -1, false
+				return intArg(v[i]), 0, true
 			}
 			i -= len(v)
 		case []uint32:
 			if i < len(v) {
-				return "", -1, false
+				return uintArg(uint64(v[i])), 0, true
 			}
 			i -= len(v)
 		case []uint64:
 			if i < len(v) {
-				return "", -1, false
+				return uintArg(v[i]), 0, true
 			}
 			i -= len(v)
 		case []float32:
 			if i < len(v) {
-				return "", -1, false
+				return floatArg(float64(v[i])), 0, true
 			}
 			i -= len(v)
 		case []float64:
 			if i < len(v) {
-				return "", -1, false
+				return floatArg(v[i]), 0, true
 			}
 			i -= len(v)
 		case flatArgs:
@@ -1701,7 +1961,7 @@ func nthArgAt(args []any, i, depth int) (string, int, bool) {
 			i = rem
 		case []any:
 			if depth >= maxArgDepth {
-				return "", -1, false
+				return basicArg{}, -1, false
 			}
 			val, rem, ok := nthArgAt(v, i, depth+1)
 			if ok || rem < 0 {
@@ -1710,47 +1970,55 @@ func nthArgAt(args []any, i, depth int) (string, int, bool) {
 			i = rem
 		case map[string]string:
 			if i < 2*len(v) {
-				return "", -1, false
+				return basicArg{}, -1, false
 			}
 			i -= 2 * len(v)
 		case map[string][]byte:
 			if i < 2*len(v) {
-				return "", -1, false
+				return basicArg{}, -1, false
 			}
 			i -= 2 * len(v)
 		case map[string]int:
 			if i < 2*len(v) {
-				return "", -1, false
+				return basicArg{}, -1, false
 			}
 			i -= 2 * len(v)
 		case map[string]int64:
 			if i < 2*len(v) {
-				return "", -1, false
+				return basicArg{}, -1, false
 			}
 			i -= 2 * len(v)
 		case map[string]float64:
 			if i < 2*len(v) {
-				return "", -1, false
+				return basicArg{}, -1, false
 			}
 			i -= 2 * len(v)
 		case map[string]any:
 			if i < 2*len(v) {
-				return "", -1, false
+				return basicArg{}, -1, false
 			}
 			i -= 2 * len(v)
 		default:
 			if i == 0 {
-				return "", -1, false
+				if b, ok := basicOf(a); ok {
+					return b, 0, true
+				}
+				return basicArg{}, -1, false
 			}
 			i--
 		}
 	}
-	return "", i, false
+	return basicArg{}, i, false
 }
+
+func strArg(s string) basicArg    { return basicArg{kind: reflect.String, s: s} }
+func intArg(n int64) basicArg     { return basicArg{kind: reflect.Int64, n: uint64(n)} }
+func uintArg(n uint64) basicArg   { return basicArg{kind: reflect.Uint64, n: n} }
+func floatArg(f float64) basicArg { return basicArg{kind: reflect.Float64, n: math.Float64bits(f)} }
 
 func (c *Conn) endMulti(n int) {
 	if n == 0 && c.state&stateMulti != 0 {
-		c.endOnSuccess(stateMulti | stateWatch)
+		c.endOnSuccess(stateMulti | stateWatch | multiEnding)
 	}
 }
 

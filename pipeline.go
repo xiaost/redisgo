@@ -64,7 +64,7 @@ func (p *Pipeline) SendEvalSHA(sc *Script, keys []string, args ...any) {
 		return
 	}
 	if sc == nil {
-		p.err = ErrInvalidArgType
+		p.err = errNilScript
 		return
 	}
 	p.Send("EVALSHA", sc.hash, len(keys), keys, flatArgs(args))
@@ -76,7 +76,7 @@ func (p *Pipeline) SendEval(sc *Script, keys []string, args ...any) {
 		return
 	}
 	if sc == nil {
-		p.err = ErrInvalidArgType
+		p.err = errNilScript
 		return
 	}
 	p.Send("EVAL", sc.src, len(keys), keys, flatArgs(args))
@@ -176,7 +176,7 @@ func (p *Pipeline) Skip(n int) error {
 		return p.err
 	}
 	if n < 0 {
-		return ErrInvalidArgType
+		return errSkipCount
 	}
 	if n == 0 {
 		return p.c.Err()
@@ -206,13 +206,14 @@ func (p *Pipeline) Skip(n int) error {
 	return p.c.exitCtx(scope, firstErr)
 }
 
-// RecvReply receives the next reply and passes it to fn. If Redis replied with
-// a top-level RESP error, RecvReply returns RedisError without calling fn.
-// A nil reply is passed to fn so it can inspect r.IsNil() or call getters.
-// Do not retain *Reply, RawBytes, or Array beyond fn.
+// RecvReply receives the next reply and passes it to fn, to read it in place
+// or to read a nested reply; the other Recv methods return values that outlive
+// the call. If Redis replied with a top-level RESP error, RecvReply returns
+// RedisError without calling fn. A nil reply is passed to fn so it can inspect
+// r.IsNil() or call getters. Do not retain *Reply, RawBytes, or Array beyond fn.
 func (p *Pipeline) RecvReply(fn func(r *Reply) error) error {
 	if fn == nil {
-		return ErrInvalidArgType
+		return errNilFunc
 	}
 	r, scope, err := p.recvScratch()
 	if err != nil {
@@ -240,9 +241,9 @@ func (p *Pipeline) RecvOK() (bool, error) {
 	return v, p.c.exitCtx(scope, err)
 }
 
-// RecvString receives the next reply and copies it into a string (1 alloc).
-// To avoid the allocation, use RecvAppendBytes, or RecvReply for replies up
-// to 64KB.
+// RecvString receives the next reply as a string the caller owns (1 alloc).
+// Prefer it unless the allocation matters: then RecvAppendBytes reuses a
+// buffer, and RecvReply reads a reply of up to 64KB in place.
 func (p *Pipeline) RecvString() (string, error) {
 	scope, err := p.beginRecv()
 	if err != nil {
@@ -252,9 +253,9 @@ func (p *Pipeline) RecvString() (string, error) {
 	return v, p.c.exitCtx(scope, err)
 }
 
-// RecvBytes receives the next reply and returns a copied byte slice (1 alloc).
-// To avoid the allocation, use RecvAppendBytes, or RecvReply for replies up
-// to 64KB.
+// RecvBytes receives the next reply as a []byte the caller owns (1 alloc).
+// Prefer it unless the allocation matters: then RecvAppendBytes reuses a
+// buffer, and RecvReply reads a reply of up to 64KB in place.
 func (p *Pipeline) RecvBytes() ([]byte, error) {
 	scope, err := p.beginRecv()
 	if err != nil {
@@ -265,7 +266,8 @@ func (p *Pipeline) RecvBytes() ([]byte, error) {
 }
 
 // RecvAppendBytes receives the next reply and appends its bytes to dst. It
-// does not allocate when dst has room.
+// does not allocate when dst has room, for a hot path that reuses dst;
+// RecvBytes is simpler where a new slice per reply is fine.
 func (p *Pipeline) RecvAppendBytes(dst []byte) ([]byte, error) {
 	scope, err := p.beginRecv()
 	if err != nil {
@@ -319,7 +321,9 @@ func (p *Pipeline) RecvBool() (bool, error) {
 	return v, p.c.exitCtx(scope, err)
 }
 
-// RecvStrings receives the next reply and returns Reply.Strings().
+// RecvStrings receives the next reply and returns Reply.Strings(), copies
+// the caller owns. Where the copies matter, RecvReply with Reply.Array reads
+// the elements in place.
 func (p *Pipeline) RecvStrings() ([]string, error) {
 	r, scope, err := p.recvScratch()
 	if err != nil {
@@ -330,7 +334,9 @@ func (p *Pipeline) RecvStrings() ([]string, error) {
 	return v, p.c.exitCtx(scope, err)
 }
 
-// RecvBytesSlice receives the next reply and returns copied byte slices.
+// RecvBytesSlice receives the next reply and returns Reply.BytesSlice(),
+// copies the caller owns. Where the copies matter, RecvReply with Reply.Array
+// reads the elements in place.
 func (p *Pipeline) RecvBytesSlice() ([][]byte, error) {
 	r, scope, err := p.recvScratch()
 	if err != nil {
@@ -342,6 +348,7 @@ func (p *Pipeline) RecvBytesSlice() ([][]byte, error) {
 }
 
 // RecvStringMap receives the next reply and returns Reply.StringMap().
+// RecvScan into a []FieldValue keeps the order of the reply and builds no map.
 func (p *Pipeline) RecvStringMap() (map[string]string, error) {
 	r, scope, err := p.recvScratch()
 	if err != nil {
@@ -352,7 +359,9 @@ func (p *Pipeline) RecvStringMap() (map[string]string, error) {
 	return v, p.c.exitCtx(scope, err)
 }
 
-// RecvScan receives the next reply and unpacks it into dest using Reply.Scan.
+// RecvScan receives the next reply and unpacks it into dest using Reply.Scan:
+// for several values, values that may be nil (Optional), or pairs. The other
+// Recv methods are shorter for one value.
 func (p *Pipeline) RecvScan(dest ...any) error {
 	r, scope, err := p.recvScratch()
 	if err != nil {

@@ -91,7 +91,7 @@ func TestTxAbortUnflushedAndFlushedDiscard(t *testing.T) {
 		tx.Send("INCRBY", "b", struct{}{}) // ErrInvalidArgType
 		return nil
 	})
-	if err != ErrInvalidArgType {
+	if !errors.Is(err, ErrInvalidArgType) {
 		t.Fatalf("expect ErrInvalidArgType, got %v", err)
 	}
 	if sc2.written.Len() != 0 {
