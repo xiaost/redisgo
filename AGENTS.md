@@ -4,6 +4,23 @@
 
 ## Core Principle: Balance UX & Performance
 
+- **What UX means here**: The user is whoever writes the calling code, more and more often an agent working from the godoc, its memory of other clients, and the errors it gets back.
+  A call does what reading it suggests, and how the library is built is never the reason for a bug in the caller's program.
+  In order of weight:
+  1. **It does what it reads as**: a duration is that long, a timeout is that timeout, a value read back is the value written, and a command that returned no error took effect.
+  2. **Or it refuses**: where the library cannot tell what is meant, the call fails: at compile time where types can say so, else on the first call whatever the data, with an error that names the argument and says what to write instead.
+     It never guesses.
+     - A type that means one thing in one command and another in the next (`time.Duration`, `time.Time`, `net.IP`) is refused as it is.
+       The caller states the meaning, through a type of this package where the plain conversion is easy to get wrong (`Seconds`, `Milliseconds`).
+     - A value that Redis would take for another one (1.5s for `EXPIRE`, `Milliseconds` for `BLPOP`, the zero `Duration`) is refused, never rounded or converted.
+       This refusal depends on the value, which cannot be helped.
+     - A command that would do nothing where it is sent (`SELECT` in a `Client` call that runs one command) is refused, with what to use instead.
+  3. **Parity breaks ties**: where intuition has no answer, do as go-redis or the standard library does.
+  4. **No setup for common tasks**: blocking commands, Pub/Sub, and pooled connections work with the defaults.
+  5. **The godoc is the interface**: it states defaults, units, who owns what is returned, and which of two APIs to use; examples compile.
+  6. **Typing is not a cost**: no implicit conversion or shortcut that saves the caller a line and adds a rule to remember.
+
+  A sharp edge is allowed only in an API the caller opts into for speed, whose shape shows the limit, next to a default that has none.
 - **Ergonomics and safety by default**: Never trade developer ergonomics or safety for micro-optimizations. Avoid footguns such as manual `Free()`, silent buffer aliasing across calls, confusing timeout precedence, or leaked/poisoned pool connections. Default getters (`String`, `Bytes`, `Strings`, `Scan`) return safe owned copies, and callback helpers (`Pipeline`, `Tx`, `Watch`, `WithConn`) acquire and release pooled connections automatically, including on panic.
 - **Protect hot-path performance and allocation contracts**: Never sacrifice hot-path throughput or allocation budgets for implementation convenience. Avoid `any`/reflection heap escapes on hot paths, reuse connection read/write buffers without unbounded growth, and preserve the measured root `bench_test.go` contract:
   - **0 allocs/op**: `Exec`, `OK`, `Int64`, `Float64`, `Bool`, `AppendBytes`, `WithReply`+`RawBytes`, `Conn.Scan`/`Client.Scan`/`Pipeline.RecvScan` (scalar/reused-slice targets), and pooled `Pipeline`, `Tx`, `WithConn`.
@@ -19,13 +36,14 @@
 - **Compile-time stratified options**: Preserve `ConnOption ⊂ DialOption ⊂ Option` so out-of-scope options (e.g., `WithMaxActive` on `NewConn`, `WithPassword` on `Client.Dial`) fail at compile time.
 - **Safety, concurrency & 32-bit portability**:
   - Guard against `nil` receivers, `nil` options, panics inside user callbacks, data races, and 32-bit `int`/atomic alignment assumptions (`GOARCH=386`).
-  - Enforce RESP protocol bounds (512MB max bulk/array size, max array nesting depth 64) and close pooled connections whose session state was altered (`SELECT`, `AUTH`, `HELLO`, `SUBSCRIBE`, `MONITOR`, unfinished `MULTI`/`WATCH`, etc.).
+  - Enforce RESP protocol bounds (512MB max bulk/array size, max array nesting depth 64).
+  - Keep session state off the pool: a `Client` method that runs one command refuses those that change it (`SELECT`, `AUTH`, `HELLO`, `MULTI`, `WATCH`, etc.) with `ErrSessionCommand`,
+    and a connection on which `WithConn`, `Pipeline`, or `Tx` changed it is closed instead of pooled, as is one with `SUBSCRIBE`, `MONITOR`, or an unfinished `MULTI`/`WATCH`.
   - Keep `Close()` idempotent without flushing unsent buffered commands, and honor `ctx.Deadline()` consistently across pool waits and I/O.
     Canceling `ctx` ends pool waits, the wait for the reply to a blocking command, and `Subscription.Receive`.
 - **Regression tests**: Every bug fix or protocol edge case must include a focused regression test in the same `fix` commit.
-- **Compatibility baseline is the latest release tag**: Exported API added after that tag is unreleased.
-  Change or remove it freely, with no `!` / `BREAKING CHANGE` marker, deprecation path, or migration notes.
-  Release notes cover the diff between two tags only, so API added and removed in between is not mentioned.
+- **No compatibility baseline yet**: No release is supported, so change or remove exported API freely, with no `!` / `BREAKING CHANGE` marker, deprecation path, or migration notes.
+  Getting the API right by the definition of UX above comes before keeping it as it is.
 
 ## Verification Checklist
 
