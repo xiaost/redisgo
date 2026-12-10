@@ -9,6 +9,8 @@ import (
 )
 
 // NetDialFunc establishes a raw network connection for Dial, DialURL, Open, and OpenURL.
+// If ctx ends the dial, the error must match ctx.Err() with [errors.Is].
+// Once it returns a connection, canceling ctx must not close that connection.
 type NetDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // DialFunc creates a ready-to-use Redis Conn for a Client pool.
@@ -54,21 +56,23 @@ type connOptions struct {
 }
 
 type dialOptions struct {
-	conn        connOptions
-	network     string
-	dialTimeout time.Duration
-	username    string
-	password    string
-	db          int
-	clientName  string
-	tlsConfig   *tls.Config
-	netDialer   NetDialFunc
-	deadline    time.Time // of dialing and handshake, set once dialing starts
+	conn         connOptions
+	network      string
+	dialTimeout  time.Duration
+	username     string
+	password     string
+	db           int
+	clientName   string
+	tlsConfig    *tls.Config
+	nilTLS       bool // WithTLSConfig(nil) was the last of them
+	netDialer    NetDialFunc
+	nilNetDialer bool
 }
 
 type clientOptions struct {
 	dial        dialOptions
 	dialFunc    DialFunc
+	nilDialer   bool
 	maxIdle     int
 	maxActive   int64
 	maxIdleTime time.Duration
@@ -148,6 +152,9 @@ func validateConnOptions(o *connOptions) error {
 	if o.rbuf < 0 || o.wbuf < 0 {
 		return errors.New("redisgo: negative buffer size")
 	}
+	if o.rbuf > maxLen || o.wbuf > maxLen {
+		return errors.New("redisgo: buffer size over 512MB, which no reply or argument of Redis is: pass at most that")
+	}
 	if o.rtimeout < 0 || o.wtimeout < 0 {
 		return errors.New("redisgo: negative timeout")
 	}
@@ -164,10 +171,20 @@ func validateDialOptions(o *dialOptions) error {
 	if o.db < 0 {
 		return errors.New("redisgo: negative database index")
 	}
+	if o.nilTLS {
+		// In go-redis a nil config is no TLS, in crypto/tls it is the defaults.
+		return errors.New("redisgo: WithTLSConfig(nil) may mean TLS or none: pass &tls.Config{} for TLS with the defaults, or leave the option out")
+	}
+	if o.nilNetDialer {
+		return errors.New("redisgo: WithNetDialer(nil): pass a network dialer or omit the option for the default")
+	}
 	return nil
 }
 
 func validateClientOptions(o *clientOptions) error {
+	if o.nilDialer {
+		return errors.New("redisgo: WithDialer(nil): pass a non-nil dialer to Open with an empty address, or omit WithDialer to use the address or URL")
+	}
 	if err := validateDialOptions(&o.dial); err != nil {
 		return err
 	}
@@ -183,19 +200,24 @@ func validateClientOptions(o *clientOptions) error {
 	if o.maxActive > 0 && int64(o.maxIdle) > o.maxActive {
 		o.maxIdle = int(o.maxActive)
 	}
+	if o.maxIdle > maxIdleConns {
+		return errors.New("redisgo: max idle over 65536, the most that a pool keeps: pass at most that")
+	}
 	return nil
 }
 
-// WithReadBuffer sets the read buffer size of a connection (default 2048).
-// It grows for larger replies, and growth up to about 64KB is kept for reuse.
+// WithReadBuffer sets the read buffer size of a connection (default 2048,
+// which zero stands for, at most 512MB). It grows for larger replies, and
+// growth up to about 64KB is kept for reuse.
 func WithReadBuffer(sz int) ConnOption {
 	return connOptionFunc(func(o *connOptions) {
 		o.rbuf = sz
 	})
 }
 
-// WithWriteBuffer sets the write buffer size of a connection (default 2048).
-// A larger buffer batches more pipelined commands per write.
+// WithWriteBuffer sets the write buffer size of a connection (default 2048,
+// which zero stands for, at most 512MB). A larger buffer batches more
+// pipelined commands per write.
 func WithWriteBuffer(sz int) ConnOption {
 	return connOptionFunc(func(o *connOptions) {
 		o.wbuf = sz
@@ -235,8 +257,11 @@ func WithNetwork(network string) DialOption {
 	})
 }
 
-// WithDialTimeout sets the timeout for dialing and handshake (default 5s).
-// Zero disables it.
+// WithDialTimeout sets one timeout for connecting and completing the TLS and
+// Redis handshakes (default 5s). An error caused by this timeout matches
+// [os.ErrDeadlineExceeded] with [errors.Is]; one caused by the caller's
+// deadline matches [context.DeadlineExceeded] instead.
+// Zero disables this timeout, not the caller's deadline or the I/O timeouts.
 func WithDialTimeout(t time.Duration) DialOption {
 	return dialOptionFunc(func(o *dialOptions) {
 		o.dialTimeout = t
@@ -271,31 +296,37 @@ func WithClientName(name string) DialOption {
 	})
 }
 
-// WithTLSConfig enables TLS with cfg for Dial and Open.
+// WithTLSConfig enables TLS with cfg for Dial and Open. A nil cfg is
+// refused: pass &tls.Config{} for the defaults.
 func WithTLSConfig(cfg *tls.Config) DialOption {
 	return dialOptionFunc(func(o *dialOptions) {
-		o.tlsConfig = cfg
+		o.tlsConfig, o.nilTLS = cfg, cfg == nil
 	})
 }
 
 // WithNetDialer sets a custom network dialer used before TLS and Redis handshake.
+// Omit the option for the default dialer; a nil fn is refused.
 func WithNetDialer(fn NetDialFunc) DialOption {
 	return dialOptionFunc(func(o *dialOptions) {
-		o.netDialer = fn
+		o.netDialer, o.nilNetDialer = fn, fn == nil
 	})
 }
 
 // WithDialer overrides Client connection creation with a custom DialFunc.
 // Open then takes an empty address and no dial options.
+// Omit the option for the default dialer; a nil fn is refused.
 func WithDialer(fn DialFunc) Option {
 	return clientOptionFunc(func(o *clientOptions) {
-		o.dialFunc = fn
+		o.dialFunc, o.nilDialer = fn, fn == nil
 	})
 }
 
-// WithMaxIdle limits the number of idle connections kept in the pool (default 16).
-// When n <= 0, connections are never kept idle. Set it near peak concurrency
-// to avoid redialing.
+// maxIdleConns is the most idle connections that a pool has room for.
+const maxIdleConns = 1 << 16
+
+// WithMaxIdle limits the number of idle connections kept in the pool
+// (default 16, at most 65536). When n <= 0, connections are never kept idle.
+// Set it near peak concurrency to avoid redialing.
 func WithMaxIdle(n int) Option {
 	return clientOptionFunc(func(o *clientOptions) {
 		o.maxIdle = max(n, 0)

@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,7 +67,7 @@ type Conn struct {
 // NewConn wraps an existing net.Conn as a Redis Conn. It sends no handshake;
 // use Dial for AUTH and SELECT.
 func NewConn(nc net.Conn, ops ...ConnOption) (*Conn, error) {
-	if nc == nil {
+	if isNilConn(nc) {
 		return nil, errors.New("redisgo: nil net.Conn")
 	}
 	if len(ops) == 0 {
@@ -77,6 +78,16 @@ func NewConn(nc net.Conn, ops ...ConnOption) (*Conn, error) {
 		return nil, err
 	}
 	return newConn(nc, o), nil
+}
+
+// isNilConn reports whether nc is nil, or holds a nil pointer, as that of a
+// dial that failed: its methods would panic.
+func isNilConn(nc net.Conn) bool {
+	if nc == nil {
+		return true
+	}
+	v := reflect.ValueOf(nc)
+	return v.Kind() == reflect.Pointer && v.IsNil()
 }
 
 func newConn(nc net.Conn, o connOptions) *Conn {

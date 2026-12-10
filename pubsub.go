@@ -59,6 +59,9 @@ func (c *Client) subscribe(ctx context.Context, cmd string, names []string) (*Su
 	}
 	conn, err := c.Dial(ctx)
 	if err != nil {
+		if c.closed.Load() {
+			return nil, ErrClosed
+		}
 		return nil, err
 	}
 	scope, err := conn.enterCtx(ctx)
@@ -82,6 +85,9 @@ func (c *Client) subscribe(ctx context.Context, cmd string, names []string) (*Su
 	}
 	if err != nil {
 		conn.Close()
+		if c.closed.Load() {
+			return nil, ErrClosed
+		}
 		return nil, err
 	}
 	s := &Subscription{cli: c, c: conn, nc: conn.conn, names: make(map[string]string, len(names))}

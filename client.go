@@ -86,12 +86,18 @@ type Client struct {
 	clock func() time.Duration // replaces the pool clock in tests
 }
 
-// Open creates a Client connected to addr with the given options.
+// Open creates a Client for the Redis at addr, a host and a port as in
+// "localhost:6379", with the given options. OpenURL takes a URL.
 // Connections are dialed lazily on first use; call Ping to verify connectivity.
 func Open(addr string, ops ...Option) (*Client, error) {
 	o, err := applyClientOptions(defaultClientOptions, ops)
 	if err != nil {
 		return nil, err
+	}
+	if o.dialFunc == nil {
+		if err := checkAddr(addr, &o.dial, "OpenURL"); err != nil {
+			return nil, err
+		}
 	}
 	return newClient(addr, o)
 }
@@ -108,6 +114,11 @@ func OpenURL(rawurl string, ops ...Option) (*Client, error) {
 	o, err := applyClientOptions(base, ops)
 	if err != nil {
 		return nil, err
+	}
+	if o.dialFunc == nil {
+		if err := checkAddr(addr, &o.dial, "OpenURL"); err != nil {
+			return nil, err
+		}
 	}
 	return newClient(addr, o)
 }
@@ -178,15 +189,47 @@ func (c *Client) Ping(ctx context.Context) error {
 }
 
 // Dial opens a Conn outside the pool with the Client's dial options and the
-// given overrides, for long-lived use such as MONITOR. It does not count
-// toward WithMaxActive; the caller must Close it. For Pub/Sub, Subscribe is
-// simpler.
+// given overrides, for long-lived use such as MONITOR. Client.Close interrupts
+// an in-flight dial but does not close a returned Conn. The Conn does not
+// count toward WithMaxActive; the caller must Close it. For Pub/Sub, Subscribe
+// is simpler.
 func (c *Client) Dial(ctx context.Context, ops ...ConnOption) (*Conn, error) {
-	if c == nil || c.closed.Load() {
+	if c == nil || c.ctx == nil || c.closed.Load() {
 		return nil, ErrClosed
 	}
+	ctx, stop := c.creationContext(ctx)
+	defer stop()
+	conn, err := c.dialOutside(ctx, ops)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if c.closed.Load() && (err == nil || context.Cause(ctx) == ErrClosed) {
+		err = ErrClosed
+	}
+	if err != nil {
+		if conn != nil {
+			conn.Close()
+		}
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (c *Client) creationContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(c.ctx, func() { cancel(ErrClosed) })
+	return ctx, func() {
+		stop()
+		cancel(nil)
+	}
+}
+
+func (c *Client) dialOutside(ctx context.Context, ops []ConnOption) (*Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if !c.custom {
 		d := c.dialOpts
@@ -400,13 +443,18 @@ func (c *Client) dialconn(ctx context.Context) (poolConn, error) {
 			c.release() // the DialFunc panicked
 		}
 	}()
-	conn, err := c.dial(ctx)
+	dialCtx, stop := c.creationContext(ctx)
+	defer stop()
+	conn, err := c.dial(dialCtx)
 	dialed = true
 	if err == nil && conn == nil {
 		err = errors.New("redisgo: dialer returned nil conn")
 	}
 	if err != nil {
 		c.release()
+		if c.closed.Load() && context.Cause(dialCtx) == ErrClosed {
+			return poolConn{}, ErrClosed
+		}
 		return poolConn{}, err
 	}
 	c.dials.Add(1)
