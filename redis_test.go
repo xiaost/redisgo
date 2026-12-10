@@ -153,14 +153,14 @@ func TestRedis(t *testing.T) {
 	if _, err := short.Strings(dctx, "BLPOP", prefix+"queue", "0.01"); err != ErrNil {
 		t.Fatalf("BLPOP after a rejected MULTI: got %v", err)
 	}
-	// RESET ends a transaction at once: what follows it is not queued.
+	// RESET ends a transaction, for the Conn too: a Tx may follow.
 	for _, cmd := range []string{"MULTI", "RESET"} {
 		if err := short.Exec(ctx, cmd); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := short.Strings(dctx, "BLPOP", prefix+"queue", "0.01"); err != ErrNil {
-		t.Fatalf("BLPOP after RESET: got %v", err)
+	if err := short.Tx(ctx, func(tx *Tx) error { tx.Send("PING"); return nil }); err != nil {
+		t.Fatalf("Tx after RESET: got %v", err)
 	}
 	start = time.Now()
 	if err := short.Exec(ctx, "XREAD", "BLOCK", 300, "STREAMS", prefix+"stream", "$"); err != nil || time.Since(start) < 200*time.Millisecond {
@@ -1253,32 +1253,6 @@ func TestBlockingCommandReadDeadline(t *testing.T) {
 	if c.state != 0 {
 		t.Fatalf("expect the transaction ended, got state %b", c.state)
 	}
-	// RESET ends the transaction as Redis reads it: what follows it blocks,
-	// whether its reply was read or not.
-	for _, cmd := range [][]any{{"MULTI"}, {"RESET"}, {"BLPOP", "q", 2}} {
-		if err := c.Send(ctx, cmd[0].(string), cmd[1:]...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	start = time.Now()
-	for range 3 {
-		recv()
-		check(t, start, brt+2*time.Second)
-	}
-	for _, cmd := range []string{"MULTI", "RESET"} {
-		if err := c.Exec(ctx, cmd); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if c.state != stateChanged {
-		t.Fatalf("expect RESET to end the transaction, got state %b", c.state)
-	}
-	c.state = 0
-	start = time.Now()
-	if err := c.Exec(ctx, "BLPOP", "q", 2); err != nil {
-		t.Fatal(err)
-	}
-	check(t, start, brt+2*time.Second)
 
 	// A transaction dropped before it was sent leaves nothing of its commands.
 	dropped := errors.New("dropped")

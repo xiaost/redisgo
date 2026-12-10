@@ -1662,8 +1662,8 @@ func (c *Conn) zscanPageCtx(ctx context.Context, key string, cursor uint64, so *
 // Session states set by commands. Client closes a conn in any of them
 // instead of handing it to the next caller.
 const (
-	stateMulti   uint8 = 1 << iota // after MULTI, until EXEC or DISCARD
-	stateWatch                     // after WATCH, until EXEC, DISCARD or UNWATCH
+	stateMulti   uint8 = 1 << iota // after MULTI, until EXEC, DISCARD or RESET
+	stateWatch                     // after WATCH, until EXEC, DISCARD, UNWATCH or RESET
 	stateChanged                   // after SELECT, CLIENT, ..., for good
 	statePush                      // after a pub/sub command or MONITOR, for good
 )
@@ -1768,9 +1768,11 @@ const blockSlack = time.Second
 // blocks makes the read timeout of c allow for a command that blocks for as
 // long as its i-th argument says, in unit: the replies up to its own get that
 // much longer and blockSlack, or no read timeout if it is zero, which blocks
-// forever. A context deadline bounds them as ever. Not so in a Tx, where the
-// command is queued for sure, which a MULTI sent by hand does not tell: Redis
-// may have rejected it.
+// forever. A context deadline bounds them as ever.
+//
+// In a Tx it does nothing: the Tx sent MULTI itself, so the command is queued
+// unless Redis rejected that MULTI, which fails the Tx anyway. A MULTI sent
+// by hand tells less, so a command after it extends the timeout like any.
 func (c *Conn) blocks(args []any, i int, unit time.Duration) {
 	if c.inTx() {
 		return // queued until EXEC, which does not block

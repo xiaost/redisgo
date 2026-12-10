@@ -315,3 +315,51 @@ func TestTxRejectsControlCommands(t *testing.T) {
 		t.Fatalf("subsequent valid Tx failed: %v", err)
 	}
 }
+
+// TestConnStateAfterPipelinedEnd checks the state left by commands sent
+// before the reply to the one that ends a state was read: what is begun again
+// after it stays, and what it ends goes.
+func TestConnStateAfterPipelinedEnd(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		cmds string
+		want uint8
+	}{
+		{"MULTI EXEC", 0},
+		{"MULTI DISCARD", 0},
+		{"WATCH UNWATCH", 0},
+		{"WATCH MULTI EXEC", 0},
+		{"MULTI RESET", stateChanged},
+		{"WATCH RESET", stateChanged},
+		{"MULTI EXEC MULTI", stateMulti},
+		{"MULTI DISCARD MULTI", stateMulti},
+		{"UNWATCH MULTI", stateMulti},
+		{"MULTI RESET MULTI", stateMulti | stateChanged},
+		{"WATCH UNWATCH WATCH", stateWatch},
+		{"WATCH MULTI EXEC WATCH", stateWatch},
+		{"WATCH RESET WATCH", stateWatch | stateChanged},
+		{"MULTI EXEC WATCH MULTI", stateMulti | stateWatch},
+	} {
+		cmds := strings.Fields(tc.cmds)
+		c := newTestConn(strings.Repeat("+OK\r\n", len(cmds)), 0)
+		for _, cmd := range cmds {
+			var err error
+			if cmd == "WATCH" {
+				err = c.Send(ctx, cmd, "k")
+			} else {
+				err = c.Send(ctx, cmd)
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", tc.cmds, err)
+			}
+		}
+		for range cmds {
+			if err := c.RecvReply(ctx, func(*Reply) error { return nil }); err != nil {
+				t.Fatalf("%s: %v", tc.cmds, err)
+			}
+		}
+		if c.state != tc.want {
+			t.Errorf("%s: got state %04b, want %04b", tc.cmds, c.state, tc.want)
+		}
+	}
+}
