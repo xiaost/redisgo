@@ -3,6 +3,7 @@ package redisgo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -121,6 +122,108 @@ func TestConnPipelineRejectsPendingReplies(t *testing.T) {
 	}
 }
 
+func TestPipelineRawReplyOwnership(t *testing.T) {
+	ctx := context.Background()
+	for _, owner := range []string{"raw", "pipeline"} {
+		for _, watch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/watch=%t", owner, watch), func(t *testing.T) {
+				replies := tstr("owned") + tstr("next")
+				if watch {
+					replies = "+OK\r\n" + tstr("owned") + "+OK\r\n" + tstr("next")
+				}
+				wire := &scriptedConn{chunkConn: chunkConn{data: []byte(replies)}}
+				client, err := Open("", WithDialer(func(context.Context) (*Conn, error) { return NewConn(wire) }))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				use := client.WithConn
+				if watch {
+					use = func(ctx context.Context, fn func(*Conn) error) error {
+						return client.Watch(ctx, []string{"key"}, fn)
+					}
+				}
+				err = use(ctx, func(conn *Conn) error {
+					pipe, err := conn.Pipeline(ctx)
+					if err != nil {
+						return err
+					}
+					written := wire.written.Len()
+					if owner == "raw" {
+						if err := conn.Send(ctx, "ECHO", "owned"); err != nil {
+							return err
+						}
+						if _, err := pipe.RecvString(); err != ErrPending || pipe.Skip(1) != ErrPending || pipe.Drain() != ErrPending {
+							t.Fatal("empty pipeline accepted a raw reply")
+						}
+						pipe.Send("ECHO", "foreign")
+						if pipe.Len() != 0 {
+							t.Fatal("pipeline queued a command behind a raw reply")
+						}
+					} else {
+						pipe.Send("ECHO", "owned")
+						if err := conn.Send(ctx, "ECHO", "foreign"); err != ErrPending {
+							t.Fatalf("raw Send: %v", err)
+						}
+						if err := conn.RecvReply(ctx, func(*Reply) error { t.Fatal("raw callback ran"); return nil }); err != ErrPending {
+							t.Fatalf("raw RecvReply: %v", err)
+						}
+						if err := conn.Flush(ctx); err != ErrPending {
+							t.Fatalf("raw Flush: %v", err)
+						}
+					}
+					if _, err := conn.Pipeline(ctx); err != ErrPending || conn.Pending() != 1 || wire.written.Len() != written {
+						t.Fatalf("pipeline reset or I/O before settle: %v, pending=%d, wire=%q", err, conn.Pending(), wire.written.String())
+					}
+					return nil
+				})
+				if owner == "raw" && err != ErrPending || owner == "pipeline" && err != nil {
+					t.Fatalf("settle: %v", err)
+				}
+				if value, err := client.String(ctx, "ECHO", "next"); err != nil || value != "next" || client.Stats().Dials != 1 || strings.Contains(wire.written.String(), "foreign") {
+					t.Fatalf("next borrower: %q, %v, stats=%+v, wire=%q", value, err, client.Stats(), wire.written.String())
+				}
+			})
+		}
+	}
+}
+
+func TestEmptyPipelineSwitchOwner(t *testing.T) {
+	ctx := context.Background()
+	conn := newTestConn(tstr("pipe")+tstr("raw")+tstr("pipe again"), 1)
+	defer conn.Close()
+	pipe, err := conn.Pipeline(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipe.Send("ECHO", "pipe")
+	if got, err := pipe.RecvString(); got != "pipe" || err != nil {
+		t.Fatalf("pipeline: %q, %v", got, err)
+	}
+	if err := conn.Send(ctx, "ECHO", "raw"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.Flush(); err != ErrPending || pipe.Err() != ErrPending {
+		t.Fatalf("pipeline flushed raw command: %v", err)
+	}
+	if err := conn.RecvReply(ctx, func(reply *Reply) error {
+		got, err := reply.String()
+		if got != "raw" {
+			t.Fatalf("raw: %q", got)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if pipe, err = conn.Pipeline(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pipe.Send("ECHO", "pipe again")
+	if got, err := pipe.RecvString(); got != "pipe again" || err != nil {
+		t.Fatalf("next pipeline: %q, %v", got, err)
+	}
+}
+
 func TestClientPipelineAutoDrainAndErrors(t *testing.T) {
 	cli, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
 		resp := "+OK\r\n" +
@@ -213,6 +316,186 @@ func TestClientPipelineEarlyAbortBeforeFlushDoesNotSend(t *testing.T) {
 	}
 }
 
+func TestPipelineCopiesShareCommandsAndErrors(t *testing.T) {
+	ctx := context.Background()
+	wire := &scriptedConn{chunkConn: chunkConn{data: []byte(":1\r\n:2\r\n:3\r\n")}}
+	cli, err := Open("", WithDialer(func(context.Context) (*Conn, error) { return NewConn(wire) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	err = cli.Pipeline(ctx, func(pipe *Pipeline) error {
+		alias := *pipe
+		alias.Send("INCR", "k")
+		pipe.Send("INCR", "k")
+		if pipe.Len() != 2 || alias.Len() != 2 {
+			t.Fatalf("after Send: original=%d copy=%d", pipe.Len(), alias.Len())
+		}
+		if value, err := alias.RecvInt(); err != nil || value != 1 || pipe.Len() != 1 {
+			t.Fatalf("after RecvInt: value=%d err=%v original=%d", value, err, pipe.Len())
+		}
+		if err := pipe.Skip(1); err != nil || alias.Len() != 0 {
+			t.Fatalf("after Skip: err=%v copy=%d", err, alias.Len())
+		}
+		alias.Send("INCR", "k")
+		return nil
+	})
+	want := strings.Repeat(tcmd(tstr("INCR"), tstr("k")), 3)
+	if err != nil || wire.written.String() != want || cli.Stats().Idle != 1 {
+		t.Fatalf("err=%v written=%q pool=%+v", err, wire.written.String(), cli.Stats())
+	}
+	for _, failOnCopy := range []bool{true, false} {
+		err = cli.Pipeline(ctx, func(pipe *Pipeline) error {
+			alias := *pipe
+			first, second := pipe, &alias
+			if failOnCopy {
+				first, second = second, first
+			}
+			first.SendEvalSHA(nil, nil)
+			second.Send("INCR", "k")
+			if second.Err() != errNilScript || first.Err() != errNilScript || second.Len() != 0 {
+				t.Fatalf("after invalid Send: first=%v second=%v length=%d", first.Err(), second.Err(), second.Len())
+			}
+			return nil
+		})
+		if err != errNilScript || wire.written.String() != want || cli.Stats().Dials != 1 {
+			t.Fatalf("failOnCopy=%v err=%v written=%q pool=%+v", failOnCopy, err, wire.written.String(), cli.Stats())
+		}
+	}
+}
+
+func TestPipelineExplicitOperationsAfterCancel(t *testing.T) {
+	for _, owner := range []string{"Client", "inner context", "outer context"} {
+		for name, operation := range map[string]func(*Pipeline) error{
+			"Send": func(pipe *Pipeline) error {
+				pipe.Send("SET", "k", strings.Repeat("v", 4096))
+				return pipe.Err()
+			},
+			"Flush":      (*Pipeline).Flush,
+			"Drain":      (*Pipeline).Drain,
+			"Skip":       func(pipe *Pipeline) error { return pipe.Skip(1) },
+			"RecvString": func(pipe *Pipeline) error { _, err := pipe.RecvString(); return err },
+			"RecvInt":    func(pipe *Pipeline) error { _, err := pipe.RecvInt(); return err },
+		} {
+			t.Run(owner+"/"+name, func(t *testing.T) {
+				wire := &scriptedConn{chunkConn: chunkConn{data: []byte(":1\r\n")}}
+				cli, err := Open("", WithDialer(func(context.Context) (*Conn, error) { return NewConn(wire) }))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cli.Close()
+				bg := context.Background()
+				request, cancelRequest := context.WithCancel(bg)
+				defer cancelRequest()
+				inner, cancelInner := context.WithCancel(bg)
+				defer cancelInner()
+				queue := func(pipe *Pipeline) error {
+					pipe.Send("INCR", "k")
+					alias := *pipe
+					if owner == "inner context" {
+						cancelInner()
+					} else {
+						cancelRequest()
+					}
+					err := operation(&alias)
+					if err != context.Canceled || pipe.Len() != 1 || alias.Len() != 1 {
+						t.Fatalf("operation: err=%v original=%d copy=%d", err, pipe.Len(), alias.Len())
+					}
+					return err
+				}
+				if owner == "Client" {
+					err = cli.Pipeline(request, queue)
+				} else {
+					err = cli.WithConn(request, func(conn *Conn) error {
+						pipe, err := conn.Pipeline(inner)
+						if err != nil {
+							return err
+						}
+						return queue(pipe)
+					})
+				}
+				if err != context.Canceled || wire.written.Len() != 0 || wire.off != 0 || cli.Stats().Open != 0 {
+					t.Fatalf("err=%v written=%q read=%d pool=%+v", err, wire.written.String(), wire.off, cli.Stats())
+				}
+			})
+		}
+	}
+}
+
+func TestClientPipelineCanceledBeforeSalvage(t *testing.T) {
+	wire := &scriptedConn{chunkConn: chunkConn{data: []byte("+OK\r\n")}}
+	cli, err := Open("", WithDialer(func(context.Context) (*Conn, error) { return NewConn(wire) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	failed := errors.New("callback failed")
+	err = cli.Pipeline(ctx, func(pipe *Pipeline) error {
+		pipe.Send("SET", "k", "v")
+		if err := pipe.Flush(); err != nil {
+			return err
+		}
+		cancel()
+		return failed
+	})
+	if err != failed || wire.off != 0 || wire.written.String() != tcmd(tstr("SET"), tstr("k"), tstr("v")) || cli.Stats().Open != 0 {
+		t.Fatalf("err=%v written=%q read=%d pool=%+v", err, wire.written.String(), wire.off, cli.Stats())
+	}
+}
+
+func TestClientPipelineCanceledDuringSalvage(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const reply = "+OK\r\n"
+	wire := &chunkConn{data: []byte(reply + reply), chunk: len(reply)}
+	cli, err := Open("", WithDialer(func(context.Context) (*Conn, error) {
+		return NewConn(&hookConn{Conn: wire, afterRead: cancel}, WithTimeout(0))
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	failed := errors.New("callback failed")
+	err = cli.Pipeline(ctx, func(pipe *Pipeline) error {
+		pipe.Send("PING")
+		pipe.Send("PING")
+		if err := pipe.Flush(); err != nil {
+			return err
+		}
+		return failed
+	})
+	if err != failed || wire.off != len(reply) || cli.Stats().Open != 0 {
+		t.Fatalf("err=%v read=%d pool=%+v", err, wire.off, cli.Stats())
+	}
+}
+
+func TestClientPipelineCanceledAfterResult(t *testing.T) {
+	cli := benchClient("+OK\r\n")
+	defer cli.Close()
+	for _, want := range []error{nil, errNilScript} {
+		ctx, cancel := context.WithCancel(context.Background())
+		err := cli.Pipeline(ctx, func(pipe *Pipeline) error {
+			pipe.Send("SET", "k", "v")
+			if want == nil {
+				if err := pipe.Drain(); err != nil {
+					return err
+				}
+			} else {
+				alias := *pipe
+				alias.SendEval(nil, nil)
+			}
+			cancel()
+			return nil
+		})
+		cancel()
+		if err != want || (cli.Stats().Idle == 1) != (want == nil) {
+			t.Fatalf("want %v, got %v pool=%+v", want, err, cli.Stats())
+		}
+	}
+}
+
 func TestClientPipelineAutoDrainCap(t *testing.T) {
 	// More than maxAutoDrain (64) unread replies on early error must close conn instead of draining all.
 	const total = maxAutoDrain + 10
@@ -250,6 +533,69 @@ func TestPipelineErrReflectsConnErr(t *testing.T) {
 	}
 	if pipe.Err() != io.EOF {
 		t.Fatalf("Pipeline.Err() should reflect conn fatal error, got %v", pipe.Err())
+	}
+}
+
+func TestPipelineLenUntilCompleteReply(t *testing.T) {
+	for name, read := range map[string]func(*Pipeline) error{
+		"RecvString":      func(p *Pipeline) error { _, err := p.RecvString(); return err },
+		"RecvBytes":       func(p *Pipeline) error { _, err := p.RecvBytes(); return err },
+		"RecvAppendBytes": func(p *Pipeline) error { _, err := p.RecvAppendBytes(nil); return err },
+		"RecvReply":       func(p *Pipeline) error { return p.RecvReply(func(*Reply) error { return nil }) },
+		"Skip":            func(p *Pipeline) error { return p.Skip(p.Len()) },
+		"Drain":           (*Pipeline).Drain,
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := newTestConn("-ERR handled\r\n$3\r\nab", 1)
+			defer conn.Close()
+			pipe, err := conn.Pipeline(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			alias := *pipe
+			for range 3 {
+				alias.Send("GET", "k")
+			}
+			if name != "Skip" && name != "Drain" {
+				if err := read(&alias); err != RedisError("ERR handled") || pipe.Len() != 2 {
+					t.Fatalf("complete reply: err=%v len=%d", err, pipe.Len())
+				}
+			}
+			if err := read(&alias); err != io.EOF || pipe.Len() != 2 || alias.Len() != 2 {
+				t.Fatalf("incomplete reply: err=%v original=%d copy=%d", err, pipe.Len(), alias.Len())
+			}
+			if err := read(pipe); !errors.Is(err, ErrClosed) || alias.Len() != 2 {
+				t.Fatalf("closed connection: err=%v len=%d", err, alias.Len())
+			}
+		})
+	}
+}
+
+func TestPipelineDiscardWatchedExec(t *testing.T) {
+	for name, read := range map[string]func(*Pipeline) error{
+		"Skip":  func(p *Pipeline) error { return p.Skip(p.Len()) },
+		"Drain": (*Pipeline).Drain,
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := newTestConn("$-1\r\n+OK\r\n+OK\r\n+QUEUED\r\n*-1\r\n+PONG\r\n:73\r\n", 1)
+			defer conn.Close()
+			pipe, err := conn.Pipeline(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			pipe.Send("GET", "missing")
+			pipe.Send("WATCH", "k")
+			pipe.Send("MULTI")
+			pipe.Send("INCR", "k")
+			pipe.Send("EXEC")
+			pipe.Send("PING")
+			if err := read(pipe); err != ErrTxAborted || pipe.Len() != 0 {
+				t.Fatalf("discarded EXEC: err=%v len=%d", err, pipe.Len())
+			}
+			if n, err := conn.Int(t.Context(), "DBSIZE"); n != 73 || err != nil {
+				t.Fatalf("next reply: %d, %v", n, err)
+			}
+		})
 	}
 }
 

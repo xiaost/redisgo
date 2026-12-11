@@ -4,6 +4,10 @@ Comparative benchmark suite for [`redisgo`](../README.md) against `redigo`, `go-
 
 ## Environment & Tested Clients
 
+The tables below are the measurements published at `214a5e4`, not a run of the current checkout.
+In particular, those `Tx` measurements predate the separate `MULTI` confirmation that prevents writes outside a rejected transaction.
+Use the commands below to measure the current implementation on your machine.
+
 - **Go**: `go1.26.11` (`darwin/arm64`)
 - **CPU**: Apple M5 Max (`GOMAXPROCS=18`)
 - **Commands**:

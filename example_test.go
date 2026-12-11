@@ -258,8 +258,8 @@ func ExampleClient_Subscribe_reconnect() {
 	}
 }
 
-// A deadline on the context of Receive makes it a poll: the Subscription
-// stays usable when it passes.
+// An idle poll that times out leaves the Subscription usable. If it times out
+// mid-frame, the next Receive reports ErrClosed and the loop ends.
 func ExampleSubscription_Receive_poll() {
 	sub, err := client.Subscribe(ctx, "events")
 	if err != nil {
@@ -274,7 +274,7 @@ func ExampleSubscription_Receive_poll() {
 		case err == nil:
 			fmt.Println(msg.Payload)
 		case errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil:
-			fmt.Println("no message in the last second")
+			fmt.Println("no complete message in the last second")
 		default:
 			log.Println("subscription ended:", err)
 			return

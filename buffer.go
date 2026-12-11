@@ -38,17 +38,18 @@ type reader struct {
 	// A read deadline of now+timeout, or limit if earlier, is set before
 	// the first read from rd after disarm, so replies already buffered cost
 	// no deadline update. The Conn arms its write deadline the same way.
-	dl       readDeadliner
-	timeout  time.Duration
-	block    time.Duration // added to timeout during await, or removing it if negative, see Conn.blocks
-	await    bool          // the read under way waits for a reply a blocking command may delay
-	limit    time.Time     // see Conn.setLimit
-	hasLimit bool
-	armed    bool
-	dlset    bool // a read deadline is set on dl
-	byLimit  bool // the last deadline set, read or write, is limit
-	broken   bool // the net.Conn was closed to interrupt a read, for want of read deadlines
-	canceled atomic.Bool
+	dl         readDeadliner
+	timeout    time.Duration
+	block      time.Duration // added to timeout during await, or removing it if negative, see Conn.blocks
+	await      bool          // the read under way waits for a reply a blocking command may delay
+	limit      time.Time     // see Conn.setLimit
+	hasLimit   bool
+	armed      bool
+	dlset      bool        // a read deadline is set on dl
+	byLimit    bool        // the last deadline set, read or write, is limit
+	watchLimit bool        // Receive can interrupt this read when its context ends
+	broken     atomic.Bool // the net.Conn was closed to interrupt a read, for want of read deadlines
+	canceled   atomic.Bool
 }
 
 func (r *reader) init(rd io.Reader, sz int) {
@@ -218,6 +219,9 @@ func (r *reader) arm() error {
 	}
 	t := r.deadline(timeout)
 	if err := r.dl.SetReadDeadline(t); err != nil {
+		if r.watchLimit && r.byLimit && !r.dlset {
+			return nil
+		}
 		return err
 	}
 	r.dlset = !t.IsZero()

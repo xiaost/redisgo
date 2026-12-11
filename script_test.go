@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func TestScriptHashAndExecFallback(t *testing.T) {
+func TestScriptHashAndCmdSHA(t *testing.T) {
 	const src = "return redis.call('INCR', KEYS[1])"
 	sum := sha1.Sum([]byte(src))
 	wantHash := hex.EncodeToString(sum[:])
@@ -20,8 +20,7 @@ func TestScriptHashAndExecFallback(t *testing.T) {
 		t.Fatalf("hash=%q src=%q", sc.Hash(), sc.Src())
 	}
 
-	// EVALSHA returns NOSCRIPT, then EVAL succeeds.
-	conn := &scriptedConn{chunkConn: chunkConn{data: []byte("-NOSCRIPT No matching script.\r\n:7\r\n")}}
+	conn := &scriptedConn{chunkConn: chunkConn{data: []byte(":7\r\n")}}
 	cli, err := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
 		return NewConn(conn, WithReadTimeout(0), WithWriteTimeout(0))
 	}), WithMaxIdle(1))
@@ -32,11 +31,10 @@ func TestScriptHashAndExecFallback(t *testing.T) {
 
 	ctx := context.Background()
 	var n int64
-	if err := cli.Scan(ctx, sc.Cmd([]string{"counter"}, "arg1"), &n); err != nil || n != 7 {
+	if err := cli.Scan(ctx, sc.CmdSHA([]string{"counter"}, "arg1"), &n); err != nil || n != 7 {
 		t.Fatalf("expect 7, got %d %v", n, err)
 	}
-	wantSent := tcmd(tstr("EVALSHA"), tstr(wantHash), tstr("1"), tstr("counter"), tstr("arg1")) +
-		tcmd(tstr("EVAL"), tstr(src), tstr("1"), tstr("counter"), tstr("arg1"))
+	wantSent := tcmd(tstr("EVALSHA"), tstr(wantHash), tstr("1"), tstr("counter"), tstr("arg1"))
 	if conn.written.String() != wantSent {
 		t.Fatalf("unexpected commands sent:\nwant: %q\ngot:  %q", wantSent, conn.written.String())
 	}
@@ -47,7 +45,7 @@ func TestScriptHashAndExecFallback(t *testing.T) {
 
 func TestScriptOnConnAndMultipleKeys(t *testing.T) {
 	sc := NewScript("return {KEYS[1], KEYS[2], ARGV[1]}")
-	conn := &scriptedConn{chunkConn: chunkConn{data: []byte("-NOSCRIPT missing\r\n" + tcmd(tstr("k1"), tstr("k2"), tstr("a1")))}}
+	conn := &scriptedConn{chunkConn: chunkConn{data: []byte(tcmd(tstr("k1"), tstr("k2"), tstr("a1")))}}
 	c, err := NewConn(conn, WithReadTimeout(0), WithWriteTimeout(0))
 	if err != nil {
 		t.Fatal(err)
@@ -61,8 +59,7 @@ func TestScriptOnConnAndMultipleKeys(t *testing.T) {
 	if len(out) != 3 || out[0] != "k1" || out[1] != "k2" || out[2] != "a1" {
 		t.Fatalf("unexpected result: %v", out)
 	}
-	wantSent := tcmd(tstr("EVALSHA"), tstr(sc.Hash()), tstr("2"), tstr("k1"), tstr("k2"), tstr("a1")) +
-		tcmd(tstr("EVAL"), tstr(sc.Src()), tstr("2"), tstr("k1"), tstr("k2"), tstr("a1"))
+	wantSent := tcmd(tstr("EVAL"), tstr(sc.Src()), tstr("2"), tstr("k1"), tstr("k2"), tstr("a1"))
 	if conn.written.String() != wantSent {
 		t.Fatalf("unexpected encoding:\nwant: %q\ngot:  %q", wantSent, conn.written.String())
 	}
@@ -73,9 +70,9 @@ func TestScriptOnConnAndMultipleKeys(t *testing.T) {
 	}
 }
 
-func TestScriptNonNoScriptErrorDoesNotRetry(t *testing.T) {
+func TestScriptErrorDoesNotRetry(t *testing.T) {
 	sc := NewScript("return 1")
-	for _, errMsg := range []string{"-ERR user error\r\n", "-NOSCRIPT_CUSTOM nope\r\n"} {
+	for _, errMsg := range []string{"-ERR user error\r\n", "-NOSCRIPT_CUSTOM nope\r\n", "-NOSCRIPT application error\r\n", "-NOSCRIPT No matching script. Please use EVAL.\r\n"} {
 		conn := &scriptedConn{chunkConn: chunkConn{data: []byte(errMsg + ":1\r\n")}}
 		cli, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
 			return NewConn(conn, WithReadTimeout(0), WithWriteTimeout(0))
@@ -87,7 +84,7 @@ func TestScriptNonNoScriptErrorDoesNotRetry(t *testing.T) {
 		if !errors.As(err, &re) || re.Error() != errMsg[1:len(errMsg)-2] {
 			t.Fatalf("expect RedisError %q, got %v", errMsg, err)
 		}
-		if got := conn.written.String(); got != tcmd(tstr("EVALSHA"), tstr(sc.Hash()), tstr("1"), tstr("k")) {
+		if got := conn.written.String(); got != tcmd(tstr("EVAL"), tstr(sc.Src()), tstr("1"), tstr("k")) {
 			t.Fatalf("unexpected retry on %q: %q", errMsg, got)
 		}
 		// WithReply must also fail fast on top-level -ERR without invoking fn.
@@ -114,7 +111,7 @@ func TestScriptNonNoScriptErrorDoesNotRetry(t *testing.T) {
 
 func TestScriptLoadRunWithReplyAndPipeline(t *testing.T) {
 	sc := NewScript("return 1")
-	resp := "+OK\r\n+OK\r\n$-1\r\n$3\r\nval\r\n"
+	resp := tstr(sc.Hash()) + "+OK\r\n$-1\r\n$3\r\nval\r\n"
 	cli, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
 		return newTestConn(resp, 0), nil
 	}))
@@ -124,7 +121,7 @@ func TestScriptLoadRunWithReplyAndPipeline(t *testing.T) {
 	if err := cli.LoadScript(ctx, sc); err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.Run(ctx, sc.Cmd([]string{"k"})); err != nil {
+	if err := cli.Run(ctx, sc.CmdSHA([]string{"k"})); err != nil {
 		t.Fatal(err)
 	}
 	// Run ignores nil reply ($-1).
@@ -168,6 +165,18 @@ func TestScriptLoadRunWithReplyAndPipeline(t *testing.T) {
 	}
 }
 
+func TestLoadScriptRequiresDigest(t *testing.T) {
+	script := NewScript("return 1")
+	for _, reply := range []string{"+QUEUED\r\n", tstr(NewScript("return 2").Hash())} {
+		conn := newTestConn(reply, 0)
+		err := conn.LoadScript(t.Context(), script)
+		conn.Close()
+		if !errors.Is(err, ErrTypeMismatch) {
+			t.Fatalf("SCRIPT LOAD reply %q: %v", reply, err)
+		}
+	}
+}
+
 func TestScriptNoAlloc(t *testing.T) {
 	cli, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
 		return NewConn(&FakeConn{reply: []byte(":42\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
@@ -179,7 +188,7 @@ func TestScriptNoAlloc(t *testing.T) {
 
 	allocs := testing.AllocsPerRun(200, func() {
 		var n int64
-		if err := cli.Scan(ctx, sc.Cmd(keys), &n); err != nil || n != 42 {
+		if err := cli.Scan(ctx, sc.CmdSHA(keys), &n); err != nil || n != 42 {
 			t.Fatal(n, err)
 		}
 	})
@@ -220,6 +229,46 @@ func TestScriptDeadline(t *testing.T) {
 	var n int64
 	if err := cli.Scan(ctx, sc.Cmd([]string{"k"}), &n); err != context.DeadlineExceeded {
 		t.Fatalf("expect DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestScriptCmdSHADoesNotReplayAfterCancellation(t *testing.T) {
+	script := NewScript("return redis.call('INCR', KEYS[1])")
+	cmd := script.CmdSHA([]string{"counter"})
+	want := tcmd(tstr("EVALSHA"), tstr(script.Hash()), tstr("1"), tstr("counter"))
+	for _, name := range []string{"Conn", "Client", "WithConn"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			wire := &scriptedConn{chunkConn: chunkConn{data: []byte("-NOSCRIPT missing\r\n+PONG\r\n")}}
+			conn, err := NewConn(&hookConn{Conn: wire, afterRead: cancel})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			ping := conn.String
+			if name == "Conn" {
+				err = conn.Run(ctx, cmd)
+			} else {
+				client, openErr := Open("", WithDialer(func(context.Context) (*Conn, error) { return conn, nil }))
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+				defer client.Close()
+				ping = client.String
+				if name == "Client" {
+					err = client.Run(ctx, cmd)
+				} else {
+					err = client.WithConn(ctx, func(borrowed *Conn) error { return borrowed.Run(t.Context(), cmd) })
+				}
+			}
+			if err != RedisError("NOSCRIPT missing") || wire.written.String() != want {
+				t.Fatalf("Run returned %v; sent %q, want only EVALSHA", err, wire.written.String())
+			}
+			if got, err := ping(t.Context(), "PING"); err != nil || got != "PONG" {
+				t.Fatalf("PING after cache miss: %q, %v", got, err)
+			}
+		})
 	}
 }
 

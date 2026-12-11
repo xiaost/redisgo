@@ -142,6 +142,10 @@ What Redis would take for another time than you wrote is an error instead of a c
 A number is sent as it is: `"EX", 90` is 90 seconds.
 
 A map is sent as each key before its value.
+A multi-entry map is accepted only for complete field/value pairs in `HSET`/`HMSET`, key/value pairs in `MSET`/`MSETNX`, or complete pairs within the count in `HSETEX`/`MSETEX`.
+Start the map at a field or key, never at its value.
+For any other command or position, pass ordered arguments in a `[]any`, for example `[]any{"COUNT", 1, "BLOCK", 250}` for `XREAD`.
+A single-entry map has a defined order and can still supply an option and its value.
 `ZADD` takes each score before its member, so it refuses a map: pass `[]any{1.5, "alice"}`.
 
 Any other named type is unsupported: convert it, as in `int64(id)`.
@@ -174,7 +178,8 @@ var hits []bool
 err = client.Scan(ctx, redisgo.Cmd("SMISMEMBER", "online:users", 101, 999), &hits)
 ```
 
-Pass `nil` to skip a positional element (`&name, nil, &nick`).
+Pass `nil` to skip a positional element (`&name, nil, &nick`), or omit trailing destinations.
+Both forms still return the first Redis error in the skipped elements, including nested arrays.
 
 A flat field/value or member/score reply unpacks into a map, or into a slice of pairs that keeps the order of the reply:
 
@@ -193,6 +198,9 @@ err = client.Scan(ctx, redisgo.Cmd("HGETALL", "user:1"), &fields)
 
 A `Scan` that fails on a destination names it,
 such as `redisgo: type mismatch: dest[1] (*int64): got an array`.
+`Client.Scan` and `Conn.Scan` return `ErrInvalidArgType` for an unsupported destination type or a typed nil pointer before sending the command, including a script invocation.
+Errors that depend on the reply, such as a shape mismatch or a number that does not parse, do not undo a write.
+`Pipeline.RecvScan` reads the reply to a command already queued; it cannot prevent that command from running.
 
 ### Scoped Zero-Copy with `WithReply`
 
@@ -251,7 +259,10 @@ err := client.Pipeline(ctx, func(p *redisgo.Pipeline) error {
 ### Transactions (`Tx` & `Watch`)
 
 `Client.Tx` and `Conn.Tx` manage `MULTI`/`EXEC` with sticky error handling and automatic `QUEUED` draining.
-If the callback returns an error or a `Send` is refused, nothing is committed: the buffered commands are dropped, or `DISCARD` is sent if they were flushed.
+Before sending any queued command, the helper waits for Redis to confirm `MULTI`.
+A successful transaction therefore takes at least two round trips, but a server that denies `MULTI` cannot execute the writes outside the transaction.
+If the callback returns an error or a `Send` is refused before commit, the helper drops the buffered commands or aborts the open transaction.
+An error returned by the callback after an explicit `Exec`, `ExecScan`, or `ExecReply` cannot undo the commit.
 Once `EXEC` runs, Redis has no rollback: a command that fails then, such as an `INCR` of a list, leaves the others in effect, and `Exec` and `ExecScan` return its error.
 
 ```go
@@ -329,7 +340,9 @@ Use `SScan` for sets and `ScanPage(ctx, "SCAN", cursor, ...)` for stateless sing
 
 ## Lua Scripts
 
-`NewScript` precomputes the SHA1 digest and runs `EVALSHA` with automatic `NOSCRIPT` fallback to `EVAL` through `Run`, `Scan`, or `WithReply` on both `Client` and `Conn`:
+`Script.Cmd` uses `EVAL` to run the script once, even on a server with an empty script cache.
+For large scripts, `LoadScript` and `Script.CmdSHA` let you send just the digest with `EVALSHA`.
+Neither path retries: a script can write and then return the same `NOSCRIPT` error as a cache miss.
 
 ```go
 var unlockScript = redisgo.NewScript(`
@@ -366,8 +379,11 @@ for {
 }
 ```
 
-The context of `Subscribe` bounds connecting and subscribing only, and the context of each `Receive` bounds that wait:
-when it ends, `Receive` returns its error and the `Subscription` stays usable, so a deadline makes a poll.
+The context of `Subscribe` bounds connecting and subscribing only.
+The context of `Receive` bounds the entire read, even with `WithReadTimeout(0)`.
+If it ends while waiting for the first byte, `Receive` returns `ctx.Err()` and the subscription stays usable on connections that support read deadlines.
+If it interrupts an incomplete frame, `Receive` closes the connection and returns `ctx.Err()`; the next call returns an error matching `ErrClosed`.
+A complete message can still be returned if it races with cancellation.
 `sub.Close()` from another goroutine, or `client.Close()`, ends a blocked `Receive` with `ErrClosed`.
 Any other error ends the `Subscription`: subscribe again to resume.
 
@@ -403,6 +419,13 @@ for {
 }
 ```
 
+After the first subscription change or `MONITOR`, use `RecvReply` until `Pending()` is zero before sending another command.
+The first push command can follow ordinary commands already sent; their replies arrive first.
+A multi-channel subscription counts as one pending command until its last confirmation, and an unsolicited message never completes a pending `PING`.
+After `MONITOR` replies `+OK`, the connection is a dedicated read-only stream: use `RecvReply` to read it and `Close` to leave it.
+`SUNSUBSCRIBE` is refused while shard subscriptions are active because a slot move sends the same notification;
+to keep some channels, confirm their subscriptions on a new connection before closing the old one.
+
 ## Timeouts & Blocking Commands
 
 `WithReadTimeout` and `WithWriteTimeout` (30s by default) bound each reply and each write,
@@ -422,14 +445,16 @@ if err != nil {
 log.Println("popped", kv[1], "from", kv[0])
 ```
 
-That covers `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `XREAD` and `XREADGROUP` with `BLOCK`, `WAIT`, and `WAITAOF`.
+That covers `BLPOP`, `BRPOP`, `BLMOVE`, `BLMOVEM`, `BRPOPLPUSH`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `BZMOVE`, `XREAD` and `XREADGROUP` with `BLOCK`, `WAIT`, and `WAITAOF`.
+`WAIT` and `WAITAOF` only cover writes on the same connection.
+Send the write and the wait in one `WithConn` or `Pipeline`; a standalone `Client` call returns `ErrSessionCommand`.
 For anything else that takes longer than the read timeout, use a connection from `client.Dial(ctx, redisgo.WithReadTimeout(d))`.
 
 Canceling a context ends the wait for a connection, for the reply to a blocking command, and for a message in `Subscription.Receive` or `Conn.RecvReply`.
 `client.Close()` ends the wait of blocking commands as well, with `ErrClosed`.
 A `Conn` interrupted while it waits for a reply is closed, and returns `ErrClosed` with the reason from then on.
 Other I/O in progress runs to its timeout.
-A call that a timeout or a context ended may have run in Redis all the same: only its reply is lost.
+If a timeout or cancellation interrupts a command after it was sent, Redis may still have run it.
 
 ## Connection Pool
 
@@ -480,10 +505,17 @@ err = client.WithConn(ctx, func(conn *redisgo.Conn) error {
 ```
 
 That goes for `SELECT`, `AUTH`, `HELLO` with `AUTH` or `SETNAME`, `RESET`, `CLIENT SETNAME`, `MULTI` (use `Tx`), `WATCH` (use `Watch`), and the like.
-The callbacks of `WithConn`, `Pipeline`, and `Tx` have one connection to themselves, so they may send them.
+Use `WithConn` to run commands such as `SELECT` and `AUTH` on one connection.
+Use the same `WithConn` or `Pipeline` for `HIMPORT PREPARE` and `HIMPORT SET`: the fieldset belongs to the connection that prepared it.
+`Tx` manages `MULTI`, `EXEC`, and `DISCARD` itself; `Tx.Send` refuses these commands and `RESET`.
+Use `Client.Watch` to watch keys before entering the transaction.
 A connection that a callback leaves changed is closed instead of pooled.
 
-The `Conn` of a callback is of no use once the callback has returned: `client.Dial` gives one to keep.
+Do not keep the `Conn` after the callback returns: the pool may lend it to another caller.
+Use `client.Dial` for a connection to keep.
+When `WithConn` or `Watch` drains a `Conn.Pipeline` on return, the pipeline's context still applies.
+In Pub/Sub or `MONITOR` mode, read command replies with `RecvReply` before returning;
+otherwise the callback helper returns `ErrPending` and closes the connection without flushing buffered commands.
 
 ## Performance & Zero-Copy Guide
 
@@ -506,7 +538,9 @@ Large commands (> 64 KB) stream through a pooled 64 KB chunk buffer without grow
 
 - **Nil replies**: Redis replies nil (`$-1`, `*-1`) for what is not there and for what a command did not do, such as a `SET` with `NX` that did not set or a `BLPOP` that timed out.
   Every method that runs one command returns `ErrNil` for it, `Exec` and `Run` included, but those that have a way to say it: `OK` returns `(false, nil)`, `Scan` into `*Optional[T]` sets `Valid: false`, `WithReply` passes it to the callback, where `IsNil` tells, and `Tx.Exec*` returns `ErrTxAborted` on a nil `EXEC` array.
-  A script that returns nothing is no error for `Exec` and `Run`, nor is a nil reply among those a `Pipeline` drains or skips.
+  `ErrNil` does not mean a write failed: `SET key value GET` sets a missing key and returns nil for its old value.
+  `Exec` and `Run` accept nil replies from Lua scripts and Redis functions, including Lua `false` in RESP2.
+  A nil reply among those a `Pipeline` drains or skips is not an error either.
 - **Server errors**: Redis `-ERR` replies return comparable `RedisError` (`string`). Inspect error codes with zero allocations:
   ```go
   var re redisgo.RedisError
@@ -525,7 +559,8 @@ Large commands (> 64 KB) stream through a pooled 64 KB chunk buffer without grow
 
 ## Benchmarks
 
-Compared against [redigo](https://github.com/gomodule/redigo) (`v1.9.3`), [go-redis/v9](https://github.com/redis/go-redis) (`v9.24.1`), and [rueidis](https://github.com/redis/rueidis) (`v1.0.80`, `DisableCache: true`) over a zero-allocation, full-duplex in-memory RESP2/RESP3 `net.Conn` with a 100 MiB GC ballast (`go1.26.11`, Apple M5 Max, `GOMAXPROCS=18`, median of 3 runs):
+The snapshot published at `214a5e4` compares `redisgo` against [redigo](https://github.com/gomodule/redigo) (`v1.9.3`), [go-redis/v9](https://github.com/redis/go-redis) (`v9.24.1`), and [rueidis](https://github.com/redis/rueidis) (`v1.0.80`, `DisableCache: true`).
+It uses a zero-allocation, full-duplex in-memory RESP2/RESP3 `net.Conn` with a 100 MiB GC ballast (`go1.26.11`, Apple M5 Max, `GOMAXPROCS=18`, median of 3 runs):
 
 | Scenario | `redisgo` | `redigo` | `go-redis/v9` | `rueidis` |
 | :--- | ---: | ---: | ---: | ---: |
@@ -540,6 +575,7 @@ Compared against [redigo](https://github.com/gomodule/redigo) (`v1.9.3`), [go-re
 | `ParallelGet` (18 goroutines) | **309.0 ns** (1) | 605.6 ns (5) | 809.2 ns (3) | 326.6 ns (1) |
 
 *Cells show median latency (`ns/op`) with `(allocs/op)` in parentheses; bold marks the fastest result per row.*
+The historical `Tx` row predates the separate `MULTI` confirmation described above.
 
 - **Zero-alloc escape hatches**: `redisgo` also reaches **130.2 ns** (0) on `GetString` (`WithReply`), **431.6 ns** (0) on `GetLarge16KB` (`AppendBytes`), and **303.1 ns** (0) on `ParallelGet` (`WithReply`).
 - **Large-payload I/O (`GetLarge16KB`\*)**: `redigo` issues `3.00 reads/op` (bypassing its 4 KB `bufio.Reader`) vs. `1.00 reads/op` for the others. Over real loopback TCP (`MOCK_TCP=1`), `redisgo-bytes` (**16.1 µs**) beats `redigo` (`16.4 µs`), `go-redis` (`17.7 µs`), and `rueidis` (`18.5 µs`).

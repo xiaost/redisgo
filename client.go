@@ -2,6 +2,7 @@ package redisgo
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"iter"
 	"sync"
@@ -44,11 +45,13 @@ type poolConn struct {
 // refuses those that change the state of their connection, with
 // ErrSessionCommand: SELECT, AUTH, HELLO with more than the protocol, RESET,
 // ASKING, READONLY, READWRITE, QUIT, SCRIPT DEBUG, MULTI, WATCH, and the
-// CLIENT subcommands that set up the connection. WithConn, Pipeline, Tx, and
-// Watch lend one connection to a callback, which may send them. A connection
-// that a callback leaves changed is closed instead of pooled, as is one with
-// unread replies or a fatal error. State established during dial handshake
+// CLIENT subcommands that set up the connection. Use WithConn or Pipeline to
+// send these on one connection, or Tx and Watch to manage a transaction.
+// A connection that a callback leaves changed is closed instead of pooled,
+// as is one with unread replies or a fatal error. State established during dial handshake
 // (such as AUTH and SELECT) is the base state of every pooled connection.
+// WAIT and WAITAOF only cover writes on their own connection: send the write
+// and the wait in the same WithConn or Pipeline, not in separate Client calls.
 type Client struct {
 	dial     DialFunc
 	addr     string
@@ -380,13 +383,24 @@ func (c *Client) get(ctx context.Context) (poolConn, error) {
 		if c.healthCheck > 0 && pc.now-conn.usedAt >= c.healthCheck {
 			if err := c.checkHealth(ctx, conn); err != nil {
 				c.closeconn(conn)
-				if err == context.DeadlineExceeded {
-					return poolConn{}, err
-				}
 				if cerr := ctx.Err(); cerr != nil {
 					return poolConn{}, cerr
 				}
+				if c.closed.Load() {
+					return poolConn{}, ErrClosed
+				}
+				if err == context.DeadlineExceeded {
+					return poolConn{}, err
+				}
 				continue
+			}
+			if err := ctx.Err(); err != nil {
+				c.put(pc)
+				return poolConn{}, err
+			}
+			if c.closed.Load() {
+				c.closeconn(conn)
+				return poolConn{}, ErrClosed
 			}
 		}
 		return pc, nil
@@ -419,12 +433,29 @@ func (c *Client) expired(conn *Conn, now time.Duration) bool {
 	return false
 }
 
-func (c *Client) checkHealth(ctx context.Context, conn *Conn) error {
+func (c *Client) checkHealth(ctx context.Context, conn *Conn) (err error) {
 	if d, ok := ctx.Deadline(); ok {
 		conn.setLimit(d)
 		defer conn.setLimit(time.Time{})
 	}
-	err := conn.doExec("PING", nil)
+	transport := conn.conn
+	if secure, ok := transport.(*tls.Conn); ok {
+		transport = secure.NetConn()
+	}
+	interrupt := sync.OnceFunc(func() { transport.Close() })
+	stopCaller := context.AfterFunc(ctx, interrupt)
+	stopClient := context.AfterFunc(c.ctx, interrupt)
+	defer func() {
+		callerStopped, clientStopped := stopCaller(), stopClient()
+		if !callerStopped || !clientStopped {
+			interrupt()
+			err = ctx.Err()
+			if err == nil {
+				err = ErrClosed
+			}
+		}
+	}()
+	err = conn.doExec("PING", nil)
 	if err != nil && conn.br.hasLimit && conn.err != nil && conn.timedOutByLimit(err) {
 		return context.DeadlineExceeded
 	}
@@ -530,6 +561,7 @@ func (c *Client) closeconn(conn *Conn) {
 	if conn.disown != nil {
 		conn.disown()
 	}
+	conn.ctx, conn.cctx, conn.pipe = nil, nil, Pipeline{}
 	if conn.err == errReturned {
 		conn.err = nil
 	}
@@ -554,9 +586,6 @@ func (c *Client) begin(ctx context.Context) (poolConn, error) {
 
 func (c *Client) end(ic poolConn, err error) error {
 	if ic.c.br.hasLimit {
-		if err != nil && ic.c.err != nil && ic.c.timedOutByLimit(err) {
-			err = context.DeadlineExceeded
-		}
 		ic.c.setLimit(time.Time{})
 	}
 	ic.c.cctx, ic.c.scoped = nil, false
@@ -762,7 +791,7 @@ func (c *Client) WithReply(ctx context.Context, cmd Command, fn func(r *Reply) e
 	return c.end(ic, err)
 }
 
-// LoadScript runs SCRIPT LOAD for sc so subsequent EVALSHA calls succeed.
+// LoadScript loads sc and verifies its digest for use with Script.CmdSHA.
 func (c *Client) LoadScript(ctx context.Context, sc *Script) error {
 	if sc == nil {
 		return errNilScript
@@ -964,7 +993,11 @@ func (c *Client) zscanPage(ctx context.Context, key string, cursor uint64, so *s
 //
 // If fn returns nil with replies unread, to commands it sent with Send or
 // through a Pipeline of the Conn, they are read as by Pipeline.Drain, whose
-// error WithConn then returns. A MULTI that no EXEC followed is an error,
+// error WithConn then returns. The Pipeline's context still applies while
+// reading its replies. In Pub/Sub or MONITOR mode, fn must read the command
+// replies with RecvReply itself: otherwise WithConn returns ErrPending and
+// closes the connection without flushing buffered commands.
+// A MULTI that no EXEC followed is an error,
 // and so are unread replies of a transaction after WATCH, which is then not
 // sent on: only the reply of its EXEC says whether it ran, so read it, or
 // use Tx. The Conn is of no use once fn has returned: Client.Dial gives one
@@ -986,7 +1019,7 @@ func (c *Client) WithConn(ctx context.Context, fn func(conn *Conn) error) error 
 		}
 	}()
 	err = fn(ic.c)
-	if ic.c.pd != 0 || ic.c.quiet || ic.c.state&stateMulti != 0 {
+	if ic.c.pipe.c != nil || ic.c.pd != 0 || ic.c.state&stateMulti != 0 {
 		err = ic.c.settle(err)
 	}
 	completed = true
@@ -1016,7 +1049,8 @@ func (c *Client) Pipeline(ctx context.Context, fn func(p *Pipeline) error) error
 		return err
 	}
 	ic.c.scoped = true
-	ic.c.pipe, ic.c.quiet = Pipeline{c: ic.c, writesBefore: ic.c.writes}, false
+	writesBefore := ic.c.writes
+	pipe := ic.c.startPipeline(nil)
 	completed := false
 	defer func() {
 		if !completed {
@@ -1025,18 +1059,24 @@ func (c *Client) Pipeline(ctx context.Context, fn func(p *Pipeline) error) error
 			c.closeconn(ic.c)
 		}
 	}()
-	err = fn(&ic.c.pipe)
+	err = fn(pipe)
 	if err == nil {
-		if ic.c.txUnread() {
-			if err = ic.c.pipe.err; err == nil {
-				err = errTxUnread
+		switch {
+		case pipe.n == 0:
+			if err = pipe.err; err == nil {
+				err = ic.c.dead()
 			}
-		} else if err = ic.c.pipe.Drain(); err == nil && ic.c.state&stateMulti != 0 {
+		case ic.c.txUnread():
+			err = ic.c.unreadTxError(pipe.err)
+		default:
+			err = pipe.Drain()
+		}
+		if err == nil && ic.c.state&stateMulti != 0 {
 			err = errTxOpen
 		}
-	} else if ic.c.err == nil && ic.c.bw.Buffered() == 0 && ic.c.writes != ic.c.pipe.writesBefore &&
-		ic.c.pipe.n > 0 && ic.c.pipe.n <= maxAutoDrain && ic.c.br.block == 0 { // a blocking command may take long
-		_ = ic.c.pipe.Drain()
+	} else if ic.c.err == nil && ic.c.bw.Buffered() == 0 && ic.c.writes != writesBefore &&
+		pipe.n > 0 && pipe.n <= maxAutoDrain && ic.c.br.block == 0 && ic.c.cctx.Err() == nil {
+		_ = pipe.Drain()
 	}
 	ic.c.pipe = Pipeline{}
 	completed = true
@@ -1097,10 +1137,10 @@ func (c *Client) Watch(ctx context.Context, keys []string, fn func(conn *Conn) e
 		return c.end(ic, err)
 	}
 	err = fn(ic.c)
-	if ic.c.pd != 0 || ic.c.quiet || ic.c.state&stateMulti != 0 {
+	if ic.c.pipe.c != nil || ic.c.pd != 0 || ic.c.state&stateMulti != 0 {
 		err = ic.c.settle(err)
 	}
-	if ic.c.state&stateWatch != 0 && ic.c.state&(stateMulti|stateChanged|statePush) == 0 && ic.c.err == nil && ic.c.pd == 0 {
+	if ic.c.state&stateWatch != 0 && ic.c.state&(stateMulti|stateChanged|statePush) == 0 && ic.c.err == nil && ic.c.pd == 0 && ic.c.cctx.Err() == nil {
 		_ = ic.c.doExec("UNWATCH", nil)
 	}
 	completed = true

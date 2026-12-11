@@ -250,8 +250,9 @@ func TestClientSessionCommands(t *testing.T) {
 	// in a call that runs one command, since the next may use another
 	// connection: it is refused, with what to use instead.
 	var conns []*captureWriteConn
+	reply := "+OK\r\n"
 	cli, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
-		cw := &captureWriteConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
+		cw := &captureWriteConn{FakeConn: FakeConn{reply: []byte(reply)}}
 		conns = append(conns, cw)
 		return NewConn(cw, WithReadTimeout(0), WithWriteTimeout(0))
 	}))
@@ -362,9 +363,11 @@ func TestClientSessionCommands(t *testing.T) {
 	if st := cli.Stats(); st.Idle != 0 || st.Open != 0 {
 		t.Fatalf("expect the conn that ran CLIENT KILL closed: %+v", st)
 	}
+	reply = tstr(sc.Hash())
 	if err := cli.LoadScript(ctx, sc); err != nil {
 		t.Fatal(err)
 	}
+	reply = "+OK\r\n"
 
 	// On a connection held for more than one command they work, and it is
 	// closed afterwards instead of pooled.
@@ -1226,7 +1229,7 @@ func TestClientWaitStats(t *testing.T) {
 	})
 }
 
-// blockingClient returns a Client of a server that replies to GET alone, and
+// blockingClient returns a Client of a server that replies to GET and WATCH, and
 // sends on blocked for each write of the Client that has a blocking command.
 func blockingClient(t *testing.T) (cli *Client, blocked <-chan struct{}, dials *atomic.Int32) {
 	t.Helper()
@@ -1243,7 +1246,7 @@ func blockingClient(t *testing.T) (cli *Client, blocked <-chan struct{}, dials *
 				if err != nil {
 					return
 				}
-				if bytes.Contains(buf[:n], []byte("\r\nGET\r\n")) {
+				if bytes.Contains(buf[:n], []byte("\r\nGET\r\n")) || bytes.Contains(buf[:n], []byte("\r\nWATCH\r\n")) {
 					if _, err := server.Write([]byte("+OK\r\n")); err != nil {
 						return
 					}
@@ -1285,6 +1288,16 @@ func TestClientBlockingCommandCanceled(t *testing.T) {
 			return cli.Pipeline(ctx, func(p *Pipeline) error {
 				p.Send("GET", "k")
 				p.Send("BRPOP", "q", 0)
+				return nil
+			})
+		},
+		"a Pipeline drained by WithConn": func(cli *Client, ctx context.Context) error {
+			return cli.WithConn(bg, func(conn *Conn) error {
+				pipe, err := conn.Pipeline(ctx)
+				if err != nil {
+					return err
+				}
+				pipe.Send("BRPOP", "q", 0)
 				return nil
 			})
 		},
@@ -1632,6 +1645,189 @@ func TestClientCallbackSettlesSends(t *testing.T) {
 	if st := cli.Stats(); st.Idle != 0 || st.Open != 0 {
 		t.Fatalf("expect the conn with an unread reply closed: %+v", st)
 	}
+	err = cli.WithConn(ctx, func(conn *Conn) error {
+		if err := conn.Send(ctx, "SET", "k", "v"); err != nil {
+			return err
+		}
+		return conn.Close()
+	})
+	if !errors.Is(err, ErrClosed) || conns[len(conns)-1].buf.Len() != 0 {
+		t.Fatalf("closing with a buffered SET: err=%v, sent=%q", err, conns[len(conns)-1].buf.String())
+	}
+}
+
+func TestCallbackHonorsPipelineContext(t *testing.T) {
+	bg := context.Background()
+	for _, name := range []string{"WithConn", "Watch", "Pipeline"} {
+		t.Run(name, func(t *testing.T) {
+			wire := &captureWriteConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
+			cli, err := Open("", WithDialer(func(context.Context) (*Conn, error) {
+				return NewConn(wire)
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cli.Close()
+			ctx, cancel := context.WithCancel(bg)
+			defer cancel()
+			queue := func(pipe *Pipeline) error {
+				pipe.Send("SET", "k", "v")
+				cancel()
+				return nil
+			}
+			borrow := func(conn *Conn) error {
+				pipe, err := conn.Pipeline(ctx)
+				if err != nil {
+					return err
+				}
+				return queue(pipe)
+			}
+			switch name {
+			case "WithConn":
+				err = cli.WithConn(bg, borrow)
+			case "Watch":
+				err = cli.Watch(bg, []string{"k"}, borrow)
+			case "Pipeline":
+				err = cli.Pipeline(ctx, queue)
+			}
+			if !errors.Is(err, context.Canceled) || strings.Contains(wire.buf.String(), "SET") || cli.Stats().Open != 0 {
+				t.Fatalf("err=%v, sent=%q, pool=%+v", err, wire.buf.String(), cli.Stats())
+			}
+		})
+	}
+
+	cli := benchClient("+OK\r\n")
+	defer cli.Close()
+	var completed *Pipeline
+	err := cli.WithConn(bg, func(conn *Conn) error {
+		ctx, cancel := context.WithCancel(bg)
+		defer cancel()
+		var err error
+		completed, err = conn.Pipeline(ctx)
+		if err != nil {
+			return err
+		}
+		completed.Send("SET", "k", "v")
+		if err := completed.Drain(); err != nil {
+			return err
+		}
+		return conn.Send(bg, "PING")
+	})
+	if err != nil || completed.ctx != nil || completed.c != nil || cli.Stats().Idle != 1 {
+		t.Fatalf("finished pipeline: err=%v, pipeline=%+v, pool=%+v", err, completed, cli.Stats())
+	}
+}
+
+func TestOuterCancelDuringPipelineDrain(t *testing.T) {
+	for _, name := range []string{"WithConn", "Watch"} {
+		t.Run(name, func(t *testing.T) {
+			cli, blocked, _ := blockingClient(t)
+			outer, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			inner, stop := context.WithCancel(t.Context())
+			defer stop()
+			borrow := func(conn *Conn) error {
+				pipe, err := conn.Pipeline(inner)
+				if err == nil {
+					pipe.Send("BLPOP", "q", 0)
+				}
+				return err
+			}
+			result := make(chan error, 1)
+			go func() {
+				if name == "Watch" {
+					result <- cli.Watch(outer, []string{"k"}, borrow)
+				} else {
+					result <- cli.WithConn(outer, borrow)
+				}
+			}()
+			select {
+			case <-blocked:
+			case err := <-result:
+				t.Fatalf("returned before BLPOP: %v", err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("BLPOP not sent")
+			}
+			cancel()
+			select {
+			case err := <-result:
+				if err != context.Canceled || inner.Err() != nil || cli.Stats().Open != 0 {
+					t.Fatalf("outer canceled: err=%v, inner=%v, pool=%+v", err, inner.Err(), cli.Stats())
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("outer cancellation did not interrupt BLPOP")
+			}
+		})
+	}
+}
+
+func TestWatchCanceledBeforeUnwatch(t *testing.T) {
+	wire := &captureWriteConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
+	cli, err := Open("", WithDialer(func(context.Context) (*Conn, error) { return NewConn(wire) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	failed := errors.New("callback failed")
+	err = cli.Watch(ctx, []string{"watched"}, func(*Conn) error {
+		cancel()
+		return failed
+	})
+	if err != failed || strings.Contains(wire.buf.String(), "UNWATCH") || cli.Stats().Open != 0 {
+		t.Fatalf("err=%v, sent=%q, pool=%+v", err, wire.buf.String(), cli.Stats())
+	}
+}
+
+func TestWithConnCanceledBeforeFlush(t *testing.T) {
+	wire := &captureWriteConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
+	cli, err := Open("", WithDialer(func(context.Context) (*Conn, error) { return NewConn(wire) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = cli.WithConn(ctx, func(conn *Conn) error {
+		if err := conn.Send(context.Background(), "SET", "k", "v"); err != nil {
+			return err
+		}
+		cancel()
+		return conn.Flush(context.Background())
+	})
+	if err != context.Canceled || wire.buf.Len() != 0 || cli.Stats().Open != 0 {
+		t.Fatalf("err=%v, sent=%q, pool=%+v", err, wire.buf.String(), cli.Stats())
+	}
+}
+
+func TestCallbackPanicReleasesContexts(t *testing.T) {
+	ctx := t.Context()
+	cli := benchClient("+OK\r\n")
+	defer cli.Close()
+	borrow := func(fn func(*Conn) error) error { return cli.Watch(ctx, []string{"k"}, fn) }
+	for _, call := range []func(func(*Conn) error) error{
+		func(fn func(*Conn) error) error { return cli.WithConn(ctx, fn) }, borrow,
+	} {
+		var conn *Conn
+		func() {
+			defer func() {
+				if recover() != "callback" {
+					t.Error("callback panic not propagated")
+				}
+			}()
+			_ = call(func(c *Conn) error {
+				conn = c
+				if _, err := c.Pipeline(ctx); err != nil {
+					return err
+				}
+				panic("callback")
+			})
+		}()
+		if conn == nil || conn.cctx != nil || conn.pipe.c != nil || cli.Stats().Open != 0 {
+			t.Fatal("callback panic retained its contexts or pool slot")
+		}
+	}
 }
 
 func TestClientConnAfterCallback(t *testing.T) {
@@ -1814,8 +2010,7 @@ func TestClientCallbackLeftovers(t *testing.T) {
 				}
 			}
 		}
-		// Whatever comes after its EXEC, and with the reply of EXEC read:
-		// which one that is, the Conn does not know.
+		// Leaving UNWATCH unread is fine once the callback has read EXEC.
 		for _, readExec := range []bool{false, true} {
 			cli := open(once("+OK\r\n+OK\r\n+QUEUED\r\n*-1\r\n+OK\r\n"))
 			err := call(cli, func(conn *Conn) error {
@@ -1839,8 +2034,12 @@ func TestClientCallbackLeftovers(t *testing.T) {
 				}
 				return nil
 			})
-			if err != errTxUnread {
-				t.Errorf("%s, EXEC read %v: got %v, want %v", name, readExec, err, errTxUnread)
+			var want error
+			if !readExec {
+				want = errTxUnread
+			}
+			if err != want || (cli.Stats().Idle == 1) != readExec {
+				t.Errorf("%s, EXEC read %v: got %v, want %v; pool %+v", name, readExec, err, want, cli.Stats())
 			}
 		}
 	}
@@ -2038,9 +2237,9 @@ func TestClientCallbackLeftovers(t *testing.T) {
 			t.Errorf("seen %v: got %v", seen, err)
 		}
 	}
-	// On a Conn that subscribed, a reply comes when it comes: none is waited for.
+	// A callback in push mode must read its own command replies.
 	cli = open(func() net.Conn { return &FakeConn{} })
-	if err := cli.WithConn(ctx, func(conn *Conn) error { return conn.Send(ctx, "SUBSCRIBE", "ch") }); err != nil {
+	if err := cli.WithConn(ctx, func(conn *Conn) error { return conn.Send(ctx, "SUBSCRIBE", "ch") }); !errors.Is(err, ErrPending) {
 		t.Fatalf("SUBSCRIBE: got %v", err)
 	}
 }

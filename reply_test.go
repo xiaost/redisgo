@@ -461,6 +461,34 @@ func TestReplyNumericConversionsAndOverflow(t *testing.T) {
 	}
 }
 
+func TestScanOmittedElements(t *testing.T) {
+	const reply = "*4\r\n:7\r\n$-1\r\n*2\r\n+OK\r\n-ERR first\r\n-ERR second\r\n"
+	for _, scan := range []struct {
+		name string
+		read func(*Reply, ...any) error
+	}{
+		{"Scan", (*Reply).Scan},
+		{"ScanElements", (*Reply).ScanElements},
+	} {
+		t.Run(scan.name, func(t *testing.T) {
+			ctx := t.Context()
+			conn := newTestConn(strings.Repeat(reply, 3)+"*2\r\n:9\r\n*1\r\n$-1\r\n", 1)
+			defer conn.Close()
+			var first int
+			for _, dest := range [][]any{nil, {&first}, {&first, nil, nil, nil}} {
+				err := conn.RecvReply(ctx, func(r *Reply) error { return scan.read(r, dest...) })
+				if err != RedisError("ERR first") || len(dest) > 0 && first != 7 {
+					t.Errorf("%d destinations: first = %d, err = %v", len(dest), first, err)
+				}
+			}
+			err := conn.RecvReply(ctx, func(r *Reply) error { return scan.read(r, &first) })
+			if err != nil || first != 9 {
+				t.Fatalf("omitted nil: first = %d, err = %v", first, err)
+			}
+		})
+	}
+}
+
 func TestReplyOptionalBytesPreservesCap(t *testing.T) {
 	ctx := context.Background()
 	c := newTestConn(tcmd(tstr("abc"), "$-1\r\n", tstr("defg")), 0)
@@ -603,6 +631,76 @@ func TestScanPairs(t *testing.T) {
 	}
 }
 
+func TestScanRejectsDestBeforeSend(t *testing.T) {
+	script := NewScript("return redis.call('INCR', KEYS[1])")
+	for _, caller := range []string{"Conn", "Client"} {
+		for _, tc := range []struct {
+			name  string
+			cmd   Command
+			reply string
+		}{
+			{"command", Cmd("INCR", "counter"), ":1\r\n"},
+			{"script", script.Cmd([]string{"counter"}), ":1\r\n"},
+			{"script by digest", script.CmdSHA([]string{"counter"}), ":1\r\n"},
+		} {
+			t.Run(caller+"/"+tc.name, func(t *testing.T) {
+				wire := &scriptedConn{chunkConn: chunkConn{data: []byte(tc.reply)}}
+				conn, err := NewConn(wire)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				scan := conn.Scan
+				if caller == "Client" {
+					client, err := Open("", WithDialer(func(context.Context) (*Conn, error) { return conn, nil }))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer client.Close()
+					scan = client.Scan
+				}
+				var value int64
+				for _, invalid := range []struct {
+					dest []any
+					want string
+				}{
+					{[]any{new(time.Duration)}, "dest[0] (*time.Duration): no unit"},
+					{[]any{&value, nil, (*string)(nil)}, "dest[2] (*string): nil pointer"},
+					{[]any{1}, "dest[0] (int): not a pointer"},
+				} {
+					err := scan(t.Context(), tc.cmd, invalid.dest...)
+					if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), invalid.want) ||
+						wire.written.Len() != 0 || wire.off != 0 || conn.Pending() != 0 {
+						t.Fatalf("want %s before sending: err=%v, sent=%q, read=%d, pending=%d", invalid.want, err, wire.written.String(), wire.off, conn.Pending())
+					}
+				}
+				if err := scan(t.Context(), tc.cmd, &value); err != nil || value != 1 {
+					t.Fatalf("valid Scan after rejection: %d, %v", value, err)
+				}
+			})
+		}
+	}
+}
+
+func TestScanInvalidDestOnUnavailableConn(t *testing.T) {
+	ctx := context.Background()
+	conn := newTestConn("", 0)
+	defer conn.Close()
+	if err := conn.Send(ctx, "PING"); err != nil {
+		t.Fatal(err)
+	}
+	cmd := Cmd("INCR", "counter")
+	if err := conn.Scan(ctx, cmd, new(time.Duration)); err != ErrPending || conn.Pending() != 1 {
+		t.Fatalf("busy connection: err=%v, pending=%d", err, conn.Pending())
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Scan(ctx, cmd, new(time.Duration)); !errors.Is(err, ErrClosed) {
+		t.Fatalf("closed connection: %v", err)
+	}
+}
+
 func TestScanNilChecksDestinations(t *testing.T) {
 	// A destination of a type that Scan does not take is an error whatever
 	// the reply, also one that is nil and fills no destination: or a call
@@ -651,7 +749,8 @@ func TestScanNilChecksDestinations(t *testing.T) {
 		{[]any{&s}, "redisgo: nil"},
 		{[]any{&s, nil, &list, &opt}, "redisgo: nil"},
 	} {
-		if err := c.Scan(ctx, Cmd("GET", "missing"), tc.dest...); err == nil || err.Error() != tc.want {
+		err := c.WithReply(ctx, Cmd("GET", "missing"), func(r *Reply) error { return r.Scan(tc.dest...) })
+		if err == nil || err.Error() != tc.want {
 			t.Errorf("Scan(%T): got %v, want %q", tc.dest, err, tc.want)
 		}
 		if err := c.WithReply(ctx, Cmd("EXEC"), func(r *Reply) error { return r.ScanElements(tc.dest...) }); err == nil || err.Error() != tc.want {
@@ -684,6 +783,27 @@ func TestScanNilChecksDestinations(t *testing.T) {
 		r := Reply{t: ReplyArray, array: []Reply{{t: ReplyInteger, i: 1}, {t: ReplyInteger, i: 1}}}
 		if err := r.ScanElements(nil, typedNil); err == nil || err.Error() != want {
 			t.Errorf("ScanElements into a nil %T: got %v, want %q", dst, err, want)
+		}
+	}
+}
+
+func TestScanInvalidDestinationOnShortReply(t *testing.T) {
+	var values []int32
+	var first int
+	for _, tc := range []struct {
+		wire string
+		dest []any
+		want string
+	}{
+		{"*0\r\n", []any{&values}, "dest[0] (*[]int32)"},
+		{"*1\r\n:1\r\n", []any{&values}, "dest[0] (*[]int32)"},
+		{":1\r\n", []any{&first, (*int)(nil)}, "dest[1] (*int): nil pointer"},
+	} {
+		conn := newTestConn(tc.wire, 0)
+		err := conn.RecvReply(t.Context(), func(reply *Reply) error { return reply.Scan(tc.dest...) })
+		conn.Close()
+		if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("Scan on %q: got %v, want ErrInvalidArgType naming %s", tc.wire, err, tc.want)
 		}
 	}
 }
@@ -727,7 +847,7 @@ func TestScanErrorDetail(t *testing.T) {
 		{[]any{&list}, ErrTypeMismatch, "dest[0] (*[]string): got an array"},
 		{[]any{nil, nil, &optional}, ErrTypeMismatch, "dest[2] (*redisgo.Optional[int]): got an array"},
 	} {
-		err := c.Scan(ctx, Cmd("HMGET", "user", "name", "age", "tags"), tc.dest...)
+		err := c.WithReply(ctx, Cmd("HMGET", "user", "name", "age", "tags"), func(r *Reply) error { return r.Scan(tc.dest...) })
 		if !errors.Is(err, tc.base) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("got %v, want %v with %q", err, tc.base, tc.want)
 		}

@@ -46,8 +46,9 @@ var (
 	ErrClientReply = errors.New("redisgo: CLIENT REPLY OFF and SKIP are not supported")
 	// ErrSessionCommand is returned when a Client method that runs a single
 	// command is given one that changes the state of its connection, such as
-	// SELECT, AUTH, MULTI, or WATCH. It would do nothing, since the next call
-	// may run on another connection. The error names what to use instead: an
+	// SELECT, AUTH, MULTI, or WATCH, or one that must follow writes on that
+	// connection (WAIT and WAITAOF). Separate calls may run on different
+	// connections. The error names what to use instead: an
 	// option such as WithDB, which is for every connection, Client.Tx,
 	// Client.Watch, or Client.WithConn, whose callback has one to itself.
 	ErrSessionCommand = errors.New("redisgo: command changes one pooled connection only")
@@ -95,11 +96,10 @@ func (e *sendError) Is(target error) bool {
 	return target != context.Canceled && target != context.DeadlineExceeded && errors.Is(e.err, target)
 }
 
-// closedError is ErrClosed for a call on a Conn that the fatal error cause
-// closed, with the error that the failing call returned as the reason. It
-// does not wrap either: errors.Is finds ErrClosed alone, so the timeout of
-// one call is not taken for that of the next.
-type closedError struct{ cause, reason error }
+// closedError is ErrClosed for a call on a Conn closed by an earlier error.
+// It names but does not wrap that error: errors.Is finds ErrClosed alone,
+// so the timeout of one call is not taken for that of the next.
+type closedError struct{ reason error }
 
 func (e *closedError) Error() string {
 	return ErrClosed.Error() + " by an earlier error: " + e.reason.Error()
@@ -119,18 +119,20 @@ func typeMismatch(detail string) error {
 }
 
 var (
-	errNilFunc    = invalidArg("nil callback")
-	errNilScript  = invalidArg("nil Script")
-	errNoCommand  = invalidArg("Command without a name or Script")
-	errNoKeys     = invalidArg("no keys to watch")
-	errSkipCount  = invalidArg("negative Skip count")
-	errSubcommand = invalidArg("the subcommand of CLIENT and SCRIPT must be a string")
-	errRESP3      = invalidArg("HELLO takes 2 here: this package reads RESP2 only")
-	errHelloMap   = invalidArg("HELLO takes its protocol first, and a map has no order: pass its keys and values in a []any")
-	errNilDest    = invalidArg("nil pointer")
-	errNoChannels = invalidArg("no channels to subscribe to")
-	errScanCount  = invalidArg("negative SCAN COUNT")
-	errScanType   = invalidArg("WithType is only supported by ScanKeys")
+	errNilFunc     = invalidArg("nil callback")
+	errNilScript   = invalidArg("nil Script")
+	errNoCommand   = invalidArg("Command without a name or Script")
+	errNoKeys      = invalidArg("no keys to watch")
+	errSkipCount   = invalidArg("negative Skip count")
+	errSubcommand  = invalidArg("the subcommand of CLIENT, SCRIPT or HIMPORT must be a string without NUL bytes")
+	errRESP3       = invalidArg("HELLO takes 2 here: this package reads RESP2 only")
+	errHelloMap    = invalidArg("HELLO takes its protocol first, and a map has no order: pass its keys and values in a []any")
+	errReplication = invalidArg("SYNC, PSYNC and REPLCONF require the replication protocol: use a dedicated replication client")
+	errNilDest     = invalidArg("nil pointer")
+	errNoChannels  = invalidArg("no channels to subscribe to")
+	errScanCount   = invalidArg("negative SCAN COUNT")
+	errScanType    = invalidArg("WithType is only supported by ScanKeys")
+	errPushUnread  = &detailError{base: ErrPending, detail: "in Pub/Sub or MONITOR mode, read command replies with RecvReply before returning from the callback"}
 
 	errOddPairs = typeMismatch("odd number of elements in a reply of pairs")
 	errPair     = typeMismatch("not an array of a member and a score")
@@ -162,6 +164,8 @@ func sessionError(cmd string, args []any) error {
 		use = "WithPassword, WithUsername, WithClientName, or WithConn"
 	case is(cmd, "CLIENT") && is(sub, "SETNAME"):
 		use = "WithClientName or WithConn"
+	case is(cmd, "HIMPORT"):
+		use = "WithConn or Pipeline for commands using the same fieldset"
 	case is(cmd, "MULTI"):
 		use = "Tx"
 	case is(cmd, "WATCH"):
@@ -169,6 +173,14 @@ func sessionError(cmd string, args []any) error {
 	}
 	return &detailError{base: ErrSessionCommand, detail: strings.ToUpper(cmd) + ": use " + use}
 }
+
+type writeWaitError struct{}
+
+func (writeWaitError) Error() string {
+	return "redisgo: WAIT and WAITAOF only cover writes on the same connection: use WithConn or Pipeline for both"
+}
+
+func (writeWaitError) Unwrap() error { return ErrSessionCommand }
 
 // typeName returns the name of the type of v without letting v escape.
 func typeName(v any) string {

@@ -6,7 +6,7 @@ import (
 )
 
 // Command describes a Redis command or Lua script invocation for Run, Scan,
-// and WithReply. Construct one with Cmd or (*Script).Cmd.
+// and WithReply. Construct one with Cmd, Script.Cmd or Script.CmdSHA.
 type Command struct {
 	name   string
 	args   []any
@@ -19,9 +19,9 @@ func Cmd(name string, args ...any) Command {
 	return Command{name: name, args: args}
 }
 
-// Script represents a Lua script cached on Redis by its SHA1 digest.
-// When executed through Client or Conn (via Run, Scan, or WithReply), it sends
-// EVALSHA and transparently falls back to EVAL if Redis responds with NOSCRIPT.
+// Script holds Lua source and its SHA1 digest. Cmd and CmdSHA each send
+// exactly one command. A script can return NOSCRIPT after writing data,
+// so neither method retries on that reply.
 type Script struct {
 	src  string
 	hash string
@@ -52,19 +52,23 @@ func (s *Script) Src() string {
 	return s.src
 }
 
-// Cmd constructs a Command executing s with keys and args. The number of keys
-// sent to EVALSHA/EVAL is len(keys).
+// Cmd executes s by source with EVAL; the Redis script cache may be empty.
+// To avoid sending a large source each time, use LoadScript and CmdSHA.
 func (s *Script) Cmd(keys []string, args ...any) Command {
-	return Command{script: s, keys: keys, args: args}
+	if s == nil {
+		return Command{}
+	}
+	return Command{name: "EVAL", script: s, keys: keys, args: args}
 }
 
-func isNoScriptReply(r *Reply) bool {
-	if r.t != ReplyError {
-		return false
+// CmdSHA executes s by digest with EVALSHA. LoadScript must have loaded s
+// on the server, or Redis returns NOSCRIPT. Use Cmd if cache availability
+// is not known. Do not retry a write solely on the basis of its error text.
+func (s *Script) CmdSHA(keys []string, args ...any) Command {
+	if s == nil {
+		return Command{}
 	}
-	const prefix = "NOSCRIPT"
-	s := ss(r.b)
-	return s == prefix || (len(s) > len(prefix) && s[:len(prefix)] == prefix && s[len(prefix)] == ' ')
+	return Command{name: "EVALSHA", script: s, keys: keys, args: args}
 }
 
 func isExecAbortReply(r *Reply) bool {
@@ -74,16 +78,4 @@ func isExecAbortReply(r *Reply) bool {
 	const prefix = "EXECABORT"
 	s := ss(r.b)
 	return s == prefix || (len(s) > len(prefix) && s[:len(prefix)] == prefix && s[len(prefix)] == ' ')
-}
-
-func (s *Script) do(c *Conn, keys []string, args []any) (*Reply, error) {
-	r, err := c.do("EVALSHA", []any{s.hash, len(keys), keys, flatArgs(args)})
-	if err != nil {
-		return nil, err
-	}
-	if isNoScriptReply(r) {
-		c.done()
-		return c.do("EVAL", []any{s.src, len(keys), keys, flatArgs(args)})
-	}
-	return r, nil
 }

@@ -10,23 +10,65 @@ const maxAutoDrain = 64
 // Pipeline batches commands on a Conn and reads their replies with sticky
 // send/flush error handling and read-buffer reuse. Recv methods flush first,
 // return replies in send order, and return ErrNoPending when none is left.
+// An empty Pipeline does not reserve the Conn. While either has unread
+// replies, use that same API to send, flush and receive; the other returns
+// ErrPending (recorded by Pipeline.Send).
 //
-// A Pipeline is not safe for concurrent use and must not outlive the Conn or
-// Client.Pipeline callback it was obtained from.
+// Copies share the same commands, replies, and error. A Pipeline and its
+// copies are not safe for concurrent use and must not outlive the Conn or
+// Client.Pipeline callback they were obtained from.
 type Pipeline struct {
-	c            *Conn
-	ctx          context.Context // non-nil only for standalone Conn.Pipeline(ctx)
-	err          error
-	n            int
-	writesBefore uint64
+	c        *Conn
+	ctx      context.Context
+	err      error
+	n        int
+	borrowed bool
+}
+
+// startPipeline leaves ctx nil when neither caller can cancel. A borrowed
+// context already bounds the connection's I/O; only its Err needs checking.
+func (c *Conn) startPipeline(ctx context.Context) *Pipeline {
+	borrowed := ctx == nil || ctx.Done() == nil
+	if borrowed {
+		ctx = c.cctx
+		if ctx != nil && ctx.Done() == nil {
+			ctx = nil
+		}
+	}
+	c.pipe, c.quiet = Pipeline{c: c, ctx: ctx, borrowed: borrowed}, false
+	return &c.pipe
+}
+
+func (p *Pipeline) shared() *Pipeline {
+	if p != nil && p.c != nil && p.c.pipe.c != nil {
+		return &p.c.pipe
+	}
+	return nil
+}
+
+func (p *Pipeline) rawPending() bool {
+	return p.n == 0 && p.c.pd != 0 && p.c.err == nil
+}
+
+func (p *Pipeline) enterCtx() (ctxScope, error) {
+	if p.ctx == nil {
+		return ctxScope{}, nil
+	}
+	if p.borrowed {
+		return ctxScope{}, p.ctx.Err()
+	}
+	if ctx := p.c.cctx; ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return ctxScope{}, err
+		}
+	}
+	return p.c.enterCtxSlow(p.ctx)
 }
 
 // keep makes err the error of p for a Send, which returns none: no caller
 // has seen it yet, see Conn.settle.
 func (p *Pipeline) keep(err error) {
-	if p.err = err; p.c != nil {
-		p.c.quiet = true
-	}
+	p.err, p.c.quiet = err, true
 }
 
 // kept returns the error of p to the caller, who has seen it then.
@@ -38,14 +80,11 @@ func (p *Pipeline) kept() error {
 // Send buffers a command on the underlying connection. If an earlier Send or
 // Flush on this Pipeline failed, Send is a no-op and preserves that error.
 func (p *Pipeline) Send(cmd string, args ...any) {
+	p = p.shared()
 	if p == nil || p.err != nil {
 		return
 	}
-	if p.c == nil {
-		p.keep(ErrClosed)
-		return
-	}
-	if p.c.inTx() {
+	if p.c.inTx() || p.rawPending() {
 		p.keep(ErrPending)
 		return
 	}
@@ -57,7 +96,7 @@ func (p *Pipeline) Send(cmd string, args ...any) {
 		p.n++
 		return
 	}
-	scope, err := p.c.enterCtx(p.ctx)
+	scope, err := p.enterCtx()
 	if err != nil {
 		p.keep(err)
 		return
@@ -71,9 +110,10 @@ func (p *Pipeline) Send(cmd string, args ...any) {
 }
 
 // SendEvalSHA buffers an EVALSHA command for sc with keys and args.
-// Unlike Run/Scan/WithReply, pipelined EVALSHA does not fall back to EVAL on
-// NOSCRIPT because subsequent commands are already in flight.
+// LoadScript prepares the cache for it; use SendEval to send the source
+// without relying on the cache.
 func (p *Pipeline) SendEvalSHA(sc *Script, keys []string, args ...any) {
+	p = p.shared()
 	if p == nil || p.err != nil {
 		return
 	}
@@ -86,6 +126,7 @@ func (p *Pipeline) SendEvalSHA(sc *Script, keys []string, args ...any) {
 
 // SendEval buffers an EVAL command for sc with keys and args.
 func (p *Pipeline) SendEval(sc *Script, keys []string, args ...any) {
+	p = p.shared()
 	if p == nil || p.err != nil {
 		return
 	}
@@ -100,7 +141,8 @@ func (p *Pipeline) SendEval(sc *Script, keys []string, args ...any) {
 // underlying connection's fatal error, or ErrClosed if the Pipeline has no
 // underlying connection.
 func (p *Pipeline) Err() error {
-	if p == nil || p.c == nil {
+	p = p.shared()
+	if p == nil {
 		return ErrClosed
 	}
 	if p.err != nil {
@@ -110,8 +152,10 @@ func (p *Pipeline) Err() error {
 }
 
 // Len returns the number of commands sent through this Pipeline whose replies
-// have not yet been received.
+// have not yet been received in full. A read that fails partway through a
+// reply leaves that command counted, even though the Conn is now closed.
 func (p *Pipeline) Len() int {
+	p = p.shared()
 	if p == nil {
 		return 0
 	}
@@ -120,17 +164,18 @@ func (p *Pipeline) Len() int {
 
 // Flush writes buffered commands to the underlying connection.
 func (p *Pipeline) Flush() error {
-	if p == nil || p.c == nil {
+	p = p.shared()
+	if p == nil {
 		return ErrClosed
 	}
 	if p.err != nil {
 		return p.kept()
 	}
-	if p.c.inTx() {
+	if p.c.inTx() || p.rawPending() {
 		p.err = ErrPending
 		return p.kept()
 	}
-	scope, err := p.c.enterCtx(p.ctx)
+	scope, err := p.enterCtx()
 	if err != nil {
 		p.err = err
 		return err
@@ -144,28 +189,20 @@ func (p *Pipeline) Flush() error {
 }
 
 func (p *Pipeline) beginRecv() (ctxScope, error) {
-	if p == nil || p.c == nil {
+	p = p.shared()
+	if p == nil {
 		return ctxScope{}, ErrClosed
 	}
 	if p.err != nil {
 		return ctxScope{}, p.kept()
 	}
-	if p.c.hold != 0 {
+	if p.c.hold != 0 || p.rawPending() {
 		return ctxScope{}, ErrPending
 	}
 	if p.n <= 0 {
 		return ctxScope{}, ErrNoPending
 	}
-	if p.ctx == nil {
-		p.n--
-		return ctxScope{}, nil
-	}
-	scope, err := p.c.enterCtx(p.ctx)
-	if err != nil {
-		return ctxScope{}, err
-	}
-	p.n--
-	return scope, nil
+	return p.enterCtx()
 }
 
 func (p *Pipeline) recvScratch() (*Reply, ctxScope, error) {
@@ -177,14 +214,17 @@ func (p *Pipeline) recvScratch() (*Reply, ctxScope, error) {
 	if err != nil {
 		return nil, ctxScope{}, p.c.exitCtx(scope, err)
 	}
+	p.c.pipe.n--
 	return r, scope, nil
 }
 
 // Skip receives and discards the next n replies, returning the first
-// RedisError among them (after consuming all n replies) or any fatal error.
-// An error in the array that EXEC replies is one of them.
+// RedisError or watched EXEC conflict (ErrTxAborted) among them after
+// consuming all n replies, or any fatal error. This includes errors in an
+// EXEC reply array.
 func (p *Pipeline) Skip(n int) error {
-	if p == nil || p.c == nil {
+	p = p.shared()
+	if p == nil {
 		return ErrClosed
 	}
 	if p.err != nil {
@@ -196,27 +236,55 @@ func (p *Pipeline) Skip(n int) error {
 	if n == 0 {
 		return p.c.dead()
 	}
-	if p.c.hold != 0 {
+	if p.c.hold != 0 || p.rawPending() {
 		return ErrPending
 	}
 	if n > p.n {
 		return ErrNoPending
 	}
-	scope, err := p.c.enterCtx(p.ctx)
-	if err != nil {
-		return err
+	return p.discard(n)
+}
+
+func (p *Pipeline) discard(n int) error {
+	var scope ctxScope
+	if p.ctx != nil {
+		var err error
+		scope, err = p.enterCtx()
+		if err != nil {
+			if p.err != nil {
+				return p.kept()
+			}
+			return err
+		}
 	}
 	var firstErr error
-	for range n {
-		p.n--
+	for ; n > 0; n-- {
+		exec := p.c.controlIn == 1 && p.c.controls[0].op == txExec
 		r, err := p.c.recvScratch()
 		if err != nil {
 			return p.c.exitCtx(scope, err)
 		}
+		p.n--
 		if firstErr == nil {
-			firstErr = r.errIn()
+			if exec && r.t == ReplyNil {
+				firstErr = ErrTxAborted
+			} else {
+				firstErr = r.errIn()
+			}
 		}
 		p.c.done()
+		if n > 1 && p.ctx != nil {
+			if err = p.ctx.Err(); err == nil && !p.borrowed && p.c.cctx != nil {
+				err = p.c.cctx.Err()
+			}
+			if err != nil {
+				firstErr = err
+				break
+			}
+		}
+	}
+	if p.err != nil {
+		firstErr = p.kept()
 	}
 	return p.c.exitCtx(scope, firstErr)
 }
@@ -265,7 +333,14 @@ func (p *Pipeline) RecvString() (string, error) {
 		return "", err
 	}
 	v, err := p.c.recvString()
-	return v, p.c.exitCtx(scope, err)
+	return v, p.endScalarRecv(scope, err)
+}
+
+func (p *Pipeline) endScalarRecv(scope ctxScope, err error) error {
+	if p.c.err == nil {
+		p.c.pipe.n--
+	}
+	return p.c.exitCtx(scope, err)
 }
 
 // RecvBytes receives the next reply as a []byte the caller owns (1 alloc).
@@ -277,7 +352,7 @@ func (p *Pipeline) RecvBytes() ([]byte, error) {
 		return nil, err
 	}
 	v, err := p.c.recvBytes(nil, false)
-	return v, p.c.exitCtx(scope, err)
+	return v, p.endScalarRecv(scope, err)
 }
 
 // RecvAppendBytes receives the next reply and appends its bytes to dst. It
@@ -289,7 +364,7 @@ func (p *Pipeline) RecvAppendBytes(dst []byte) ([]byte, error) {
 		return dst, err
 	}
 	v, err := p.c.recvBytes(dst, true)
-	return v, p.c.exitCtx(scope, err)
+	return v, p.endScalarRecv(scope, err)
 }
 
 // RecvInt receives the next reply and returns Reply.Int().
@@ -390,11 +465,13 @@ func (p *Pipeline) RecvScan(dest ...any) error {
 // Drain flushes and receives all unread replies sent through this Pipeline.
 // If any Send or Flush failed, Drain still consumes replies for the commands
 // already sent so the connection stays in sync, then returns the Send/Flush
-// error; otherwise it returns the first RedisError among the drained replies,
-// also one in the array that EXEC replies, or any fatal connection error
-// encountered.
+// error; otherwise it returns the first RedisError (including one in an
+// EXEC array) or watched EXEC conflict (ErrTxAborted), or any fatal error
+// encountered. After cancellation, Drain does not flush buffered commands
+// or start reading another reply.
 func (p *Pipeline) Drain() error {
-	if p == nil || p.c == nil {
+	p = p.shared()
+	if p == nil {
 		return ErrClosed
 	}
 	if err := p.c.dead(); err != nil {
@@ -403,30 +480,8 @@ func (p *Pipeline) Drain() error {
 		}
 		return err
 	}
-	if p.c.hold != 0 {
+	if p.c.hold != 0 || p.rawPending() {
 		return ErrPending
 	}
-	scope, err := p.c.enterCtx(p.ctx)
-	if err != nil {
-		if p.err != nil {
-			return p.kept()
-		}
-		return err
-	}
-	var pending error
-	for p.n > 0 {
-		p.n--
-		r, err := p.c.recvScratch()
-		if err != nil {
-			return p.c.exitCtx(scope, err)
-		}
-		if pending == nil {
-			pending = r.errIn()
-		}
-		p.c.done()
-	}
-	if p.err != nil {
-		return p.c.exitCtx(scope, p.kept())
-	}
-	return p.c.exitCtx(scope, pending)
+	return p.discard(p.n)
 }

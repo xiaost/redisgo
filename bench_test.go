@@ -270,7 +270,7 @@ func BenchmarkScriptDoInt64(b *testing.B) {
 	ctx := context.Background()
 	for b.Loop() {
 		var n int64
-		if err := cli.Scan(ctx, sc.Cmd(keys), &n); err != nil {
+		if err := cli.Scan(ctx, sc.CmdSHA(keys), &n); err != nil {
 			b.Fatal(err)
 		}
 	}

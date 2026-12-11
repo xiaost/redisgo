@@ -36,7 +36,7 @@ type Subscription struct {
 	mu      sync.Mutex
 	stop    func() bool // stops the AfterFunc
 	gen     uint64      // counts the contexts watched: the AfterFunc of an earlier one does nothing
-	waiting bool        // Receive waits for a message, which the AfterFunc may interrupt
+	waiting bool        // a Receive is active; the AfterFunc may interrupt its I/O
 	closed  atomic.Bool
 }
 
@@ -57,31 +57,24 @@ func (c *Client) subscribe(ctx context.Context, cmd string, names []string) (*Su
 	if len(names) == 0 {
 		return nil, errNoChannels
 	}
-	conn, err := c.Dial(ctx)
+	if c == nil || c.ctx == nil || c.closed.Load() {
+		return nil, ErrClosed
+	}
+	ctx, cancel := c.creationContext(ctx)
+	defer cancel()
+	conn, err := c.dialOutside(ctx, nil)
 	if err != nil {
 		if c.closed.Load() {
 			return nil, ErrClosed
 		}
 		return nil, err
 	}
-	scope, err := conn.enterCtx(ctx)
-	if err == nil {
-		args := [1]any{names}
-		err = conn.send(cmd, args[:], sendAny)
-		// Redis confirms each name, and nothing precedes that on a new conn.
-		// The confirmations are awaited like the reply to a blocking command,
-		// for the end of ctx or of the Client to interrupt the wait.
-		conn.owner = c.ctx
-		defer context.AfterFunc(c.ctx, conn.interrupt)()
-		conn.br.block, conn.blockIn = 1, len(names)
-		for i := 0; err == nil && i < len(names); i++ {
-			var r *Reply
-			if r, err = conn.recvScratch(); err == nil {
-				_, err = r.Array()
-				conn.done()
-			}
-		}
-		err = conn.exitCtx(scope, err)
+	s := &Subscription{cli: c, c: conn, nc: conn.conn, names: make(map[string]string, len(names))}
+	stop := context.AfterFunc(ctx, func() { s.nc.Close() })
+	err = s.confirm(ctx, cmd, names)
+	stop()
+	if cerr := ctx.Err(); cerr != nil {
+		err = cerr
 	}
 	if err != nil {
 		conn.Close()
@@ -90,40 +83,86 @@ func (c *Client) subscribe(ctx context.Context, cmd string, names []string) (*Su
 		}
 		return nil, err
 	}
-	s := &Subscription{cli: c, c: conn, nc: conn.conn, names: make(map[string]string, len(names))}
-	for _, name := range names {
-		s.names[name] = name
-	}
 	c.subs.Lock()
+	if c.closed.Load() {
+		c.subs.Unlock()
+		conn.Close()
+		return nil, ErrClosed
+	}
 	if c.subs.m == nil {
 		c.subs.m = make(map[*Subscription]struct{})
 	}
 	c.subs.m[s] = struct{}{}
 	c.subs.Unlock()
-	if c.closed.Load() { // Client.Close may have missed s
-		s.Close()
-		return nil, ErrClosed
-	}
 	return s, nil
 }
 
-// Receive waits for the next message, however long it takes. If ctx ends
-// first, it returns the error of ctx and the Subscription stays usable. Any
-// other error ends it, such as ErrClosed after Close or that of a broken
-// connection. Subscribe again to resume.
+func (s *Subscription) confirm(ctx context.Context, cmd string, names []string) error {
+	scope, err := s.c.enterCtx(ctx)
+	if err != nil {
+		return err
+	}
+	kind := "subscribe"
+	if cmd == "PSUBSCRIBE" {
+		kind = "psubscribe"
+	}
+	err = s.c.send(cmd, []any{names}, sendAny)
+	for _, name := range names {
+		if err != nil {
+			break
+		}
+		var reply *Reply
+		if reply, err = s.c.recvScratch(); err == nil {
+			s.names[name] = name
+			err = confirmSubscription(reply, kind, name, len(s.names))
+			s.c.done()
+		}
+	}
+	return s.c.exitCtx(scope, err)
+}
+
+func confirmSubscription(r *Reply, kind, name string, distinct int) error {
+	parts, err := r.Array()
+	if err != nil {
+		return err
+	}
+	count, ok := pushAckCount(r)
+	if !ok || count != int64(distinct) || parts[0].t != ReplyBulkString || ss(parts[0].b) != kind ||
+		parts[1].t != ReplyBulkString || ss(parts[1].b) != name {
+		return ErrProtocol
+	}
+	return nil
+}
+
+// Receive waits for the next message. ctx bounds the entire read; the read
+// timeout applies only after the frame starts. If ctx ends while waiting for
+// the first byte, Receive returns ctx.Err() and the Subscription stays usable
+// unless the underlying connection does not support read deadlines.
+// If cancellation interrupts an incomplete frame, Receive closes the connection
+// and returns ctx.Err(); subsequent calls return an error matching ErrClosed.
+// A complete message may still be returned if it races with cancellation.
+// Other errors, including ErrClosed after Close, end the Subscription.
+// Subscribe again to resume. Client tracking invalidations are not published
+// messages; use Conn.RecvReply to read them.
 func (s *Subscription) Receive(ctx context.Context) (Message, error) {
-	if s == nil || s.c == nil {
+	if s == nil || s.c == nil || s.closed.Load() {
 		return Message{}, ErrClosed
+	}
+	if err := s.c.dead(); err != nil {
+		return Message{}, err
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	scope, err := s.c.enterCtx(ctx)
+	if err != nil {
+		return Message{}, err
+	}
+	s.beginReceive(ctx)
+	defer s.endReceive(scope)
 	for {
 		if s.closed.Load() {
 			return Message{}, ErrClosed
-		}
-		if err := s.c.dead(); err != nil {
-			return Message{}, err
 		}
 		if err := ctx.Err(); err != nil {
 			return Message{}, err
@@ -133,9 +172,11 @@ func (s *Subscription) Receive(ctx context.Context) (Message, error) {
 				return Message{}, s.failed(err)
 			}
 		}
-		// What began to arrive is read under the read timeout.
 		r, err := s.c.recvScratch()
 		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				err = s.c.closedBy(cerr)
+			}
 			return Message{}, s.failed(err)
 		}
 		m, ok, err := s.message(r)
@@ -159,50 +200,51 @@ func (s *Subscription) failed(err error) error {
 
 // wait blocks until the start of a reply is buffered. Only ctx bounds it:
 // its end interrupts the read through the read deadline, which leaves the
-// connection good, as no part of a reply has been read.
+// connection good, as no frame bytes have been consumed by the parser.
 func (s *Subscription) wait(ctx context.Context) error {
-	if done := ctx.Done(); done != s.done {
-		s.watch(ctx, done)
-	}
 	br := &s.c.br
-	s.setWaiting(true)
-	// Lifting the deadline may undo an interrupt that came first, so ctx is
+	// Setting the deadline may undo an interrupt that came first, so ctx is
 	// checked after it. An interrupt that comes later ends the read.
-	_ = s.nc.SetReadDeadline(time.Time{})
-	var err error
-	if ctx.Err() == nil {
-		br.reclaim()
-		br.armed = true // the deadline is set as it must be
-		err = br.fillmore()
+	limitSet := false
+	if err := s.nc.SetReadDeadline(br.limit); err == nil {
+		br.dlset = br.hasLimit
+		limitSet = br.hasLimit
 	}
-	s.setWaiting(false)
-	br.armed, br.dlset = false, true // an interrupt may have set a deadline
-	if err != nil {
-		cerr := ctx.Err()
-		if cerr == nil || !errors.Is(err, os.ErrDeadlineExceeded) {
-			err = s.c.seterr(err) // not the interrupt: the connection broke
-		}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	br.reclaim()
+	br.armed = true
+	err := br.fillmore()
+	br.armed = false
+	if err == nil {
+		return nil
+	}
+	cerr := ctx.Err()
+	if errors.Is(err, os.ErrDeadlineExceeded) {
 		if cerr != nil {
 			return cerr
 		}
-		return err
+		if limitSet {
+			return context.DeadlineExceeded
+		}
 	}
-	if br.buffered() == 0 {
-		return ctx.Err()
+	err = s.c.seterr(err)
+	if cerr != nil {
+		return s.c.closedBy(cerr)
 	}
-	return nil
+	return err
 }
 
-func (s *Subscription) setWaiting(waiting bool) {
-	s.mu.Lock()
-	s.waiting = waiting
-	s.mu.Unlock()
-}
-
-// watch makes the end of ctx, whose Done is done, interrupt a wait.
-func (s *Subscription) watch(ctx context.Context, done <-chan struct{}) {
+func (s *Subscription) beginReceive(ctx context.Context) {
+	done := ctx.Done()
+	s.c.br.watchLimit = done != nil
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.waiting = true
+	if done == s.done {
+		return
+	}
 	if s.stop != nil {
 		s.stop()
 		s.stop = nil
@@ -215,10 +257,24 @@ func (s *Subscription) watch(ctx context.Context, done <-chan struct{}) {
 	}
 }
 
-// interrupt ends the wait of the Receive whose context ended.
+func (s *Subscription) endReceive(scope ctxScope) {
+	s.mu.Lock()
+	s.c.br.watchLimit = false
+	s.waiting = false
+	if s.c.br.canceled.Load() {
+		s.c.br.dlset = true
+		s.c.br.canceled.Store(false)
+	}
+	s.mu.Unlock()
+	s.c.exitCtx(scope, nil)
+}
+
+// interrupt ends the read of the Receive whose context ended. The canceled
+// flag keeps reader.arm from undoing the interrupt on a fragmented frame.
 func (s *Subscription) interrupt(gen uint64) {
 	s.mu.Lock()
 	if s.waiting && gen == s.gen {
+		s.c.br.canceled.Store(true)
 		if err := s.nc.SetReadDeadline(time.Unix(1, 0)); err != nil {
 			s.nc.Close() // the only way left to end the read
 		}
@@ -240,6 +296,10 @@ func (s *Subscription) message(r *Reply) (m Message, ok bool, err error) {
 	case kind == "message" && len(aa) == 3:
 		if m.Channel, err = s.name(&aa[1]); err == nil {
 			m.Payload, err = aa[2].String()
+			if err != nil && (aa[2].t == ReplyArray || aa[2].t == ReplyNil) &&
+				aa[1].t == ReplyBulkString && m.Channel == "__redis__:invalidate" {
+				return Message{}, false, nil
+			}
 		}
 	case kind == "pmessage" && len(aa) == 4:
 		if m.Pattern, err = s.name(&aa[1]); err == nil {

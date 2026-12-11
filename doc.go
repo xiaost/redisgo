@@ -33,6 +33,13 @@
 // []int64, []uint32, []uint64, []float32, []float64, []any, and map[string]T
 // with T string, []byte, int, int64, float64, or any (holding scalars) are
 // flattened into separate arguments, a map as each key before its value.
+// A multi-entry map must start at a field or key in HSET, HMSET, MSET, or
+// MSETNX, or cover aligned pairs within the count in HSETEX or MSETEX.
+// For any other command or position, pass ordered arguments in a []any.
+// A single-entry map has a defined order; ZADD rejects all maps.
+// A float that represents a Redis integer is sent as that exact integer.
+// Floating-point negative zero is sent as "-0" so its sign survives SET
+// and GET; pass integer 0 to commands such as INCRBY that reject "-0".
 // Other types fail with [ErrInvalidArgType], named types included: convert
 // them. The error says which argument, and what to pass.
 //
@@ -49,14 +56,19 @@
 //
 // # Replies
 //
-// From a method that runs one command, no error means that Redis ran it and
-// did not reply nil. A nil reply, as to a GET of a missing key or a SET with
-// NX that did not set, is [ErrNil] but where there is a way to say it:
+// A nil reply, as to a GET of a missing key or a SET with NX that did not
+// set, is [ErrNil] except where the method reports nil another way:
 // [Client.OK], [Optional] in [Client.Scan], and [Reply.IsNil] in
-// [Client.WithReply]. A script that returns nothing replies nil too, which
-// is no error for [Client.Exec] and [Client.Run]. A getter that does not
+// [Client.WithReply]. A write can succeed with a nil reply: SET with GET
+// returns the old value, which may be missing. [Client.Exec] and [Client.Run]
+// accept nil replies from scripts and functions. A getter that does not
 // take the type of the reply fails with [ErrTypeMismatch] after the command
 // ran.
+//
+// [Client.Scan] and [Conn.Scan] reject unsupported destination types and
+// typed nil pointers before sending the command or invoking the script.
+// A shape mismatch or a value that does not parse is detected only after
+// Redis replies. [Pipeline.RecvScan] reads a command already queued.
 //
 // # Convenience and allocations
 //
@@ -96,7 +108,8 @@
 // to its timeout. Watching a context that can be canceled makes a blocking
 // command allocate.
 //
-// A call that a timeout or a context ended may have run in Redis all the
-// same: only its reply is lost. Its [Conn] is closed, and says [ErrClosed]
-// from then on; a Client goes on with another connection.
+// If a timeout or cancellation interrupts a command after it was sent,
+// Redis may still have run it. Losing the reply closes the [Conn]; later
+// calls on it return an error matching [ErrClosed]. A context that ends
+// while waiting for the pool has not sent a command.
 package redisgo

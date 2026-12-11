@@ -432,7 +432,7 @@ func TestTxExecScanDestinations(t *testing.T) {
 	// Whatever discards the reply of an EXEC sent by hand returns the error
 	// of a command that failed in it, at any depth, as Tx.Exec does.
 	const exec = "*2\r\n:1\r\n*2\r\n+OK\r\n-ERR nested\r\n"
-	c = newTestConn(strings.Repeat(exec, 4)+"+OK\r\n+QUEUED\r\n"+exec, 0)
+	c = newTestConn(strings.Repeat(exec, 4)+"+OK\r\n+QUEUED\r\n*1\r\n"+exec, 0)
 	if err := c.Exec(ctx, "EXEC"); err != RedisError("ERR nested") {
 		t.Fatalf("Exec: got %v", err)
 	}

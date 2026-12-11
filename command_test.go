@@ -92,6 +92,16 @@ func TestCommand(t *testing.T) {
 			tcmd(tstr("CMD"), tstr("2592000"), tstr("1000000"), tstr("1000000"), tstr("123456789.5"), tstr("-0.5"), tstr("0"))},
 		{"CMD", []any{1e20, 1e21, 1e-6, 1e-7, float32(1e21), float32(1e-7)},
 			tcmd(tstr("CMD"), tstr("100000000000000000000"), tstr("1e+21"), tstr("0.000001"), tstr("1e-07"), tstr("1e+21"), tstr("1e-07"))},
+		{"INCRBY", []any{"k", float64(1 << 60)}, tcmd(tstr("INCRBY"), tstr("k"), tstr("1152921504606846976"))},
+		{"INCRBY", []any{"k", float32(-1 << 60)}, tcmd(tstr("INCRBY"), tstr("k"), tstr("-1152921504606846976"))},
+		{"CMD", []any{math.Nextafter(0x1p63, 0), -0x1p63, 0x1p63, math.Nextafter(-0x1p63, math.Inf(-1)), float64(1 << 64)},
+			tcmd(tstr("CMD"), tstr("9223372036854774784"), tstr("-9223372036854775808"), tstr("9223372036854775808"), tstr("-9223372036854777856"), tstr("18446744073709551616"))},
+		{"CMD", []any{math.Nextafter32(0x1p63, 0), float32(0x1p63), math.Nextafter32(1e21, 0), math.Nextafter(1e21, 0)},
+			tcmd(tstr("CMD"), tstr("9223371487098961920"), tstr("9223372036854775808"), tstr("999999949672133165056"), tstr("999999999999999868928"))},
+		{"CMD", []any{[]float32{1 << 27}, []float64{1 << 60}, map[string]float64{"a": -1 << 60}, map[string]any{"b": float32(-1 << 27)}},
+			tcmd(tstr("CMD"), tstr("134217728"), tstr("1152921504606846976"), tstr("a"), tstr("-1152921504606846976"), tstr("b"), tstr("-134217728"))},
+		{"CMD", []any{math.Copysign(0, -1), float32(math.Copysign(0, -1)), math.NaN()},
+			tcmd(tstr("CMD"), tstr("-0"), tstr("-0"), tstr("NaN"))},
 		{"CMD", []any{-0.0000012345678901234567, math.Inf(1), math.Inf(-1), []float64{1e6}, map[string]float64{"f": 1e6}, map[string]any{"f": 1e6}},
 			tcmd(tstr("CMD"), tstr("-0.0000012345678901234567"), tstr("+Inf"), tstr("-Inf"), tstr("1000000"), tstr("f"), tstr("1000000"), tstr("f"), tstr("1000000"))},
 	}
@@ -215,8 +225,8 @@ func TestWriteCommandMatchesAppendCommand(t *testing.T) {
 			[]int64{math.MinInt64, math.MaxInt64},
 			[]uint32{0, 7},
 			[]uint64{0, math.MaxUint64},
-			[]float32{0.5, -0.5},
-			[]float64{1.5, -2.5},
+			[]float32{0.5, -0.5, 1 << 27},
+			[]float64{1.5, -2.5, 1 << 60, math.Nextafter(1e21, 0)},
 			[]any{"nested", []any{int32(7), []string{"deep"}}},
 		}},
 		{"maps_single", "HSET", []any{"k",
@@ -420,6 +430,29 @@ func BenchmarkCommand(b *testing.B) {
 		args := []any{a1, a2}
 		n, _, _, _ := argsInfo(args)
 		buf = appendCommand(buf[:0], cmd, n, args)
+	}
+}
+
+func BenchmarkAppendBulkFloat(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		value float64
+		bits  int
+	}{
+		{"Float32Integer", 1 << 27, 32},
+		{"Float32Fraction", float64(float32(0.1)), 32},
+		{"Float64Integer", 1 << 60, 64},
+		{"Float64Fraction", 0.1, 64},
+		{"Float64OutsideInt64", math.Nextafter(1e21, 0), 64},
+		{"Float64Exponent", 1e-7, 64},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var buf [maxFloatBulk]byte
+			for b.Loop() {
+				appendBulkFloat(buf[:0], tc.value, tc.bits)
+			}
+		})
 	}
 }
 
@@ -783,15 +816,94 @@ func TestInvalidArgErrorsNameTheArgument(t *testing.T) {
 	defer cli.Close()
 	pipe, _ := c.Pipeline(ctx)
 	for want, err := range map[string]error{
-		"nil callback":                     cli.WithConn(ctx, nil),
-		"nil Script":                       cli.LoadScript(ctx, nil),
-		"no keys to watch":                 cli.Watch(ctx, nil, func(*Conn) error { return nil }),
-		"Command without a name or Script": c.Run(ctx, Command{}),
-		"negative Skip count":              pipe.Skip(-1),
-		"subcommand of CLIENT and SCRIPT":  c.Exec(ctx, "CLIENT", 1),
+		"nil callback":                            cli.WithConn(ctx, nil),
+		"nil Script":                              cli.LoadScript(ctx, nil),
+		"no keys to watch":                        cli.Watch(ctx, nil, func(*Conn) error { return nil }),
+		"Command without a name or Script":        c.Run(ctx, Command{}),
+		"negative Skip count":                     pipe.Skip(-1),
+		"subcommand of CLIENT, SCRIPT or HIMPORT": c.Exec(ctx, "CLIENT", 1),
 	} {
 		if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), want) {
 			t.Errorf("got %v, want ErrInvalidArgType with %q", err, want)
+		}
+	}
+}
+
+func TestWaitNeedsSameConnectionAsWrites(t *testing.T) {
+	for _, tc := range []struct {
+		cmd  string
+		args []any
+	}{
+		{"wait", []any{1, 100}},
+		{"WAITAOF", []any{1, 0, Milliseconds(time.Second)}},
+	} {
+		wire := &captureWriteConn{FakeConn: FakeConn{reply: []byte(":1\r\n")}}
+		client, err := Open("", WithDialer(func(context.Context) (*Conn, error) {
+			return NewConn(wire)
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { client.Close() })
+		ctx := t.Context()
+		err = client.Exec(ctx, tc.cmd, tc.args...)
+		if !errors.Is(err, ErrSessionCommand) || !strings.Contains(err.Error(), "WithConn") || wire.buf.Len() != 0 {
+			t.Errorf("single-command %s: %v; sent %q", tc.cmd, err, wire.buf.Bytes())
+		}
+		if err := client.WithConn(ctx, func(conn *Conn) error {
+			if err := conn.Exec(ctx, "SET", "k", "v"); err != nil {
+				return err
+			}
+			return conn.Exec(ctx, tc.cmd, tc.args...)
+		}); err != nil {
+			t.Errorf("scoped %s: %v", tc.cmd, err)
+		}
+	}
+}
+
+func TestReplicationCommandsAreNotRESP2Requests(t *testing.T) {
+	conn := newTestConn("", 0)
+	for _, args := range [][]string{{"sync"}, {"PSYNC", "?", "-1"}, {"REPLCONF", "ACK", "0"}} {
+		err := conn.Send(t.Context(), args[0], args[1:])
+		if !errors.Is(err, ErrInvalidArgType) || conn.Pending() != 0 || conn.bw.Buffered() != 0 {
+			t.Fatalf("%v: got %v, pending %d, buffered %d", args, err, conn.Pending(), conn.bw.Buffered())
+		}
+	}
+}
+
+func TestHImportNeedsOneConnection(t *testing.T) {
+	ctx := t.Context()
+	wire := &captureWriteConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
+	client, err := Open("", WithDialer(func(context.Context) (*Conn, error) {
+		return NewConn(wire)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	for _, args := range [][]any{{"prepare", "fs", "f"}, {[]byte("SET"), "k", "fs", "v"}, {"DISCARD", "fs"}, {"DISCARDALL"}} {
+		if err := client.Exec(ctx, "himport", args...); !errors.Is(err, ErrSessionCommand) || !strings.Contains(err.Error(), "WithConn") || wire.buf.Len() != 0 {
+			t.Fatalf("single-command HIMPORT %v: %v, sent %q", args, err, wire.buf.Bytes())
+		}
+	}
+	err = client.WithConn(ctx, func(conn *Conn) error {
+		if err := conn.Exec(ctx, "HIMPORT", "PREPARE", "fs", "f"); err != nil {
+			return err
+		}
+		return conn.Exec(ctx, "HIMPORT", "SET", "k", "fs", "v")
+	})
+	if err != nil || wire.buf.Len() == 0 || client.Stats().Open != 0 {
+		t.Fatalf("scoped HIMPORT: %v, sent %q, pool %+v", err, wire.buf.Bytes(), client.Stats())
+	}
+}
+
+func TestSessionSubcommandRejectsNUL(t *testing.T) {
+	conn := newTestConn("", 0)
+	for _, cmd := range []string{"CLIENT", "SCRIPT", "HIMPORT"} {
+		err := conn.Send(t.Context(), cmd, []any{[]byte("HELP\x00suffix")})
+		if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), "NUL") ||
+			conn.Pending() != 0 || conn.bw.Buffered() != 0 || conn.state != 0 {
+			t.Errorf("%s: %v, pending %d, buffered %d, state %d", cmd, err, conn.Pending(), conn.bw.Buffered(), conn.state)
 		}
 	}
 }
@@ -810,8 +922,31 @@ func TestFloatArgBound(t *testing.T) {
 		if err != nil || got != f && !(math.IsNaN(got) && math.IsNaN(f)) {
 			t.Fatalf("%v: sent as %q, which reads back as %v, %v", f, b, got, err)
 		}
-		if abs := math.Abs(f); abs >= 1e-6 && abs < 1e21 && bytes.ContainsAny(b, "eE") {
-			t.Fatalf("%v: sent with an exponent as %q", f, b)
+		if f != 0 && f == math.Trunc(f) && f >= -0x1p63 && f < 0x1p63 {
+			if integer := strconv.FormatInt(int64(f), 10); string(b) != integer {
+				t.Fatalf("%v: sent as %q, want Redis integer %s", f, b, integer)
+			}
+		}
+		if f != 0 && !math.IsInf(f, 0) && !math.IsNaN(f) {
+			lower, upper := 1e-6, 1e21
+			if bits == 32 {
+				lower, upper = float64(float32(lower)), float64(float32(upper))
+			}
+			abs := math.Abs(f)
+			if bytes.ContainsAny(b, "eE") != (abs < lower || abs >= upper) {
+				t.Fatalf("float%d(%v): unexpected notation %q", bits, f, b)
+			}
+			if abs >= 0x1p63 && abs < upper {
+				if want := strconv.FormatFloat(f, 'f', 0, bits); string(b) != want {
+					t.Fatalf("float%d(%v): sent as %q, want exact integer %s", bits, f, b, want)
+				}
+			}
+		}
+	}
+	for _, edge := range []float64{1e-6, 0x1p24, 0x1p53, 0x1p63, 0x1p64, 1e21} {
+		for _, toward := range []float64{0, math.Inf(1)} {
+			check(math.Nextafter(edge, toward), 64)
+			check(float64(math.Nextafter32(float32(edge), float32(toward))), 32)
 		}
 	}
 	for _, f := range []float64{0, math.Copysign(0, -1), 1, -1, 2592000, 1e6, 1e15, 1e20, 999999999999999868928, 1e21, 1e-6, 999e-9,

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 )
@@ -88,8 +89,10 @@ func receiving(t *testing.T, sub *Subscription) {
 
 func tconfirm(kind string, names ...string) string {
 	var sb strings.Builder
-	for i, name := range names {
-		sb.WriteString("*3\r\n" + tstr(kind) + tstr(name) + ":" + strconv.Itoa(i+1) + "\r\n")
+	distinct := make(map[string]bool)
+	for _, name := range names {
+		distinct[name] = true
+		sb.WriteString("*3\r\n" + tstr(kind) + tstr(name) + ":" + strconv.Itoa(len(distinct)) + "\r\n")
 	}
 	return sb.String()
 }
@@ -180,8 +183,26 @@ func TestSubscriptionPatterns(t *testing.T) {
 	}
 }
 
-// The context of Subscribe bounds subscribing alone, and the one of a Receive
-// that wait alone: the Subscription outlives both.
+func TestSubscriptionTrackingInvalidations(t *testing.T) {
+	const channel = "__redis__:invalidate"
+	cli, _, pushes := pubsubClient(t, tconfirm("subscribe", channel), time.Second)
+	defer close(pushes)
+	sub, err := cli.Subscribe(t.Context(), channel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	go func() {
+		pushes <- tcmd(tstr("message"), tstr(channel), tcmd(tstr("key"))) +
+			tcmd(tstr("message"), tstr(channel), "$-1\r\n") + tpush("message", channel, "publication")
+	}()
+	msg, err := sub.Receive(t.Context())
+	if err != nil || msg != (Message{Channel: channel, Payload: "publication"}) {
+		t.Fatalf("Receive after tracking invalidations: got %+v, %v", msg, err)
+	}
+}
+
+// The Subscription outlives Subscribe's context and a canceled idle Receive.
 func TestSubscriptionContexts(t *testing.T) {
 	cli, _, pushes := pubsubClient(t, tconfirm("subscribe", "ch"), 5*time.Second)
 	sctx, scancel := context.WithCancel(context.Background())
@@ -227,22 +248,124 @@ func TestSubscriptionContexts(t *testing.T) {
 	if msg, err := sub.Receive(context.Background()); err != nil || msg.Payload != "one" {
 		t.Fatalf("got %+v %v", msg, err)
 	}
+}
 
-	// A context that ends once a message began to arrive does not cut it.
-	whole := tpush("message", "ch", "two")
-	ctx, cancel = context.WithCancel(context.Background())
-	errc = receive(ctx)
-	pushes <- whole[:10]
-	pushes <- ""
-	cancel()
-	time.Sleep(10 * time.Millisecond) // let the cancellation try to interrupt
-	pushes <- whole[10:]
-	if err := <-errc; err != nil {
-		t.Fatalf("expect the message under way to be received, got %v", err)
+func TestSubscriptionFragmentedMessageWithoutDeadlines(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for _, ctx := range []context.Context{context.Background(), ctx} {
+		testSubscriptionFragmentWithoutDeadlines(t, ctx)
 	}
-	go func() { pushes <- tpush("message", "ch", "three") }()
-	if msg, err := sub.Receive(context.Background()); err != nil || msg.Payload != "three" {
-		t.Fatalf("got %+v %v", msg, err)
+}
+
+func testSubscriptionFragmentWithoutDeadlines(t *testing.T, ctx context.Context) {
+	t.Helper()
+	local, peer := net.Pipe()
+	defer peer.Close()
+	wire := &hookConn{Conn: local, noDeadlines: true}
+	conn, err := NewConn(wire, WithTimeout(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := &Subscription{cli: &Client{}, c: conn, nc: wire, names: map[string]string{"ch": "ch"}}
+	defer sub.Close()
+	frame := tpush("message", "ch", "payload")
+	go func() {
+		if _, err := io.WriteString(peer, frame[:1]); err == nil {
+			_, _ = io.WriteString(peer, frame[1:])
+		}
+	}()
+	if msg, err := sub.Receive(ctx); err != nil || msg != (Message{Channel: "ch", Payload: "payload"}) {
+		t.Fatalf("fragmented message: %+v, %v", msg, err)
+	}
+}
+
+func TestSubscriptionPartialFrame(t *testing.T) {
+	for _, start := range []string{"from wire", "already buffered"} {
+		for _, end := range []string{"cancel", "deadline", "read timeout", "close"} {
+			t.Run(start+"/"+end, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					frame := tpush("message", "ch", "payload")
+					partial := frame[:len(frame)-3]
+					confirm := tconfirm("subscribe", "ch")
+					if start == "already buffered" {
+						confirm += partial
+					}
+					var readTimeout time.Duration
+					if end == "read timeout" {
+						readTimeout = time.Second
+					}
+					var wire *hookConn
+					cli, _, pushes := pubsubClient(t, confirm, readTimeout, func(nc net.Conn) net.Conn {
+						wire = &hookConn{Conn: nc, interrupted: make(chan bool, 2)}
+						return wire
+					})
+					defer close(pushes)
+					sub, err := cli.Subscribe(t.Context(), "ch")
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer sub.Close()
+					var ctx context.Context
+					var cancel context.CancelFunc
+					if end == "deadline" || end == "read timeout" {
+						ctx, cancel = context.WithTimeout(t.Context(), 2*time.Second)
+					} else {
+						ctx, cancel = context.WithCancel(t.Context())
+					}
+					defer cancel()
+					if start == "from wire" && end == "cancel" {
+						wire.afterRead = func() {
+							cancel()
+							<-wire.interrupted
+						}
+					}
+					result := make(chan error, 1)
+					go func() {
+						_, err := sub.Receive(ctx)
+						result <- err
+					}()
+					if start == "from wire" {
+						pushes <- partial
+					}
+					synctest.Wait()
+					var want error
+					switch end {
+					case "cancel":
+						cancel()
+						want = context.Canceled
+					case "deadline":
+						deadline, _ := ctx.Deadline()
+						if set := wire.deadlines(); len(set) == 0 || !set[len(set)-1].Equal(deadline) {
+							t.Fatalf("partial frame: read deadlines %v, want %v", set, deadline)
+						}
+						time.Sleep(2 * time.Second)
+						want = context.DeadlineExceeded
+					case "read timeout":
+						time.Sleep(readTimeout)
+						want = os.ErrDeadlineExceeded
+					case "close":
+						sub.Close()
+						want = ErrClosed
+					}
+					synctest.Wait()
+					select {
+					case err := <-result:
+						if !errors.Is(err, want) {
+							t.Fatalf("Receive: got %v, want %v", err, want)
+						}
+					default:
+						t.Fatal("Receive still waiting for the rest of the frame")
+					}
+					if end != "close" && !errors.Is(sub.c.Err(), want) {
+						t.Fatalf("connection closed by %v, want %v", sub.c.Err(), want)
+					}
+					if _, err := sub.Receive(ctx); !errors.Is(err, ErrClosed) {
+						t.Fatalf("Receive after interrupted frame: got %v, want ErrClosed", err)
+					}
+				})
+			})
+		}
 	}
 }
 
@@ -347,8 +470,7 @@ func TestSubscribeErrors(t *testing.T) {
 	}
 }
 
-// Contexts ending and a Close, while messages arrive in pieces, lose and
-// garble none of them.
+// Idle cancellations interleaved with complete frames do not lose messages.
 func TestSubscriptionInterruptsKeepMessages(t *testing.T) {
 	const total = 300
 	cli, _, pushes := pubsubClient(t, tconfirm("subscribe", "ch"), 5*time.Second)
@@ -362,12 +484,10 @@ func TestSubscriptionInterruptsKeepMessages(t *testing.T) {
 		defer wg.Done()
 		for i := range total {
 			msg := tpush("message", "ch", strconv.Itoa(i))
-			cut := 1 + i%(len(msg)-1)
-			pushes <- msg[:cut]
 			if i%7 == 0 {
-				time.Sleep(time.Millisecond) // let a deadline pass in between
+				time.Sleep(time.Millisecond)
 			}
-			pushes <- msg[cut:]
+			pushes <- msg
 		}
 	}()
 	timeouts := 0
@@ -407,12 +527,22 @@ func TestSubscriptionInterruptsKeepMessages(t *testing.T) {
 }
 
 func TestSubscriptionReceiveAllocs(t *testing.T) {
-	c, err := NewConn(&FakeConn{reply: []byte(tpush("message", "news", "payload-of-a-message"))})
+	client, server := net.Pipe()
+	defer server.Close()
+	c, err := NewConn(client, WithReadTimeout(0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	sub := &Subscription{cli: &Client{}, c: c, nc: c.conn, names: map[string]string{"news": "news"}}
 	defer sub.Close()
+	frame := []byte(tpush("message", "news", "payload-of-a-message"))
+	go func() {
+		for {
+			if _, err := server.Write(frame); err != nil {
+				return
+			}
+		}
+	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	for _, ctx := range []context.Context{context.Background(), ctx} {
@@ -519,8 +649,7 @@ func TestSubscriptionInterruptRaces(t *testing.T) {
 		}
 	}
 
-	// The context ends right after the start of a message arrived: the
-	// interrupt comes too late for the wait, and must not cut the message.
+	// A complete frame arrived before the interrupt: no more reads are needed.
 	whole := tpush("message", "ch", "one")
 	ctx, cancel := context.WithCancel(context.Background())
 	hc.afterRead = func() {
@@ -528,10 +657,9 @@ func TestSubscriptionInterruptRaces(t *testing.T) {
 		<-hc.interrupted
 	}
 	errc := receive(ctx)
-	pushes <- whole[:10]
-	pushes <- whole[10:]
+	pushes <- whole
 	if err := wait(errc); err != nil {
-		t.Fatalf("expect the message under way to be received, got %v", err)
+		t.Fatalf("expect the complete message to be received, got %v", err)
 	}
 
 	// The context ends, and the interrupt comes, right before the wait
@@ -648,6 +776,71 @@ func TestSubscribeUnconfirmed(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatalf("%s %v: Subscribe still waits for the confirmation", end, tc.names)
 			}
+		}
+	}
+}
+
+func TestSubscribeCancellationDuringSetup(t *testing.T) {
+	for _, stage := range []string{"dial", "write", "partial confirmation"} {
+		for _, end := range []string{"cancel", "close"} {
+			t.Run(stage+"/"+end, func(t *testing.T) {
+				client, server := net.Pipe()
+				defer server.Close()
+				defer client.Close()
+				started := make(chan struct{})
+				release := make(chan struct{})
+				defer close(release)
+				cli, err := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+					if stage == "dial" {
+						close(started)
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-release:
+							return nil, io.EOF
+						}
+					}
+					return NewConn(client, WithTimeout(0))
+				}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cli.Close()
+				if stage != "dial" {
+					go func() {
+						if stage == "write" {
+							_, _ = io.ReadFull(server, make([]byte, 1))
+						} else {
+							_, _ = io.ReadFull(server, make([]byte, len(tcmd(tstr("SUBSCRIBE"), tstr("ch")))))
+							_, _ = io.WriteString(server, "*3\r\n")
+						}
+						close(started)
+					}()
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				result := make(chan error, 1)
+				go func() {
+					_, err := cli.Subscribe(ctx, "ch")
+					result <- err
+				}()
+				<-started
+				want := context.Canceled
+				if end == "close" {
+					cli.Close()
+					want = ErrClosed
+				} else {
+					cancel()
+				}
+				select {
+				case err := <-result:
+					if err != want {
+						t.Fatalf("Subscribe: got %v, want %v", err, want)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("Subscribe still blocked in %s", stage)
+				}
+			})
 		}
 	}
 }

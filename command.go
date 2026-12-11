@@ -40,8 +40,8 @@ func bulkSize(n int) int {
 }
 
 // argsInfo validates args and returns the number of bulk strings they
-// expand to, an upper bound of their encoded size, and flags: hasDuration
-// and hasMap, for what checkArgs then holds against the command.
+// expand to, an upper bound of their encoded size, and the duration and
+// map-position flags that checkArgs holds against the command.
 //
 // Supported types (all strictly concrete and non-escaping so args never escape to heap):
 //   - string, []byte, bool ("1"/"0")
@@ -92,9 +92,9 @@ func argsInfo(args []any) (n, size int, flags uint8, err error) {
 				}
 				return 0, 0, 0, err
 			}
+			flags |= flagsAt(f, n)
 			n += cn
 			size += cs
-			flags |= f
 		}
 	}
 	return n, size, flags, nil
@@ -124,12 +124,13 @@ const (
 //   - a d that is not a whole number of milliseconds, the shortest time
 //     Redis takes, such as Seconds(90), which is 90 nanoseconds;
 //   - where this package knows how the command reads it, which is in the
-//     commands that set an expiry (SET, GETEX, MSETEX, EXPIRE, RESTORE, and
-//     those of hash fields), that block (BLPOP, XREAD, WAIT, and the like),
+//     commands that set an expiry (SET, GETEX, MSETEX, INCREX, EXPIRE, RESTORE, and
+//     those of hash fields and set members), that block (BLPOP, XREAD, WAIT, and the like),
 //     and that take the idle time of a stream entry: the other unit, a
 //     fraction of a second where EXPIRE and EX take whole seconds, a Unix
-//     time, as of EXPIREAT, and a timeout of zero, which blocks forever and
-//     is for the number 0 to say;
+//     time, as of EXPIREAT, and a zero that means forever (a blocking
+//     timeout or the TTL of RESTORE and RESTORE-ASKING): pass the number 0
+//     to say so;
 //   - any d in a map, which has no order, while its place among the
 //     arguments tells how it is read.
 func Seconds(d time.Duration) Duration { return Duration{d, unitSeconds} }
@@ -233,37 +234,37 @@ func argInfoExtra(a any, depth int) (n, size int, flags uint8, err error) {
 			if err != nil {
 				return 0, 0, 0, err
 			}
+			flags |= flagsAt(f, n)
 			n += cn
 			size += cs
-			flags |= f
 		}
 	case map[string]string:
-		n, flags = 2*len(v), hasMap
+		n, flags = 2*len(v), mapFlags(len(v))
 		for k, val := range v {
 			size += bulkSize(len(k)) + bulkSize(len(val))
 		}
 	case map[string][]byte:
-		n, flags = 2*len(v), hasMap
+		n, flags = 2*len(v), mapFlags(len(v))
 		for k, val := range v {
 			size += bulkSize(len(k)) + bulkSize(len(val))
 		}
 	case map[string]int:
-		n, flags = 2*len(v), hasMap
+		n, flags = 2*len(v), mapFlags(len(v))
 		for k := range v {
 			size += bulkSize(len(k)) + maxIntBulk
 		}
 	case map[string]int64:
-		n, flags = 2*len(v), hasMap
+		n, flags = 2*len(v), mapFlags(len(v))
 		for k := range v {
 			size += bulkSize(len(k)) + maxIntBulk
 		}
 	case map[string]float64:
-		n, flags = 2*len(v), hasMap
+		n, flags = 2*len(v), mapFlags(len(v))
 		for k := range v {
 			size += bulkSize(len(k)) + maxFloatBulk
 		}
 	case map[string]any:
-		n, flags = 2*len(v), hasMap
+		n, flags = 2*len(v), mapFlags(len(v))
 		for k, val := range v {
 			vsz, err := scalarArgSize(val)
 			if err != nil {
@@ -526,18 +527,29 @@ func appendBulkFloat(b []byte, f float64, bits int) []byte {
 	return appendBulkString(b, ss(appendFloat(tmp[:0], f, bits)))
 }
 
-// appendFloat appends f as encoding/json writes a number: in decimals, with
-// an exponent only below 1e-6 and from 1e21. So 2592000.0 is sent as 2592000,
-// which a command that takes an integer accepts. It needs no more than
-// maxNumLen bytes.
+// appendFloat uses the same exponent thresholds as encoding/json. In fixed
+// notation it writes whole numbers exactly: a shorter decimal that rounds
+// back to f can mean a different integer to Redis. Negative zero keeps its sign.
 func appendFloat(b []byte, f float64, bits int) []byte {
-	format := byte('f')
-	if abs := math.Abs(f); abs != 0 {
-		if bits == 64 && (abs < 1e-6 || abs >= 1e21) || bits == 32 && (float32(abs) < 1e-6 || float32(abs) >= 1e21) {
-			format = 'e'
-		}
+	lower, upper := 1e-6, 1e21
+	if bits == 32 {
+		lower, upper = float64(float32(lower)), float64(float32(upper))
 	}
-	return strconv.AppendFloat(b, f, format, -1, bits)
+	switch abs := math.Abs(f); {
+	case abs == 0:
+		if math.Signbit(f) {
+			return append(b, '-', '0')
+		}
+		return append(b, '0')
+	case abs < lower || abs >= upper:
+		return strconv.AppendFloat(b, f, 'e', -1, bits)
+	case f != math.Trunc(f):
+		return strconv.AppendFloat(b, f, 'f', -1, bits)
+	case f >= -0x1p63 && f < 0x1p63:
+		return strconv.AppendInt(b, int64(f), 10)
+	default:
+		return strconv.AppendFloat(b, f, 'f', 0, bits)
+	}
 }
 
 var cmdChunkPool = sync.Pool{

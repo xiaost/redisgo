@@ -85,6 +85,26 @@ func TestRedis(t *testing.T) {
 	if err := conn.Scan(ctx, sc.Cmd([]string{prefix + "num"}), &scVal); err != nil || scVal != 5.5 {
 		t.Fatal(scVal, err)
 	}
+	t.Run("script error after a write", func(t *testing.T) {
+		const message = "NOSCRIPT No matching script. Please use EVAL."
+		script := NewScript("redis.call('INCR', KEYS[1]); return redis.error_reply('" + message + "')")
+		key := prefix + "script-once"
+		defer conn.Exec(ctx, "DEL", key)
+		if err := conn.LoadScript(ctx, script); err != nil {
+			t.Fatal(err)
+		}
+		for _, cmd := range []Command{script.Cmd([]string{key}), script.CmdSHA([]string{key})} {
+			if err := conn.Exec(ctx, "SET", key, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.Run(ctx, cmd); err != RedisError(message) {
+				t.Fatalf("script error: %v", err)
+			}
+			if count, err := conn.Int64(ctx, "GET", key); err != nil || count != 1 {
+				t.Fatalf("script ran %d times, GET error: %v", count, err)
+			}
+		}
+	})
 
 	// A duration is sent in the unit it is given in, which Redis keeps.
 	ttl := 90 * time.Second
@@ -149,6 +169,8 @@ func TestRedis(t *testing.T) {
 		{"GETEX", prefix + "ttl", "PXAT", Milliseconds(ttl)},
 		{"MSETEX", 1, prefix + "ttl", "v", "PX", Seconds(ttl)},
 		{"SET", prefix + "ttl", "v", map[string]any{"EX": Milliseconds(ttl)}},
+		{"SET", prefix + "ttl", "v", map[string]string{"IFEQ": "v"}, "PX", Seconds(ttl)},
+		{"INCREX", prefix + "ttl", "PX", Seconds(ttl)},
 		{"RESTORE", prefix + "ttl", Milliseconds(ttl), "dump", "REPLACE", "ABSTTL"},
 		{"RESTORE", prefix + "ttl", Milliseconds(ttl), "dump", "REPLACE", "IDLETIME", Milliseconds(ttl)},
 	} {
@@ -458,8 +480,49 @@ func TestRedis(t *testing.T) {
 	if err := cli.WithConn(ctx, func(conn *Conn) error { return conn.Send(ctx, "SET", prefix+"ttl", "sent", "EX", Seconds(time.Minute)) }); err != nil {
 		t.Fatal(err)
 	}
+	err = cli.WithConn(ctx, func(conn *Conn) error {
+		child, cancel := context.WithCancel(ctx)
+		defer cancel()
+		pipe, err := conn.Pipeline(child)
+		if err != nil {
+			return err
+		}
+		pipe.Send("SET", prefix+"ttl", "canceled")
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled pipeline: %v", err)
+	}
 	if v, err := cli.String(ctx, "GET", prefix+"ttl"); err != nil || v != "sent" {
-		t.Fatalf("got %q, %v", v, err)
+		t.Fatalf("after canceled pipeline: got %q, %v", v, err)
+	}
+	for _, read := range []bool{false, true} {
+		err := cli.WithConn(ctx, func(conn *Conn) error {
+			if err := conn.Send(ctx, "SET", prefix+"ttl", "subscribed"); err != nil {
+				return err
+			}
+			if err := conn.Send(ctx, "SUBSCRIBE", prefix+"ch1"); err != nil {
+				return err
+			}
+			if read {
+				for range 2 {
+					if err := conn.RecvReply(ctx, func(*Reply) error { return nil }); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+		want := "sent"
+		if read {
+			want = "subscribed"
+		}
+		if read && err != nil || !read && !errors.Is(err, ErrPending) {
+			t.Fatalf("SET and SUBSCRIBE, read=%v: %v", read, err)
+		}
+		if got, err := cli.String(ctx, "GET", prefix+"ttl"); err != nil || got != want {
+			t.Fatalf("SET and SUBSCRIBE, read=%v: GET = %q, %v; want %q", read, got, err, want)
+		}
 	}
 	// A transaction sent by hand: a command that fails in it is the error
 	// of whatever discards the reply of its EXEC.
@@ -523,6 +586,50 @@ func TestRedis(t *testing.T) {
 	}
 	if v, err := cli.String(ctx, "GET", prefix+"ttl"); err != nil || v != "changed" {
 		t.Fatalf("got %q, %v", v, err)
+	}
+
+	if err := conn.Exec(ctx, "SET", prefix+"num", 0); err != nil {
+		t.Fatal(err)
+	}
+	err = cli.Watch(ctx, []string{prefix + "num"}, func(watched *Conn) error {
+		pipe, err := watched.Pipeline(ctx)
+		if err != nil {
+			return err
+		}
+		pipe.Send("MULTI")
+		pipe.Send("INCRBY", prefix+"num", float64(1<<60))
+		pipe.Send("EXEC")
+		pipe.Send("UNWATCH")
+		if err := pipe.Skip(2); err != nil {
+			return err
+		}
+		var result []int64
+		if err := pipe.RecvScan(&result); err != nil {
+			return err
+		}
+		if len(result) != 1 || result[0] != 1<<60 {
+			return fmt.Errorf("EXEC returned %v", result)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("EXEC read, UNWATCH pending: %v", err)
+	}
+	if n, err := cli.Int64(ctx, "GET", prefix+"num"); err != nil || n != 1<<60 {
+		t.Fatalf("after INCRBY: got %d, %v; want %d", n, err, int64(1<<60))
+	}
+	if err := cli.Exec(ctx, "SET", prefix+"ttl", math.Copysign(0, -1)); err != nil {
+		t.Fatal(err)
+	}
+	if zero, err := conn.Float64(ctx, "GET", prefix+"ttl"); err != nil || zero != 0 || !math.Signbit(zero) {
+		t.Fatalf("GET negative zero: %v, %v", zero, err)
+	}
+	if err := cli.Exec(ctx, "INCREX", prefix+"num", "PX", Milliseconds(ttl)); err == nil {
+		if ms, err := conn.Int64(ctx, "PTTL", prefix+"num"); err != nil || ms > ttl.Milliseconds() || ms < ttl.Milliseconds()-5000 {
+			t.Fatalf("INCREX: got TTL %dms, %v; want %v", ms, err, ttl)
+		}
+	} else if !errors.As(err, &re) || !strings.Contains(string(re), "unknown command") {
+		t.Fatal(err)
 	}
 
 	_ = conn.Exec(ctx, "DEL", prefix+"ok", prefix+"num", prefix+"hash", prefix+"scan1", prefix+"scan2", prefix+"zset", prefix+"ttl")
@@ -1394,6 +1501,115 @@ func (c *stepConn) Read(b []byte) (int, error) {
 	return n, nil
 }
 
+func TestManualMultiBlockingDeadline(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, multiReply, control, controlReply string
+		readMulti, readControl, mayBlock        bool
+	}{
+		{"unconfirmed", "+OK", "", "", false, false, true},
+		{"denied", "-NOPERM denied", "", "", true, false, true},
+		{"confirmed", "+OK", "", "", true, false, false},
+		{"queued UNWATCH", "+OK", "UNWATCH", "+QUEUED", true, false, false},
+		{"outstanding EXEC", "+OK", "EXEC", "*0", true, false, true},
+		{"outstanding DISCARD", "+OK", "DISCARD", "+OK", true, false, true},
+		{"outstanding RESET", "+OK", "RESET", "+RESET", true, false, true},
+		{"refused EXEC", "+OK", "EXEC", "-NOPERM denied", true, true, false},
+		{"completed EXEC", "+OK", "EXEC", "*0", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := &stepConn{replies: []string{tc.multiReply + "\r\n"}}
+			if tc.control != "" {
+				wire.replies = append(wire.replies, tc.controlReply+"\r\n")
+			}
+			wire.replies = append(wire.replies, "+QUEUED\r\n")
+			conn, err := NewConn(wire, WithReadTimeout(time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			pipe, err := conn.Pipeline(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := func(frame string) {
+				t.Helper()
+				err := pipe.RecvReply(func(*Reply) error { return nil })
+				if frame[0] == '-' {
+					if err != RedisError(frame[1:]) {
+						t.Fatalf("read %q: %v", frame, err)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				}
+			}
+			pipe.Send("MULTI")
+			if tc.readMulti {
+				read(tc.multiReply)
+			}
+			if tc.control != "" {
+				pipe.Send(tc.control)
+				if tc.readControl {
+					read(tc.controlReply)
+				}
+			}
+			pipe.Send("XREAD", "BLOCK", 0, "STREAMS", "stream", "$")
+			read(wire.replies[0])
+			if deadline := wire.rd[len(wire.rd)-1]; deadline.IsZero() != tc.mayBlock {
+				t.Fatalf("read deadline=%v, may block=%t", deadline, tc.mayBlock)
+			}
+		})
+	}
+}
+
+func TestPipelinedMultiBlockingDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name, multi, block string
+		execFirst, mayWait bool
+	}{
+		{"queued before EXEC", "+OK\r\n", "+QUEUED\r\n", false, false},
+		{"after EXEC", "+OK\r\n", "*-1\r\n", true, true},
+		{"MULTI refused", "-ERR refused\r\n", "*-1\r\n", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := &stepConn{replies: []string{tc.multi}}
+			conn, err := NewConn(wire, WithReadTimeout(time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			pipe, err := conn.Pipeline(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			pipe.Send("MULTI")
+			if tc.execFirst {
+				pipe.Send("EXEC")
+				wire.replies = append(wire.replies, "*0\r\n")
+			}
+			pipe.Send("BLPOP", "q", 0)
+			wire.replies = append(wire.replies, tc.block)
+			if !tc.execFirst {
+				pipe.Send("EXEC")
+			}
+			if err := pipe.Skip(1); tc.multi[0] == '-' && err != RedisError("ERR refused") || tc.multi[0] != '-' && err != nil {
+				t.Fatal(err)
+			}
+			if tc.execFirst {
+				if err := pipe.Skip(1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := pipe.Skip(1); err != nil {
+				t.Fatal(err)
+			}
+			if got := wire.rd[len(wire.rd)-1]; got.IsZero() != tc.mayWait {
+				t.Fatalf("blocking command read deadline=%v, may wait=%t", got, tc.mayWait)
+			}
+		})
+	}
+}
+
 func TestBlockingCommandReadDeadline(t *testing.T) {
 	const rt, wt = time.Second, 2 * time.Second
 	const brt = rt + time.Second      // of a blocking command, before its own timeout
@@ -1585,15 +1801,13 @@ func TestBlockingCommandReadDeadline(t *testing.T) {
 			t.Fatalf("expect the read deadlines of a Tx %v ahead, got %v", rt, d)
 		}
 	}
-	// A MULTI sent by hand may not have begun a transaction, for Redis may
-	// have rejected it: what follows it is taken to block.
-	for i, cmd := range [][]any{{"MULTI"}, {"BLPOP", "q", 2}, {"EXEC"}} {
+	for _, cmd := range [][]any{{"MULTI"}, {"BLPOP", "q", 2}, {"EXEC"}} {
 		start = time.Now()
 		if err := c.Send(ctx, cmd[0].(string), cmd[1:]...); err != nil {
 			t.Fatal(err)
 		}
 		recv()
-		check(t, start, []time.Duration{rt, brt + 2*time.Second, rt}[i])
+		check(t, start, rt)
 	}
 	if c.state != 0 {
 		t.Fatalf("expect the transaction ended, got state %b", c.state)

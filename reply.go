@@ -139,14 +139,19 @@ func (r *Reply) errIn() error {
 	case ReplyError:
 		return RedisError(r.b)
 	case ReplyArray:
-		for i := range r.array {
-			switch e := &r.array[i]; e.t {
-			case ReplyError:
-				return RedisError(e.b)
-			case ReplyArray:
-				if err := e.errIn(); err != nil {
-					return err
-				}
+		return firstReplyError(r.array)
+	}
+	return nil
+}
+
+func firstReplyError(replies []Reply) error {
+	for i := range replies {
+		switch elem := &replies[i]; elem.t {
+		case ReplyError:
+			return RedisError(elem.b)
+		case ReplyArray:
+			if err := firstReplyError(elem.array); err != nil {
+				return err
 			}
 		}
 	}
@@ -942,8 +947,9 @@ func isOptionalScalarDest(dst any) bool {
 // A top-level nil reply sets Valid=false when len(dest) == 1 and dest[0] is an
 // *Optional[T]; otherwise it returns ErrNil, if Scan can fill every dest: one
 // of another type or a nil pointer is its error. In a positional unpack, dest may
-// be shorter than the array, and a nil element yields the zero value, or
-// Valid=false for an Optional.
+// be shorter than the array. Omitted elements are checked for server errors
+// just like explicit nil destinations. A nil element yields the zero value,
+// or Valid=false for an Optional.
 //
 // Numeric and bool destinations, plain or Optional, do not allocate, and
 // *[]byte reuses the destination's capacity.
@@ -968,6 +974,9 @@ func (r *Reply) Scan(dest ...any) error {
 		return r.scanElements(dest)
 	}
 	if len(dest) != 1 {
+		if err := checkDest(dest); err != nil {
+			return err
+		}
 		return typeMismatch(strconv.Itoa(len(dest)) + " destinations for " + replyNoun[r.t])
 	}
 	return r.scanInto(dest[0], false)
@@ -976,6 +985,7 @@ func (r *Reply) Scan(dest ...any) error {
 // ScanElements unpacks a RESP array reply strictly positionally into dest,
 // matching element i to dest[i] even when len(dest) == 1 and dest[0] is a
 // slice or map pointer (for example, unpacking a single-command EXEC reply).
+// As with Scan, skipping or omitting elements does not hide server errors.
 func (r *Reply) ScanElements(dest ...any) error {
 	switch r.t {
 	case ReplyError:
@@ -1029,6 +1039,9 @@ func checkDest(dest []any) error {
 
 func (r *Reply) scanElements(dest []any) error {
 	if len(dest) > len(r.array) {
+		if err := checkDest(dest); err != nil {
+			return err
+		}
 		return typeMismatch(strconv.Itoa(len(dest)) + " destinations for an array of length " + strconv.Itoa(len(r.array)))
 	}
 	var sp stringPacker
@@ -1061,6 +1074,9 @@ func (r *Reply) scanElements(dest []any) error {
 		if err := scanValue(&r.array[i], dst, true, &sp); err != nil {
 			return destError(err, i, dst)
 		}
+	}
+	if len(dest) < len(r.array) {
+		return firstReplyError(r.array[len(dest):])
 	}
 	return nil
 }
