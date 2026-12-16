@@ -38,17 +38,17 @@ type reader struct {
 	// A read deadline of now+timeout, or limit if earlier, is set before
 	// the first read from rd after disarm, so replies already buffered cost
 	// no deadline update. The Conn arms its write deadline the same way.
-	dl       readDeadliner
-	timeout  time.Duration
-	block    time.Duration // added to timeout during await, or removing it if negative, see Conn.blocks
-	await    bool          // the read under way waits for a reply a blocking command may delay
-	limit    time.Time     // see Conn.setLimit
-	hasLimit bool
-	armed    bool
-	dlset    bool // a read deadline is set on dl
-	byLimit  bool // the last deadline set, read or write, is limit
-	broken   bool // the net.Conn was closed to interrupt a read, for want of read deadlines
-	canceled atomic.Bool
+	dl         readDeadliner
+	timeout    time.Duration
+	await      bool      // awaiting first byte of a blocking reply; skips timeout
+	limit      time.Time // see Conn.setLimit
+	hasLimit   bool
+	armed      bool
+	dlset      bool        // a read deadline is set on dl
+	byLimit    bool        // the last deadline set, read or write, is limit
+	watchLimit bool        // Receive can interrupt this read when its context ends
+	broken     atomic.Bool // the net.Conn was closed to interrupt a read, for want of read deadlines
+	canceled   atomic.Bool
 }
 
 func (r *reader) init(rd io.Reader, sz int) {
@@ -211,13 +211,14 @@ func (r *reader) read() (int, error) {
 func (r *reader) arm() error {
 	r.armed = true
 	timeout := r.timeout
-	if r.await && timeout > 0 {
-		if timeout += r.block; r.block < 0 || timeout < 0 {
-			timeout = 0 // no timeout, also if the sum overflows
-		}
+	if r.await {
+		timeout = 0
 	}
 	t := r.deadline(timeout)
 	if err := r.dl.SetReadDeadline(t); err != nil {
+		if r.watchLimit && r.byLimit && !r.dlset {
+			return nil
+		}
 		return err
 	}
 	r.dlset = !t.IsZero()
@@ -339,7 +340,15 @@ func (r *reader) fillmore() error {
 	}
 }
 
-// Readline reads line ending with CRLF.
+// maxLine bounds a line of RESP, a status, an error, an integer, or the
+// header of a bulk string or an array, before its CRLF: a peer that sends a
+// longer one, or never ends it, does not grow the buffer without end. It is
+// maxLen, as a script may return a status or an error of any length; a
+// variable, which tests lower.
+var maxLine = maxLen
+
+// Readline reads a line ending with CRLF, of at most maxLine bytes before it,
+// or fails with ErrProtocol.
 func (r *reader) Readline() (b []byte, err error) {
 	if r.buffered() == 0 {
 		err = r.fillmore()
@@ -349,6 +358,9 @@ func (r *reader) Readline() (b []byte, err error) {
 		p := r.bytes()
 		pos := bytes.IndexByte(p[start:], lf)
 		if pos > 0 && p[start+pos-1] == cr {
+			if start+pos-1 > maxLine {
+				return nil, ErrProtocol
+			}
 			b = p[: start+pos+1 : start+pos+1]
 			r.r += (start + pos + 1)
 			return
@@ -357,6 +369,10 @@ func (r *reader) Readline() (b []byte, err error) {
 			start += pos + 1
 			continue
 		}
+		if len(p) > maxLine+1 { // no CRLF ends it within maxLine
+			return nil, ErrProtocol
+		}
+		start = max(start, len(p)-1) // scanned, but for a CR that the next byte may end
 		err = r.fillmore()
 	}
 	return

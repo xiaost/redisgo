@@ -3,30 +3,25 @@ package redisgo
 import (
 	"bufio"
 	"math"
-	"net"
-	"reflect"
 	"strconv"
 	"sync"
 	"time"
 )
 
 const (
-	// maxNumLen is the longest text produced for a numeric arg:
-	// "-1.7976931348623157e+308" is 24 bytes, int64 and uint64 need at most 20.
-	maxNumLen = 24
-	// maxTimeLen is the longest text produced by time.RFC3339Nano
-	// ("2006-01-02T15:04:05.999999999-07:00" = 35 bytes; 48 leaves headroom for >4-digit years).
-	maxTimeLen = 48
+	// maxNumLen is the longest text produced for a numeric arg, which is
+	// that of a float, see appendFloat: "-0.0000012345678901234567" is 25
+	// bytes, int64 and uint64 need at most 20.
+	maxNumLen = 25
 	// argOverhead is the RESP framing of one bulk string whose length has at
 	// most 20 digits: '$' + len + CRLF + CRLF. The '*' header of a command
 	// fits in it as well.
 	argOverhead = 1 + 20 + 2 + 2
 	// Tight upper bounds for encoded scalar bulk strings: "$<len>\r\n<payload>\r\n".
-	maxBoolBulk  = 1 + 1 + 2 + 1 + 2          // "$1\r\n1\r\n"
-	maxInt32Bulk = 1 + 2 + 2 + 11 + 2         // "-2147483648"
-	maxIntBulk   = 1 + 2 + 2 + 20 + 2         // "-9223372036854775808" / max uint64
-	maxFloatBulk = 1 + 2 + 2 + 24 + 2         // "-1.7976931348623157e+308"
-	maxTimeBulk  = 1 + 2 + 2 + maxTimeLen + 2 // RFC3339Nano
+	maxBoolBulk  = 1 + 1 + 2 + 1 + 2         // "$1\r\n1\r\n"
+	maxInt32Bulk = 1 + 2 + 2 + 11 + 2        // "-2147483648"
+	maxIntBulk   = 1 + 2 + 2 + 20 + 2        // "-9223372036854775808" / max uint64
+	maxFloatBulk = 1 + 2 + 2 + maxNumLen + 2 // see maxNumLen
 	// maxCmdBuf bounds the scratch buffer a Conn keeps for commands that do
 	// not fit into its bufio.Writer.
 	maxCmdBuf = 64 << 10
@@ -35,169 +30,169 @@ const (
 	maxArgDepth = 8
 )
 
+// maxCmdLen bounds the bulk string length and array element count of a
+// command sent to Redis, matching maxLen (512MB / 512M elements).
+// Tests lower it to exercise the bound without 512MB allocations.
+var maxCmdLen = maxLen
+
+var (
+	errNameTooLarge = refuse("command name over 512MB, the RESP2 bulk string limit of Redis", "send values of at most 512MB")
+	errBulkTooLarge = refuse("argument over 512MB, the RESP2 bulk string limit of Redis", "send values of at most 512MB")
+	errCmdTooMany   = refuse("command of over 512M elements, the RESP2 array limit", "split it into smaller commands")
+)
+
+func checkStrings(ss []string) error {
+	if len(ss) >= maxCmdLen {
+		return errCmdTooMany
+	}
+	for _, s := range ss {
+		if len(s) > maxCmdLen {
+			return errBulkTooLarge
+		}
+	}
+	return nil
+}
+
 // bulkSize returns a tight upper bound of the RESP bulk string byte length
 // for a payload of n bytes.
 func bulkSize(n int) int {
 	if n < 10000 {
 		return n + 9
 	}
+	if n > math.MaxInt-argOverhead {
+		return math.MaxInt
+	}
 	return n + argOverhead
+}
+
+func addSize(size, add int) int {
+	if add < 0 || add > math.MaxInt-size {
+		return math.MaxInt
+	}
+	return size + add
+}
+
+func mulSize(elemSize, count int) int {
+	if count > math.MaxInt/elemSize {
+		return math.MaxInt
+	}
+	return elemSize * count
 }
 
 // argsInfo validates args and returns the number of bulk strings they
 // expand to and an upper bound of their encoded size.
 //
 // Supported types (all strictly concrete and non-escaping so args never escape to heap):
-//   - string, []byte, bool ("1"/"0"), time.Time (RFC3339Nano)
+//   - string, []byte, bool ("1"/"0")
 //   - int, int8, int16, int32, int64
 //   - uint, uint8, uint16, uint32, uint64
-//   - float32, float64
+//   - float32, float64, see appendFloat
+//   - Seconds, Milliseconds (exact whole-unit durations)
 //   - []string, [][]byte, []bool, []int, []int32, []int64, []uint32, []uint64, []float32, []float64, []any
-//   - map[string]string, map[string][]byte, map[string]int, map[string]int64, map[string]float64, map[string]any (scalar values)
-//   - time.Duration (nanoseconds) and net.IP (its bytes), see basicOf
+//
+// A map is refused, for it has no order.
 func argsInfo(args []any) (n, size int, err error) {
 	for i, a := range args {
 		switch v := a.(type) {
 		case string:
+			if len(v) > maxCmdLen {
+				return 0, 0, errBulkTooLarge
+			}
 			n++
-			size += bulkSize(len(v))
+			size = addSize(size, bulkSize(len(v)))
 		case []byte:
+			if len(v) > maxCmdLen {
+				return 0, 0, errBulkTooLarge
+			}
 			n++
-			size += bulkSize(len(v))
+			size = addSize(size, bulkSize(len(v)))
 		case []string:
+			if len(v) >= maxCmdLen-n {
+				return 0, 0, errCmdTooMany
+			}
 			n += len(v)
 			for _, s := range v {
-				size += bulkSize(len(s))
+				if len(s) > maxCmdLen {
+					return 0, 0, errBulkTooLarge
+				}
+				size = addSize(size, bulkSize(len(s)))
 			}
 		case int, int64, uint, uint64:
 			n++
-			size += maxIntBulk
+			size = addSize(size, maxIntBulk)
 		case int8, int16, int32, uint8, uint16, uint32:
 			n++
-			size += maxInt32Bulk
+			size = addSize(size, maxInt32Bulk)
 		case float32, float64:
 			n++
-			size += maxFloatBulk
+			size = addSize(size, maxFloatBulk)
 		case bool:
 			n++
-			size += maxBoolBulk
+			size = addSize(size, maxBoolBulk)
 		default:
-			cn, cs, err := argInfoExtra(a, 0)
+			var cn, cs int
+			var err error
+			if v, ok := a.(flatArgs); ok {
+				cn, cs, err = argsInfo(v)
+			} else {
+				cn, cs, err = argInfoExtra(a, 0)
+			}
 			if err != nil {
-				if err == ErrInvalidArgType {
+				if err == errBadArg {
 					err = argError(i, a)
 				}
 				return 0, 0, err
 			}
+			if cn >= maxCmdLen-n {
+				return 0, 0, errCmdTooMany
+			}
 			n += cn
-			size += cs
+			size = addSize(size, cs)
+		}
+		if n >= maxCmdLen {
+			return 0, 0, errCmdTooMany
 		}
 	}
 	return n, size, nil
 }
 
-// basicArg is a scalar argument as the basic value that is sent for it.
-type basicArg struct {
-	kind reflect.Kind // String, Int64, Uint64, Float32, Float64, or Bool
-	s    string
-	n    uint64 // the integer, the bits of the float, or 1 for true
+// Seconds formats a time.Duration as an exact signed integer number of seconds
+// for a Redis command argument (for example EX on SET, or the timeout of
+// EXPIRE or BLPOP). Seconds(time.Minute) encodes as "60", Seconds(0) as "0",
+// and Seconds(-time.Second) as "-1".
+//
+// Any duration that is not a whole number of seconds — including untyped
+// Seconds(60), which is 60 nanoseconds, or Seconds(1500*time.Millisecond) —
+// fails at the first call with [ErrInvalidArgument], never rounded or
+// truncated. For fractional seconds (such as BLPOP 0.5), pass d.Seconds().
+type Seconds time.Duration
+
+// String formats s as integer seconds when exact, or as a time.Duration otherwise.
+func (s Seconds) String() string {
+	d := time.Duration(s)
+	if d%time.Second != 0 {
+		return d.String()
+	}
+	return strconv.FormatInt(int64(d/time.Second), 10)
 }
 
-// basicOf returns the scalar a as a basicArg. A time.Duration is sent as
-// nanoseconds and a net.IP as its bytes, which Scan reads back, as go-redis
-// does; no other named type is taken, whose value to send would be a guess.
-func basicOf(a any) (basicArg, bool) {
-	switch v := a.(type) {
-	case string:
-		return strArg(v), true
-	case []byte:
-		return strArg(ss(v)), true
-	case net.IP:
-		return strArg(ss(v)), true
-	case bool:
-		if v {
-			return basicArg{kind: reflect.Bool, n: 1}, true
-		}
-		return basicArg{kind: reflect.Bool}, true
-	case int:
-		return intArg(int64(v)), true
-	case int8:
-		return intArg(int64(v)), true
-	case int16:
-		return intArg(int64(v)), true
-	case int32:
-		return intArg(int64(v)), true
-	case int64:
-		return intArg(v), true
-	case time.Duration:
-		return intArg(int64(v)), true
-	case uint:
-		return uintArg(uint64(v)), true
-	case uint8:
-		return uintArg(uint64(v)), true
-	case uint16:
-		return uintArg(uint64(v)), true
-	case uint32:
-		return uintArg(uint64(v)), true
-	case uint64:
-		return uintArg(v), true
-	case float32:
-		return basicArg{kind: reflect.Float32, n: math.Float64bits(float64(v))}, true
-	case float64:
-		return floatArg(v), true
-	}
-	return basicArg{}, false
-}
+// Milliseconds formats a time.Duration as an exact signed integer number of
+// milliseconds for a Redis command argument (for example PX on SET, PEXPIRE,
+// or BLOCK on XREAD). Milliseconds(2*time.Second) encodes as "2000",
+// Milliseconds(0) as "0", and Milliseconds(-time.Millisecond) as "-1".
+//
+// Any duration that is not a whole number of milliseconds — including untyped
+// Milliseconds(60), which is 60 nanoseconds — fails at the first call with
+// [ErrInvalidArgument], never rounded or truncated.
+type Milliseconds time.Duration
 
-// size returns an upper bound of the encoded size of b.
-func (b *basicArg) size() int {
-	switch b.kind {
-	case reflect.String:
-		return bulkSize(len(b.s))
-	case reflect.Bool:
-		return maxBoolBulk
-	case reflect.Float32, reflect.Float64:
-		return maxFloatBulk
+// String formats m as integer milliseconds when exact, or as a time.Duration otherwise.
+func (m Milliseconds) String() string {
+	d := time.Duration(m)
+	if d%time.Millisecond != 0 {
+		return d.String()
 	}
-	return maxIntBulk
-}
-
-func appendBasicArg(b []byte, a any) []byte {
-	v, _ := basicOf(a) // argsInfo checked a
-	switch v.kind {
-	case reflect.String:
-		return appendBulkString(b, v.s)
-	case reflect.Bool:
-		return appendBulkBool(b, v.n != 0)
-	case reflect.Int64:
-		return appendBulkInt(b, int64(v.n))
-	case reflect.Uint64:
-		return appendBulkUint(b, v.n)
-	case reflect.Float32:
-		return appendBulkFloat(b, math.Float64frombits(v.n), 32)
-	case reflect.Float64:
-		return appendBulkFloat(b, math.Float64frombits(v.n), 64)
-	}
-	return b
-}
-
-func (w *cmdWriter) writeBasicArg(a any) error {
-	v, _ := basicOf(a) // argsInfo checked a
-	switch v.kind {
-	case reflect.String:
-		return w.writeBulkString(v.s)
-	case reflect.Bool:
-		return w.writeBulkBool(v.n != 0)
-	case reflect.Int64:
-		return w.writeBulkInt(int64(v.n))
-	case reflect.Uint64:
-		return w.writeBulkUint(v.n)
-	case reflect.Float32:
-		return w.writeBulkFloat(math.Float64frombits(v.n), 32)
-	case reflect.Float64:
-		return w.writeBulkFloat(math.Float64frombits(v.n), 64)
-	}
-	return nil
+	return strconv.FormatInt(int64(d/time.Millisecond), 10)
 }
 
 // flatArgs wraps a caller's []any slice so internal wrappers (such as
@@ -209,141 +204,149 @@ func argInfoExtra(a any, depth int) (n, size int, err error) {
 	switch v := a.(type) {
 	case flatArgs:
 		return argsInfo(v)
-	case time.Time:
-		return 1, maxTimeBulk, nil
+	case Seconds:
+		if time.Duration(v)%time.Second != 0 {
+			return 0, 0, errBadArg
+		}
+		return 1, maxIntBulk, nil
+	case Milliseconds:
+		if time.Duration(v)%time.Millisecond != 0 {
+			return 0, 0, errBadArg
+		}
+		return 1, maxIntBulk, nil
 	case [][]byte:
+		if len(v) >= maxCmdLen {
+			return 0, 0, errCmdTooMany
+		}
 		n = len(v)
 		for _, x := range v {
-			size += bulkSize(len(x))
+			if len(x) > maxCmdLen {
+				return 0, 0, errBulkTooLarge
+			}
+			size = addSize(size, bulkSize(len(x)))
 		}
 	case []bool:
+		if len(v) >= maxCmdLen {
+			return 0, 0, errCmdTooMany
+		}
 		n = len(v)
-		size = maxBoolBulk * len(v)
+		size = mulSize(maxBoolBulk, len(v))
 	case []int:
+		if len(v) >= maxCmdLen {
+			return 0, 0, errCmdTooMany
+		}
 		n = len(v)
-		size = maxIntBulk * len(v)
+		size = mulSize(maxIntBulk, len(v))
 	case []int32:
+		if len(v) >= maxCmdLen {
+			return 0, 0, errCmdTooMany
+		}
 		n = len(v)
-		size = maxInt32Bulk * len(v)
+		size = mulSize(maxInt32Bulk, len(v))
 	case []int64:
+		if len(v) >= maxCmdLen {
+			return 0, 0, errCmdTooMany
+		}
 		n = len(v)
-		size = maxIntBulk * len(v)
+		size = mulSize(maxIntBulk, len(v))
 	case []uint32:
+		if len(v) >= maxCmdLen {
+			return 0, 0, errCmdTooMany
+		}
 		n = len(v)
-		size = maxInt32Bulk * len(v)
+		size = mulSize(maxInt32Bulk, len(v))
 	case []uint64:
+		if len(v) >= maxCmdLen {
+			return 0, 0, errCmdTooMany
+		}
 		n = len(v)
-		size = maxIntBulk * len(v)
+		size = mulSize(maxIntBulk, len(v))
 	case []float32:
+		if len(v) >= maxCmdLen {
+			return 0, 0, errCmdTooMany
+		}
 		n = len(v)
-		size = maxFloatBulk * len(v)
+		size = mulSize(maxFloatBulk, len(v))
 	case []float64:
+		if len(v) >= maxCmdLen {
+			return 0, 0, errCmdTooMany
+		}
 		n = len(v)
-		size = maxFloatBulk * len(v)
+		size = mulSize(maxFloatBulk, len(v))
 	case []any:
 		if depth >= maxArgDepth {
-			return 0, 0, ErrInvalidArgType
+			return 0, 0, errBadArg
 		}
 		for _, elem := range v {
 			cn, cs, err := argInfoElem(elem, depth+1)
 			if err != nil {
 				return 0, 0, err
 			}
-			n += cn
-			size += cs
-		}
-	case map[string]string:
-		n = 2 * len(v)
-		for k, val := range v {
-			size += bulkSize(len(k)) + bulkSize(len(val))
-		}
-	case map[string][]byte:
-		n = 2 * len(v)
-		for k, val := range v {
-			size += bulkSize(len(k)) + bulkSize(len(val))
-		}
-	case map[string]int:
-		n = 2 * len(v)
-		for k := range v {
-			size += bulkSize(len(k)) + maxIntBulk
-		}
-	case map[string]int64:
-		n = 2 * len(v)
-		for k := range v {
-			size += bulkSize(len(k)) + maxIntBulk
-		}
-	case map[string]float64:
-		n = 2 * len(v)
-		for k := range v {
-			size += bulkSize(len(k)) + maxFloatBulk
-		}
-	case map[string]any:
-		n = 2 * len(v)
-		for k, val := range v {
-			vsz, err := scalarArgSize(val)
-			if err != nil {
-				return 0, 0, err
+			if cn >= maxCmdLen-n {
+				return 0, 0, errCmdTooMany
 			}
-			size += bulkSize(len(k)) + vsz
+			n += cn
+			size = addSize(size, cs)
 		}
 	default:
-		if b, ok := basicOf(a); ok {
-			return 1, b.size(), nil
-		}
-		return 0, 0, ErrInvalidArgType
+		return 0, 0, errBadArg
 	}
 	return n, size, nil
 }
 
-func argInfoElem(a any, depth int) (int, int, error) {
-	if sz, ok := plainArgSize(a); ok {
+func argInfoElem(a any, depth int) (n, size int, err error) {
+	if sz, ok, err := plainArgSize(a); ok {
+		if err != nil {
+			return 0, 0, err
+		}
 		return 1, sz, nil
 	}
 	if s, ok := a.([]string); ok {
+		if len(s) >= maxCmdLen {
+			return 0, 0, errCmdTooMany
+		}
 		size := 0
 		for _, x := range s {
-			size += bulkSize(len(x))
+			if len(x) > maxCmdLen {
+				return 0, 0, errBulkTooLarge
+			}
+			size = addSize(size, bulkSize(len(x)))
 		}
 		return len(s), size, nil
 	}
 	return argInfoExtra(a, depth)
 }
 
-func scalarArgSize(a any) (int, error) {
-	if sz, ok := plainArgSize(a); ok {
-		return sz, nil
-	}
-	if b, ok := basicOf(a); ok {
-		return b.size(), nil
-	}
-	return 0, ErrInvalidArgType
-}
-
-// plainArgSize returns the size bound of a scalar of a type the type switches list.
-func plainArgSize(a any) (int, bool) {
+// plainArgSize returns the size bound of a, if it is a scalar argument
+// other than Seconds or Milliseconds.
+func plainArgSize(a any) (int, bool, error) {
 	switch v := a.(type) {
 	case string:
-		return bulkSize(len(v)), true
+		if len(v) > maxCmdLen {
+			return 0, true, errBulkTooLarge
+		}
+		return bulkSize(len(v)), true, nil
 	case []byte:
-		return bulkSize(len(v)), true
+		if len(v) > maxCmdLen {
+			return 0, true, errBulkTooLarge
+		}
+		return bulkSize(len(v)), true, nil
 	case bool:
-		return maxBoolBulk, true
+		return maxBoolBulk, true, nil
 	case int, int64, uint, uint64:
-		return maxIntBulk, true
+		return maxIntBulk, true, nil
 	case int8, int16, int32, uint8, uint16, uint32:
-		return maxInt32Bulk, true
+		return maxInt32Bulk, true, nil
 	case float32, float64:
-		return maxFloatBulk, true
-	case time.Time:
-		return maxTimeBulk, true
+		return maxFloatBulk, true, nil
 	}
-	return 0, false
+	return 0, false, nil
 }
 
 // cmdSize returns an upper bound of the encoded size of a command,
 // given the size bound of its args from argsInfo.
 func cmdSize(cmd string, argsize int) int {
-	return argOverhead + bulkSize(len(cmd)) + argsize
+	return addSize(addSize(argOverhead, bulkSize(len(cmd))), argsize)
 }
 
 // appendCommand appends the RESP encoding of cmd and args to b.
@@ -405,8 +408,10 @@ func appendArgExtra(b []byte, a any) []byte {
 	switch v := a.(type) {
 	case flatArgs:
 		return appendArgs(b, v)
-	case time.Time:
-		return appendBulkTime(b, v)
+	case Seconds:
+		return appendBulkInt(b, int64(time.Duration(v)/time.Second))
+	case Milliseconds:
+		return appendBulkInt(b, int64(time.Duration(v)/time.Millisecond))
 	case [][]byte:
 		for _, x := range v {
 			b = appendBulkString(b, ss(x))
@@ -445,78 +450,8 @@ func appendArgExtra(b []byte, a any) []byte {
 		}
 	case []any:
 		b = appendArgs(b, v)
-	case map[string]string:
-		for k, val := range v {
-			b = appendBulkString(b, k)
-			b = appendBulkString(b, val)
-		}
-	case map[string][]byte:
-		for k, val := range v {
-			b = appendBulkString(b, k)
-			b = appendBulkString(b, ss(val))
-		}
-	case map[string]int:
-		for k, val := range v {
-			b = appendBulkString(b, k)
-			b = appendBulkInt(b, int64(val))
-		}
-	case map[string]int64:
-		for k, val := range v {
-			b = appendBulkString(b, k)
-			b = appendBulkInt(b, val)
-		}
-	case map[string]float64:
-		for k, val := range v {
-			b = appendBulkString(b, k)
-			b = appendBulkFloat(b, val, 64)
-		}
-	case map[string]any:
-		for k, val := range v {
-			b = appendBulkString(b, k)
-			b = appendScalarArg(b, val)
-		}
-	default:
-		return appendBasicArg(b, a)
 	}
 	return b
-}
-
-func appendScalarArg(b []byte, a any) []byte {
-	switch v := a.(type) {
-	case string:
-		return appendBulkString(b, v)
-	case []byte:
-		return appendBulkString(b, ss(v))
-	case bool:
-		return appendBulkBool(b, v)
-	case int:
-		return appendBulkInt(b, int64(v))
-	case int8:
-		return appendBulkInt(b, int64(v))
-	case int16:
-		return appendBulkInt(b, int64(v))
-	case int32:
-		return appendBulkInt(b, int64(v))
-	case int64:
-		return appendBulkInt(b, v)
-	case uint:
-		return appendBulkUint(b, uint64(v))
-	case uint8:
-		return appendBulkUint(b, uint64(v))
-	case uint16:
-		return appendBulkUint(b, uint64(v))
-	case uint32:
-		return appendBulkUint(b, uint64(v))
-	case uint64:
-		return appendBulkUint(b, v)
-	case float32:
-		return appendBulkFloat(b, float64(v), 32)
-	case float64:
-		return appendBulkFloat(b, v, 64)
-	case time.Time:
-		return appendBulkTime(b, v)
-	}
-	return appendBasicArg(b, a)
 }
 
 func appendBulkBool(b []byte, v bool) []byte {
@@ -546,12 +481,32 @@ func appendBulkUint(b []byte, u uint64) []byte {
 
 func appendBulkFloat(b []byte, f float64, bits int) []byte {
 	var tmp [maxNumLen]byte
-	return appendBulkString(b, ss(strconv.AppendFloat(tmp[:0], f, 'g', -1, bits)))
+	return appendBulkString(b, ss(appendFloat(tmp[:0], f, bits)))
 }
 
-func appendBulkTime(b []byte, t time.Time) []byte {
-	var tmp [maxTimeLen]byte
-	return appendBulkString(b, ss(t.AppendFormat(tmp[:0], time.RFC3339Nano)))
+// appendFloat uses the same exponent thresholds as encoding/json. In fixed
+// notation it writes whole numbers exactly: a shorter decimal that rounds
+// back to f can mean a different integer to Redis. Negative zero keeps its sign.
+func appendFloat(b []byte, f float64, bits int) []byte {
+	lower, upper := 1e-6, 1e21
+	if bits == 32 {
+		lower, upper = float64(float32(lower)), float64(float32(upper))
+	}
+	switch abs := math.Abs(f); {
+	case abs == 0:
+		if math.Signbit(f) {
+			return append(b, '-', '0')
+		}
+		return append(b, '0')
+	case abs < lower || abs >= upper:
+		return strconv.AppendFloat(b, f, 'e', -1, bits)
+	case f != math.Trunc(f):
+		return strconv.AppendFloat(b, f, 'f', -1, bits)
+	case f >= -0x1p63 && f < 0x1p63:
+		return strconv.AppendInt(b, int64(f), 10)
+	default:
+		return strconv.AppendFloat(b, f, 'f', 0, bits)
+	}
 }
 
 var cmdChunkPool = sync.Pool{
@@ -694,15 +649,6 @@ func (w *cmdWriter) writeBulkFloat(f float64, bits int) error {
 	return w.write(ss(appendBulkFloat(tmp[:0], f, bits)))
 }
 
-func (w *cmdWriter) writeBulkTime(t time.Time) error {
-	if w.buf != nil && len(w.buf)-w.n >= maxTimeBulk {
-		w.n = len(appendBulkTime(w.buf[:w.n], t))
-		return nil
-	}
-	var tmp [maxTimeBulk]byte
-	return w.write(ss(appendBulkTime(tmp[:0], t)))
-}
-
 func (w *cmdWriter) writeArgs(args []any) error {
 	for _, a := range args {
 		var err error
@@ -757,8 +703,10 @@ func (w *cmdWriter) writeArgExtra(a any) error {
 	switch v := a.(type) {
 	case flatArgs:
 		return w.writeArgs(v)
-	case time.Time:
-		return w.writeBulkTime(v)
+	case Seconds:
+		return w.writeBulkInt(int64(time.Duration(v) / time.Second))
+	case Milliseconds:
+		return w.writeBulkInt(int64(time.Duration(v) / time.Millisecond))
 	case [][]byte:
 		for _, x := range v {
 			if err := w.writeBulkString(ss(x)); err != nil {
@@ -815,100 +763,6 @@ func (w *cmdWriter) writeArgExtra(a any) error {
 		}
 	case []any:
 		return w.writeArgs(v)
-	case map[string]string:
-		for k, val := range v {
-			if err := w.writeBulkString(k); err != nil {
-				return err
-			}
-			if err := w.writeBulkString(val); err != nil {
-				return err
-			}
-		}
-	case map[string][]byte:
-		for k, val := range v {
-			if err := w.writeBulkString(k); err != nil {
-				return err
-			}
-			if err := w.writeBulkString(ss(val)); err != nil {
-				return err
-			}
-		}
-	case map[string]int:
-		for k, val := range v {
-			if err := w.writeBulkString(k); err != nil {
-				return err
-			}
-			if err := w.writeBulkInt(int64(val)); err != nil {
-				return err
-			}
-		}
-	case map[string]int64:
-		for k, val := range v {
-			if err := w.writeBulkString(k); err != nil {
-				return err
-			}
-			if err := w.writeBulkInt(val); err != nil {
-				return err
-			}
-		}
-	case map[string]float64:
-		for k, val := range v {
-			if err := w.writeBulkString(k); err != nil {
-				return err
-			}
-			if err := w.writeBulkFloat(val, 64); err != nil {
-				return err
-			}
-		}
-	case map[string]any:
-		for k, val := range v {
-			if err := w.writeBulkString(k); err != nil {
-				return err
-			}
-			if err := w.writeScalarArg(val); err != nil {
-				return err
-			}
-		}
-	default:
-		return w.writeBasicArg(a)
 	}
 	return nil
-}
-
-func (w *cmdWriter) writeScalarArg(a any) error {
-	switch v := a.(type) {
-	case string:
-		return w.writeBulkString(v)
-	case []byte:
-		return w.writeBulkString(ss(v))
-	case bool:
-		return w.writeBulkBool(v)
-	case int:
-		return w.writeBulkInt(int64(v))
-	case int8:
-		return w.writeBulkInt(int64(v))
-	case int16:
-		return w.writeBulkInt(int64(v))
-	case int32:
-		return w.writeBulkInt(int64(v))
-	case int64:
-		return w.writeBulkInt(v)
-	case uint:
-		return w.writeBulkUint(uint64(v))
-	case uint8:
-		return w.writeBulkUint(uint64(v))
-	case uint16:
-		return w.writeBulkUint(uint64(v))
-	case uint32:
-		return w.writeBulkUint(uint64(v))
-	case uint64:
-		return w.writeBulkUint(v)
-	case float32:
-		return w.writeBulkFloat(float64(v), 32)
-	case float64:
-		return w.writeBulkFloat(v, 64)
-	case time.Time:
-		return w.writeBulkTime(v)
-	}
-	return w.writeBasicArg(a)
 }

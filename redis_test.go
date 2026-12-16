@@ -6,1386 +6,795 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func TestRedis(t *testing.T) {
-	ctx := context.Background()
-	conn, err := Dial(ctx, "127.0.0.1:6379")
-	if err != nil {
-		t.Skip("redis not available:", err)
-	}
-	defer conn.Close()
-
-	if err := conn.Exec(ctx, "SET", "mykey", "myvalue", "PX", 50); err != nil {
-		t.Fatal(err)
-	}
-	b, err := conn.Bytes(ctx, "GET", "mykey")
-	if err != nil || string(b) != "myvalue" {
-		t.Fatal(string(b), err)
-	}
-	bb, err := conn.BytesSlice(ctx, "MGET", "mykey", "notexistskey")
-	if err != nil || len(bb) != 2 || string(bb[0]) != "myvalue" || bb[1] != nil {
-		t.Fatal(bb, err)
-	}
-	time.Sleep(55 * time.Millisecond)
-	if _, err := conn.String(ctx, "GET", "mykey"); err != ErrNil {
-		t.Fatalf("expect ErrNil, got %v", err)
-	}
-	_, err = conn.Bytes(ctx, "XXX", "mykey")
-	var re RedisError
-	if !errors.As(err, &re) {
-		t.Fatalf("expect RedisError, got %v", err)
-	}
-	const prefix = "redisgo:ci:"
-	_ = conn.Exec(ctx, "DEL", prefix+"ok", prefix+"num", prefix+"hash", prefix+"scan1", prefix+"scan2")
-	if ok, err := conn.OK(ctx, "SET", prefix+"ok", "1", "NX", "EX", 10); err != nil || !ok {
-		t.Fatal(ok, err)
-	}
-	if ok, err := conn.OK(ctx, "SET", prefix+"ok", "2", "NX", "EX", 10); err != nil || ok {
-		t.Fatal(ok, err)
-	}
-	if n, err := conn.Int64(ctx, "INCRBY", prefix+"num", 5); err != nil || n != 5 {
-		t.Fatal(n, err)
-	}
-	if f, err := conn.Float64(ctx, "INCRBYFLOAT", prefix+"num", 0.5); err != nil || f != 5.5 {
-		t.Fatal(f, err)
-	}
-	if exists, err := conn.Bool(ctx, "EXISTS", prefix+"num"); err != nil || !exists {
-		t.Fatal(exists, err)
-	}
-	if err := conn.Exec(ctx, "HSET", prefix+"hash", map[string]any{"a": "1", "b": 2}); err != nil {
-		t.Fatal(err)
-	}
-	if m, err := conn.StringMap(ctx, "HGETALL", prefix+"hash"); err != nil || m["a"] != "1" || m["b"] != "2" {
-		t.Fatal(m, err)
-	}
-	if err := conn.Exec(ctx, "MSET", map[string]string{prefix + "scan1": "1", prefix + "scan2": "2"}); err != nil {
-		t.Fatal(err)
-	}
-	var scanned []string
-	for k, err := range conn.ScanKeys(ctx, WithMatch(prefix+"scan*"), WithCount(10)) {
-		if err != nil {
-			t.Fatal(err)
-		}
-		scanned = append(scanned, k)
-	}
-	if len(scanned) != 2 {
-		t.Fatalf("expect 2 scanned keys, got %v", scanned)
-	}
-	sc := NewScript("return redis.call('GET', KEYS[1])")
-	var scVal float64
-	if err := conn.Scan(ctx, sc.Cmd([]string{prefix + "num"}), &scVal); err != nil || scVal != 5.5 {
-		t.Fatal(scVal, err)
-	}
-
-	// A time.Duration and a net.IP are read back as they were sent.
-	ttl, ip := 90*time.Second, net.ParseIP("192.0.2.1")
-	if err := conn.Exec(ctx, "SET", prefix+"ok", ttl, "EX", 10); err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.Exec(ctx, "DEL", prefix+"zset", prefix+"queue", prefix+"host")
-	if err := conn.Exec(ctx, "HSET", prefix+"host", "ttl", ttl, "ip", ip); err != nil {
-		t.Fatal(err)
-	}
-	var gotTTL time.Duration
-	var gotIP net.IP
-	if err := conn.Scan(ctx, Cmd("HMGET", prefix+"host", "ttl", "ip"), &gotTTL, &gotIP); err != nil || gotTTL != ttl || !gotIP.Equal(ip) {
-		t.Fatal(gotTTL, gotIP, err)
-	}
-	if s, err := conn.String(ctx, "GET", prefix+"ok"); err != nil || s != "90000000000" {
-		t.Fatal(s, err)
-	}
-
-	// Pairs in the order of the reply.
-	if err := conn.Exec(ctx, "ZADD", prefix+"zset", 2.0, "b", 1.0, "a"); err != nil {
-		t.Fatal(err)
-	}
-	var zms []ZMember
-	if err := conn.Scan(ctx, Cmd("ZRANGE", prefix+"zset", 0, -1, "WITHSCORES"), &zms); err != nil ||
-		len(zms) != 2 || zms[0] != (ZMember{"a", 1}) || zms[1] != (ZMember{"b", 2}) {
-		t.Fatal(zms, err)
-	}
-	var fvs []FieldValue
-	if err := conn.Scan(ctx, Cmd("HGETALL", prefix+"hash"), &fvs); err != nil || len(fvs) != 2 {
-		t.Fatal(fvs, err)
-	}
-	for _, fv := range fvs {
-		if fv != (FieldValue{"a", "1"}) && fv != (FieldValue{"b", "2"}) {
-			t.Fatalf("unexpected pair %+v", fv)
-		}
-	}
-	if _, err := conn.Int64(ctx, "GET", prefix+"hash"); !errors.As(err, &re) || re.Code() != "WRONGTYPE" {
-		t.Fatalf("expect WRONGTYPE, got %v", err)
-	}
-
-	// A blocking command outlasts the read timeout by its own timeout.
-	short, err := Dial(ctx, "127.0.0.1:6379", WithReadTimeout(50*time.Millisecond))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer short.Close()
-	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	start := time.Now()
-	if _, err := short.Strings(dctx, "BLPOP", prefix+"queue", "0.3"); err != ErrNil || time.Since(start) < 200*time.Millisecond {
-		t.Fatalf("BLPOP: got %v after %v", err, time.Since(start))
-	}
-	// Redis answers up to a tick late, 100ms by default: in step with the
-	// ticks after the first reply, that is how late the next ones are.
-	for range 3 {
-		if _, err := short.Strings(dctx, "BLPOP", prefix+"queue", "0.01"); err != ErrNil {
-			t.Fatalf("BLPOP: got %v", err)
-		}
-	}
-	// A MULTI that Redis rejected begins no transaction: what follows it
-	// blocks.
-	if err := short.Exec(ctx, "MULTI", "now"); !errors.As(err, &re) {
-		t.Fatalf("expect MULTI with an argument to fail, got %v", err)
-	}
-	if _, err := short.Strings(dctx, "BLPOP", prefix+"queue", "0.01"); err != ErrNil {
-		t.Fatalf("BLPOP after a rejected MULTI: got %v", err)
-	}
-	// RESET ends a transaction, for the Conn too: a Tx may follow.
-	for _, cmd := range []string{"MULTI", "RESET"} {
-		if err := short.Exec(ctx, cmd); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := short.Tx(ctx, func(tx *Tx) error { tx.Send("PING"); return nil }); err != nil {
-		t.Fatalf("Tx after RESET: got %v", err)
-	}
-	start = time.Now()
-	if err := short.Exec(ctx, "XREAD", "BLOCK", 300, "STREAMS", prefix+"stream", "$"); err != nil || time.Since(start) < 200*time.Millisecond {
-		t.Fatalf("XREAD: got %v after %v", err, time.Since(start))
-	}
-	if err := short.Exec(ctx, "PING"); err != nil {
-		t.Fatal(err)
-	}
-	// Canceling the context ends one that blocks forever.
-	cctx, ccancel := context.WithCancel(ctx)
-	time.AfterFunc(100*time.Millisecond, ccancel)
-	if _, err := short.Strings(cctx, "BLPOP", prefix+"queue", 0); err != context.Canceled || short.Err() == nil {
-		t.Fatalf("BLPOP 0: got %v, conn error %v", err, short.Err())
-	}
-
-	// Pub/Sub: a message published once Subscribe returned is received.
-	cli, err := Open("127.0.0.1:6379")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cli.Close()
-	sub, err := cli.Subscribe(dctx, prefix+"ch1", prefix+"ch2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sub.Close()
-	if n, err := conn.Int64(ctx, "PUBLISH", prefix+"ch2", "hello"); err != nil || n != 1 {
-		t.Fatal(n, err)
-	}
-	if msg, err := sub.Receive(ctx); err != nil || msg != (Message{Channel: prefix + "ch2", Payload: "hello"}) {
-		t.Fatalf("got %+v %v", msg, err)
-	}
-	// A Receive that times out leaves the Subscription good.
-	rctx, rcancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	if _, err := sub.Receive(rctx); err != context.DeadlineExceeded {
-		t.Fatalf("expect context.DeadlineExceeded, got %v", err)
-	}
-	rcancel()
-	psub, err := cli.PSubscribe(dctx, prefix+"ch*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer psub.Close()
-	if n, err := conn.Int64(ctx, "PUBLISH", prefix+"ch1", "world"); err != nil || n != 2 {
-		t.Fatal(n, err)
-	}
-	if msg, err := psub.Receive(ctx); err != nil || msg != (Message{Channel: prefix + "ch1", Pattern: prefix + "ch*", Payload: "world"}) {
-		t.Fatalf("got %+v %v", msg, err)
-	}
-	if msg, err := sub.Receive(ctx); err != nil || msg != (Message{Channel: prefix + "ch1", Payload: "world"}) {
-		t.Fatalf("got %+v %v", msg, err)
-	}
-	if st := cli.Stats(); st.Open != 0 || st.Dials != 0 {
-		t.Fatalf("a Subscription takes no pooled conn, got %+v", st)
-	}
-
-	_ = conn.Exec(ctx, "DEL", prefix+"ok", prefix+"num", prefix+"hash", prefix+"scan1", prefix+"scan2", prefix+"zset", prefix+"host")
+type onceConn struct {
+	FakeConn
+	writes   *atomic.Int32
+	writeErr error
+	readEOF  bool
+	out      []byte
 }
 
-type FakeConn struct {
-	reply  []byte
-	r      int
-	closed bool
+func (c *onceConn) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
+	c.out = append(c.out, "+OK\r\n"...)
+	return len(p), nil
 }
 
-func (c *FakeConn) Read(b []byte) (int, error) {
-	if c.closed {
-		return 0, ErrClosed
-	}
-	if len(c.reply) == 0 {
+func (c *onceConn) Read(p []byte) (int, error) {
+	if c.readEOF || len(c.out) == 0 {
 		return 0, io.EOF
 	}
-	if c.r >= len(c.reply) {
-		c.r = 0
-	}
-	n := copy(b, c.reply[c.r:])
-	c.r += n
+	n := copy(p, c.out)
+	c.out = c.out[n:]
 	return n, nil
 }
 
-type noaddr struct{}
-
-func (noaddr) Network() string { return "noaddr" }
-func (noaddr) String() string  { return "noaddr" }
-
-func (c *FakeConn) Write(b []byte) (int, error)      { return len(b), nil }
-func (c *FakeConn) Close() error                     { c.closed = true; return nil }
-func (c *FakeConn) LocalAddr() net.Addr              { return noaddr{} }
-func (c *FakeConn) RemoteAddr() net.Addr             { return noaddr{} }
-func (c *FakeConn) SetDeadline(time.Time) error      { return nil }
-func (c *FakeConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *FakeConn) SetWriteDeadline(time.Time) error { return nil }
-
-type failConn struct{ FakeConn }
-
-func (c *failConn) Write([]byte) (int, error) { return 0, errors.New("write failed") }
-
-func TestFlushErrorIsFatalAndCloseIdempotent(t *testing.T) {
-	ctx := context.Background()
-	c, _ := NewConn(&failConn{}, WithReadTimeout(0), WithWriteTimeout(0))
-	if err := c.Send(ctx, "PING"); err != nil {
-		t.Fatal(err)
+func rangeBodies[T any](seq iter.Seq2[T, error]) (n int, first error) {
+	for _, err := range seq {
+		if n++; n > 1 {
+			break
+		}
+		first = err
 	}
-	err := c.Flush(ctx)
-	if err == nil || err.Error() != "write failed" {
-		t.Fatal(err)
-	}
-	if c.Err() != err || !c.closed {
-		t.Fatalf("Flush error not recorded: err=%v closed=%v", c.Err(), c.closed)
-	}
-	if err := c.Send(ctx, "PING"); err != c.Err() {
-		t.Fatal(err)
-	}
-	if err := c.Flush(ctx); err != c.Err() {
-		t.Fatal(err)
-	}
-	// Idempotent Close returns nil even after fatal error.
-	if err := c.Close(); err != nil {
-		t.Fatalf("expect nil from Close on already-closed conn, got %v", err)
+	return n, first
+}
+
+func connScanIters(ctx context.Context) map[string]func(*Conn) error {
+	return map[string]func(*Conn) error{
+		"ScanKeys": func(c *Conn) error { return firstErr(c.ScanKeys(ctx)) },
+		"SScan":    func(c *Conn) error { return firstErr(c.SScan(ctx, "k")) },
+		"HScan":    func(c *Conn) error { return firstErr(c.HScan(ctx, "k")) },
+		"ZScan":    func(c *Conn) error { return firstErr(c.ZScan(ctx, "k")) },
 	}
 }
 
-func TestCloseDoesNotFlush(t *testing.T) {
+func TestConnCloseAndFatalError(t *testing.T) {
 	ctx := context.Background()
-	sink := new(bytes.Buffer)
-	fc := &FakeConn{}
-	c, _ := NewConn(fc, WithReadTimeout(0), WithWriteTimeout(0))
-	c.bw.Reset(sink)
-	if err := c.Send(ctx, "DEL", "important"); err != nil {
-		t.Fatal(err)
+	const wantWriteClosed = "redisgo: closed by an earlier error: write failed"
+	writeFail := func() *scriptedConn { return &scriptedConn{writeErr: errors.New("write failed")} }
+
+	c, _ := NewConn(writeFail(), WithReadTimeout(0), WithWriteTimeout(0))
+	if err := c.Pipeline(ctx, func(p Pipeline) error { p.Send(Cmd("PING")); return nil }); err == nil ||
+		err.Error() != "write failed" || c.Err() != err || !c.closed {
+		t.Fatalf("Pipeline write error: err=%v cerr=%v closed=%v", err, c.Err(), c.closed)
 	}
-	if err := c.Close(); err != nil {
-		t.Fatal(err)
+	for name, err := range map[string]error{
+		"Exec":     c.Exec(ctx, Cmd("PING")),
+		"String":   func() error { _, e := c.String(ctx, Cmd("GET", "k")); return e }(),
+		"Tx":       c.Tx(ctx, func(Tx) error { return nil }),
+		"Pipeline": c.Pipeline(ctx, func(Pipeline) error { return nil }),
+		"Watch":    c.Watch(ctx, []string{"k"}, func(*Conn) error { return nil }),
+	} {
+		if !errors.Is(err, ErrClosed) || err == c.Err() || err.Error() != wantWriteClosed {
+			t.Fatalf("%s: got %v", name, err)
+		}
 	}
-	if sink.Len() != 0 {
-		t.Fatalf("Close MUST NOT flush buffered commands: wrote %q", sink.String())
+	mustNoErr(t, c.Close())
+
+	cPipe, _ := NewConn(writeFail(), WithReadTimeout(0), WithWriteTimeout(0))
+	err := cPipe.Pipeline(ctx, func(p Pipeline) error {
+		p.Send(Cmd("PING"))
+		p.Send(Cmd("PING"))
+		if _, err := p.RecvString(); err == nil || err.Error() != "write failed" {
+			t.Fatalf("RecvString: %v", err)
+		}
+		for name, got := range map[string]error{"Skip": p.Skip(0), "Drain": p.Drain()} {
+			if !errors.Is(got, ErrClosed) || got.Error() != wantWriteClosed {
+				t.Fatalf("%s: %v", name, got)
+			}
+		}
+		return nil
+	})
+	if !errors.Is(err, ErrClosed) || err.Error() != wantWriteClosed {
+		t.Fatalf("Pipeline: %v", err)
 	}
-	if !fc.closed {
-		t.Fatal("Close did not close underlying net.Conn")
+
+	cTx, _ := NewConn(writeFail(), WithReadTimeout(0), WithWriteTimeout(0), WithWriteBuffer(16))
+	var discard error
+	_ = cTx.Tx(ctx, func(tx Tx) error {
+		tx.Send(Cmd("SET", "k", strings.Repeat("v", 64)))
+		discard = tx.Discard()
+		return nil
+	})
+	if !errors.Is(discard, ErrClosed) || discard.Error() != wantWriteClosed {
+		t.Fatalf("Discard: %v", discard)
 	}
-	// Second Close is a no-op returning nil.
-	if err := c.Close(); err != nil {
-		t.Fatalf("second Close expect nil, got %v", err)
+
+	cp, _ := NewConn(discardPipe(t))
+	defer cp.Close()
+	dctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	if err := cp.Exec(dctx, Cmd("PING")); err != context.DeadlineExceeded || cp.Err() != context.DeadlineExceeded {
+		t.Fatalf("timeout: err=%v cerr=%v", err, cp.Err())
 	}
-	if err := c.Send(ctx, "PING"); err != ErrClosed {
-		t.Fatalf("Send after Close expect ErrClosed, got %v", err)
+	for range 2 {
+		if err := cp.Exec(ctx, Cmd("PING")); !errors.Is(err, ErrClosed) || errors.Is(err, context.DeadlineExceeded) ||
+			err.Error() != "redisgo: closed by an earlier error: context deadline exceeded" {
+			t.Fatalf("after timeout: %v", err)
+		}
 	}
-	if c.NetConn() != fc {
-		t.Fatal("NetConn mismatch")
+
+	sink, fc := new(bytes.Buffer), &FakeConn{reply: []byte("+OK\r\n")}
+	c2, _ := NewConn(fc, WithReadTimeout(0), WithWriteTimeout(0))
+	c2.bw.Reset(sink)
+	mustNoErr(t, sendRaw(c2, "DEL", "important"))
+	if err := c2.Close(); err != nil || sink.Len() != 0 || !fc.closed {
+		t.Fatalf("Close: err=%v sink=%q closed=%v", err, sink.String(), fc.closed)
+	}
+	if c2.Close() != nil || c2.Exec(ctx, Cmd("PING")) != ErrClosed || c2.NetConn() != fc {
+		t.Fatal("after Close mismatch")
 	}
 	var nilConn *Conn
 	if nilConn.NetConn() != nil || nilConn.Close() != nil || nilConn.Err() != ErrClosed {
-		t.Fatal("nil Conn behavior mismatch")
+		t.Fatal("nil Conn mismatch")
+	}
+
+	broken := newTestConn("", 0)
+	_ = broken.Exec(ctx, Cmd("PING"))
+	var kept *Conn
+	pool := openFakeClient(t, "+OK\r\n")
+	_ = pool.WithConn(ctx, func(conn *Conn) error { kept = conn; return nil })
+	cctx, ccancel := context.WithCancel(ctx)
+	ccancel()
+	for name, conn := range map[string]*Conn{"closed": c2, "broken": broken, "returned": kept} {
+		if err := conn.Exec(cctx, Cmd("PING")); !errors.Is(err, ErrClosed) {
+			t.Errorf("%s canceled ctx: %v", name, err)
+		}
 	}
 }
 
-func TestConnPendingRejectsSyncCommands(t *testing.T) {
+func TestCommandSentOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(*onceConn)
+	}{
+		{"write", func(c *onceConn) { c.writeErr = errors.New("broken pipe") }},
+		{"read", func(c *onceConn) { c.readEOF = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dials, writes atomic.Int32
+			var conns []*onceConn
+			cli, _ := Open("", WithDialer(func(context.Context) (*Conn, error) {
+				dials.Add(1)
+				c := &onceConn{writes: &writes}
+				conns = append(conns, c)
+				return NewConn(c, WithReadTimeout(0), WithWriteTimeout(0))
+			}))
+			defer cli.Close()
+			ctx := context.Background()
+			mustNoErr(t, cli.Exec(ctx, Cmd("SET", "k", "v")))
+			tc.fail(conns[0])
+			if cli.Exec(ctx, Cmd("SET", "k", "v")) == nil || dials.Load() != 1 || writes.Load() != 2 {
+				t.Fatalf("dials=%d writes=%d, want 1 and 2", dials.Load(), writes.Load())
+			}
+		})
+	}
+}
+
+func TestConnPendingAndCallbacks(t *testing.T) {
 	ctx := context.Background()
+	checkConnPending := func(where string, conn *Conn, names ...string) {
+		t.Helper()
+		calls := map[string]func() error{
+			"Exec":      func() error { return conn.Exec(ctx, Cmd("PING")) },
+			"String":    func() error { _, err := conn.String(ctx, Cmd("GET", "k")); return err },
+			"WithReply": func() error { return conn.WithReply(ctx, Cmd("GET", "k"), func(*Reply) error { return nil }) },
+			"Pipeline":  func() error { return conn.Pipeline(ctx, func(Pipeline) error { return nil }) },
+			"Tx":        func() error { return conn.Tx(ctx, func(Tx) error { return nil }) },
+			"Watch":     func() error { return conn.Watch(ctx, []string{"k"}, func(*Conn) error { return nil }) },
+		}
+		for _, n := range names {
+			if err := calls[n](); err != ErrPending {
+				t.Errorf("%s inside %s: got %v, want ErrPending", n, where, err)
+			}
+		}
+	}
+
 	c := newTestConn("+OK\r\n+PONG\r\n", 0)
-	if err := c.Send(ctx, "PING"); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Exec(ctx, "PING"); err != ErrPending {
-		t.Fatalf("Exec with c.pd>0 expect ErrPending, got %v", err)
-	}
-	if _, err := c.String(ctx, "PING"); err != ErrPending {
-		t.Fatalf("String with c.pd>0 expect ErrPending, got %v", err)
-	}
-	if err := c.Tx(ctx, func(tx *Tx) error { return nil }); err != ErrPending {
-		t.Fatalf("Tx with c.pd>0 expect ErrPending, got %v", err)
-	}
-	// Reading the pending reply via RecvReply restores sync usage.
-	if err := c.RecvReply(ctx, func(r *Reply) error { return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if s, err := c.String(ctx, "PING"); err != nil || s != "PONG" {
-		t.Fatalf("after draining pending: %q %v", s, err)
-	}
-}
-
-func TestConnRecvReplyContextCancel(t *testing.T) {
-	client, server := net.Pipe()
-	defer server.Close()
-	c, err := NewConn(client, WithReadTimeout(0), WithWriteTimeout(0))
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer c.Close()
+	mustNoErr(t, c.Pipeline(ctx, func(p Pipeline) error {
+		p.Send(Cmd("PING"))
+		checkConnPending("Pipeline", c, "Exec", "String", "Tx", "Watch")
+		return p.RecvReply(func(*Reply) error { return nil })
+	}))
+	if s, err := c.String(ctx, Cmd("PING")); err != nil || s != "PONG" {
+		t.Fatalf("after pipeline: %q %v", s, err)
+	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		cancel()
-	}()
-	err = c.RecvReply(ctx, func(r *Reply) error {
-		t.Fatal("should not invoke callback on canceled read")
+	c2, _ := NewConn(&FakeConn{reply: []byte("$1\r\na\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
+	defer c2.Close()
+	cctx, ccancel := context.WithCancel(ctx)
+	defer ccancel()
+	inside := func(name string) func(*Reply) error {
+		return func(r *Reply) error {
+			checkConnPending(name, c2, "String", "Exec", "WithReply", "Pipeline", "Tx", "Watch")
+			if raw, err := r.RawBytes(); err != nil || string(raw) != "a" {
+				return fmt.Errorf("%s raw=%q err=%v", name, raw, err)
+			}
+			return nil
+		}
+	}
+	for _, rctx := range []context.Context{ctx, cctx} {
+		mustNoErr(t, c2.WithReply(rctx, Cmd("GET", "k"), inside("WithReply")))
+		mustNoErr(t, c2.Pipeline(rctx, func(p Pipeline) error { p.Send(Cmd("GET", "k")); return p.RecvReply(inside("RecvReply")) }))
+	}
+	if s, err := c2.String(ctx, Cmd("GET", "k")); err != nil || s != "a" {
+		t.Fatalf("after callback: %q %v", s, err)
+	}
+
+	mustNoErr(t, c2.Pipeline(ctx, func(p Pipeline) error {
+		p.Send(Cmd("GET", "k"))
+		p.Send(Cmd("GET", "k"))
+		for _, wantLen := range []int{1, 0} {
+			mustNoErr(t, p.RecvReply(func(r *Reply) error {
+				_, rsErr := p.RecvString()
+				mustErrIs(t, rsErr, ErrPending)
+				mustErrIs(t, p.Skip(1), ErrPending)
+				if wantLen == 1 {
+					mustErrIs(t, p.Drain(), ErrPending)
+					if s, err := r.String(); err != nil || s != "a" || p.Len() != wantLen {
+						t.Errorf("reply: %q err=%v len=%d", s, err, p.Len())
+					}
+				}
+				return nil
+			}))
+		}
 		return nil
-	})
-	if err != context.Canceled {
-		t.Fatalf("expect context.Canceled, got %v", err)
+	}))
+
+	dctx, dcancel := context.WithTimeout(ctx, time.Hour)
+	defer dcancel()
+	cp := newTestConn(tstr("first")+tstr("second")+tstr("third"), 0)
+	defer cp.Close()
+	recovered := catchPanic(func() { _ = cp.WithReply(dctx, Cmd("GET", "k1"), func(*Reply) error { panic("boom-withreply") }) })
+	if recovered != "boom-withreply" || cp.br.hasLimit {
+		t.Fatalf("panic=%v hasLimit=%v", recovered, cp.br.hasLimit)
+	}
+	if s, err := cp.String(ctx, Cmd("GET", "k2")); err != nil || s != "second" {
+		t.Fatalf("after panic: %q %v", s, err)
+	}
+	mustErrIs(t, cp.WithReply(dctx, Cmd("GET", "k3"), func(*Reply) error { return os.ErrDeadlineExceeded }), os.ErrDeadlineExceeded)
+
+	tc := newTestConn("+OK\r\n+QUEUED\r\n*1\r\n:1\r\n", 0)
+	defer tc.Close()
+	mustNoErr(t, tc.Tx(ctx, func(tx Tx) error {
+		tx.Send(Cmd("INCR", "k"))
+		checkConnPending("Tx", tc, "Exec", "WithReply", "Pipeline")
+		if tx.Len() != 1 || tc.pd != 2 || tc.writes != 0 {
+			t.Errorf("len=%d pd=%d writes=%d", tx.Len(), tc.pd, tc.writes)
+		}
+		err := tx.ExecReply(func(r *Reply) error {
+			checkConnPending("ExecReply", tc, "Exec", "Pipeline")
+			if aa, aerr := r.Array(); aerr != nil || len(aa) != 1 {
+				return fmt.Errorf("ExecReply: %v %v", aa, aerr)
+			}
+			return nil
+		})
+		checkConnPending("post-ExecReply", tc, "Tx", "Exec", "Pipeline")
+		return err
+	}))
+
+	mustErrIs(t, tc.Pipeline(ctx, func(tp Pipeline) error {
+		tp.Send(Cmd("PING"))
+		tc.Close()
+		mustErrIs(t, tc.Exec(ctx, Cmd("PING")), ErrClosed)
+		_, sErr := tc.String(ctx, Cmd("GET", "k"))
+		mustErrIs(t, sErr, ErrClosed)
+		return nil
+	}), ErrClosed)
+
+	for _, fn := range []func(Pipeline) error{
+		func(p Pipeline) error { _, err := p.RecvString(); return err },
+		func(p Pipeline) error { _, err := p.RecvBytes(); return err },
+		func(p Pipeline) error { _, err := p.RecvAppendBytes(nil); return err },
+		func(p Pipeline) error { return p.RecvReply(func(*Reply) error { return nil }) },
+	} {
+		conn := newTestConn("$3\r\nab", 1)
+		pending := 0
+		err := conn.Pipeline(ctx, func(pipe Pipeline) error { pipe.Send(Cmd("GET", "k")); e := fn(pipe); pending = conn.pd; return e })
+		conn.Close()
+		if !errors.Is(err, io.EOF) || pending != 1 {
+			t.Fatalf("truncated: err=%v pd=%d", err, pending)
+		}
 	}
 }
 
-func TestConnExecNilAndAppendBytesNoAlloc(t *testing.T) {
+func TestConnExecNilAndBytes(t *testing.T) {
 	ctx := context.Background()
-	// Exec ignores nil reply ($-1 / *-1).
-	cNil := newTestConn("$-1\r\n*-1\r\n", 0)
-	if err := cNil.Exec(ctx, "GET", "missing"); err != nil {
-		t.Fatalf("Exec on $-1 expect nil, got %v", err)
-	}
-	if err := cNil.Exec(ctx, "EXEC"); err != nil {
-		t.Fatalf("Exec on *-1 expect nil, got %v", err)
-	}
 
-	// AppendBytes achieves 0 allocs with reused dst.
+	cNil := newTestConn("$-1\r\n*-1\r\n$-1\r\n*-1\r\n"+strings.Repeat("$-1\r\n", 8), 0)
+	defer cNil.Close()
+	for _, cmd := range []Command{Cmd("SET", "k", "v", "NX"), Cmd("BLPOP", "q", 1), Cmd("SET", "k", "v", "XX"), Cmd("BRPOP", "q", 1)} {
+		mustErrIs(t, cNil.Exec(ctx, cmd), ErrNil)
+	}
+	for _, name := range []string{"EVAL", "evalsha", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO"} {
+		mustNoErr(t, cNil.Exec(ctx, Cmd(name, "f", 0)))
+	}
+	mustNoErr(t, cNil.Exec(ctx, Cmd("EVAL", "redis.call('PING')", 0)))
+	mustNoErr(t, cNil.Exec(ctx, NewScript("redis.call('PING')").Cmd(nil)))
+
+	const nestedErr = "*2\r\n:1\r\n*1\r\n-ERR nested\r\n"
+	cErr := newTestConn(nestedErr, 0)
+	defer cErr.Close()
+	mustErrIs(t, cErr.Exec(ctx, Cmd("EVAL", "return 1", 0)), RedisError("ERR nested"))
+	cli, _ := scriptedClient(t, nestedErr)
+	mustErrIs(t, cli.Exec(ctx, Cmd("EVAL", "return 1", 0)), RedisError("ERR nested"))
+
 	c, _ := NewConn(&FakeConn{reply: []byte(tstr("hello-world"))}, WithReadTimeout(0), WithWriteTimeout(0))
+	defer c.Close()
 	dst := make([]byte, 0, 32)
-	allocs := testing.AllocsPerRun(200, func() {
+	if allocs := testing.AllocsPerRun(200, func() {
 		var err error
-		dst, err = c.AppendBytes(ctx, dst[:0], "GET", "k")
-		if err != nil || string(dst) != "hello-world" {
+		if dst, err = c.AppendBytes(ctx, dst[:0], Cmd("GET", "k")); err != nil || string(dst) != "hello-world" {
 			t.Fatal(string(dst), err)
 		}
-	})
-	if allocs != 0 {
-		t.Fatalf("AppendBytes reused dst expect 0 allocs, got %v", allocs)
+	}); allocs != 0 {
+		t.Fatalf("AppendBytes allocs=%v", allocs)
 	}
-
-	// Bytes returns safe independent copy (mutating does not corrupt subsequent reads).
-	b1, err := c.Bytes(ctx, "GET", "k")
-	if err != nil || string(b1) != "hello-world" {
-		t.Fatal(string(b1), err)
-	}
+	b1, err := c.Bytes(ctx, Cmd("GET", "k"))
+	mustNoErr(t, err)
 	b1[0] = 'X'
-	b2, err := c.Bytes(ctx, "GET", "k")
-	if err != nil || string(b2) != "hello-world" {
-		t.Fatalf("Bytes aliased buffer: b2=%q", b2)
+	if b2, err := c.Bytes(ctx, Cmd("GET", "k")); err != nil || string(b2) != "hello-world" {
+		t.Fatalf("Bytes aliased: %q %v", b2, err)
+	}
+
+	cNilBytes := newTestConn(strings.Repeat("$-1\r\n", 4), 0)
+	defer cNilBytes.Close()
+	for name, err := range map[string]error{
+		"Bytes":       func() error { _, e := cNilBytes.Bytes(ctx, Cmd("GET", "k")); return e }(),
+		"AppendBytes": func() error { _, e := cNilBytes.AppendBytes(ctx, nil, Cmd("GET", "k")); return e }(),
+		"RecvBytes": func() error {
+			return cNilBytes.Pipeline(ctx, func(p Pipeline) error { p.Send(Cmd("GET", "k")); _, e := p.RecvBytes(); return e })
+		}(),
+		"RecvAppendBytes": func() error {
+			return cNilBytes.Pipeline(ctx, func(p Pipeline) error { p.Send(Cmd("GET", "k")); _, e := p.RecvAppendBytes(nil); return e })
+		}(),
+	} {
+		if err != ErrNil {
+			t.Errorf("%s nil: %v", name, err)
+		}
 	}
 }
 
-func TestConnScanIteratorsAndOptions(t *testing.T) {
+func TestLargeReplies(t *testing.T) {
 	ctx := context.Background()
-	// ScanKeys with Match, Count, Type.
-	sc := &scriptedConn{chunkConn: chunkConn{data: []byte(
-		tcmd(tstr("10"), tcmd(tstr("k1"), tstr("k2"))) +
-			tcmd(tstr("0"), tcmd(tstr("k3"))),
-	)}}
+	payload := strings.Repeat("0123456789abcdef", 8<<10)
+	bulk := tstr(payload)
+
+	c := newTestConn(bulk+bulk+bulk+"+PONG\r\n", 137)
+	defer c.Close()
+	if b, err := c.Bytes(ctx, Cmd("GET", "b1")); err != nil || string(b) != payload || len(c.br.b) != c.br.sz {
+		t.Fatalf("Bytes large: %d %v %d", len(b), err, len(c.br.b))
+	}
+	if s, err := c.String(ctx, Cmd("GET", "b2")); err != nil || s != payload || len(c.br.b) != c.br.sz {
+		t.Fatalf("String large: %d %v %d", len(s), err, len(c.br.b))
+	}
+	dst := append(make([]byte, 0, 4+len(payload)), "pre:"...)
+	if dst, err := c.AppendBytes(ctx, dst, Cmd("GET", "b3")); err != nil || string(dst) != "pre:"+payload {
+		t.Fatalf("AppendBytes large: %d %v", len(dst), err)
+	}
+	if pong, err := c.String(ctx, Cmd("PING")); err != nil || pong != "PONG" {
+		t.Fatalf("trailing PING: %q %v", pong, err)
+	}
+
+	cPipe := newTestConn(bulk+bulk+bulk+"+OK\r\n", 509)
+	defer cPipe.Close()
+	buf := make([]byte, 0, len(payload))
+	mustNoErr(t, cPipe.Pipeline(ctx, func(pipe Pipeline) error {
+		for range 4 {
+			pipe.Send(Cmd("GET", "a"))
+		}
+		pb, err1 := pipe.RecvBytes()
+		ps, err2 := pipe.RecvString()
+		pa, err3 := pipe.RecvAppendBytes(buf[:0])
+		ok, err4 := pipe.RecvOK()
+		if err1 != nil || string(pb) != payload || err2 != nil || ps != payload || err3 != nil || string(pa) != payload || err4 != nil || !ok {
+			t.Fatalf("pipe large: %v %v %v %v %t", err1, err2, err3, err4, ok)
+		}
+		return nil
+	}))
+
+	prefix := []byte("keep")
+	for _, tc := range []struct {
+		wire string
+		want error
+	}{{bulk[:len(bulk)-100], io.EOF}, {bulk[:len(bulk)-2] + "XX", ErrProtocol}} {
+		cBad := newTestConn(tc.wire, 0)
+		if got, err := cBad.AppendBytes(ctx, prefix, Cmd("GET", "t")); err != tc.want || string(got) != "keep" || cBad.Err() != tc.want {
+			t.Fatalf("want %v: %q %v %v", tc.want, got, err, cBad.Err())
+		}
+		cBad.Close()
+	}
+
+	const edge = 128<<10 - len("$131062\r\n") - 1
+	for _, tc := range []struct{ n, rbuf int }{{64<<10 + 1, 0}, {64<<10 + minReadBufferSize, 0}, {maxReuseBuf, 0}, {edge, 128 << 10}} {
+		val := strings.Repeat("x", tc.n)
+		opts := []ConnOption{WithReadTimeout(0), WithWriteTimeout(0)}
+		if tc.rbuf > 0 {
+			opts = append(opts, WithReadBuffer(tc.rbuf))
+		}
+		cb, _ := NewConn(&FakeConn{reply: []byte("$" + strconv.Itoa(tc.n) + "\r\n" + val + "\r\n")}, opts...)
+		b := make([]byte, 0, tc.n)
+		if allocs := testing.AllocsPerRun(20, func() {
+			var err error
+			if b, err = cb.AppendBytes(ctx, b[:0], Cmd("GET", "k")); err != nil || string(b) != val {
+				t.Fatalf("n=%d AppendBytes: %d %v", tc.n, len(b), err)
+			}
+		}); allocs != 0 || (tc.rbuf > 0 && len(cb.br.b) != tc.rbuf) {
+			t.Fatalf("n=%d AppendBytes allocs=%v buflen=%d", tc.n, allocs, len(cb.br.b))
+		}
+		if tc.rbuf == 0 {
+			if allocs := testing.AllocsPerRun(20, func() {
+				if s, err := cb.String(ctx, Cmd("GET", "k")); err != nil || s != val {
+					t.Fatalf("n=%d String: %d %v", tc.n, len(s), err)
+				}
+			}); allocs != 1 {
+				t.Fatalf("n=%d String allocs=%v", tc.n, allocs)
+			}
+		}
+		cb.Close()
+	}
+
+	bigArr := strings.Repeat("x", 256<<10)
+	cDrop := newTestConn("*1\r\n"+tstr(bigArr), 0)
+	defer cDrop.Close()
+	if v, err := cDrop.Strings(ctx, Cmd("LRANGE", "k", 0, -1)); err != nil || len(v) != 1 || v[0] != bigArr || len(cDrop.br.b) > maxReuseBuf {
+		t.Fatalf("drop buf: %d %v %d", len(v), err, len(cDrop.br.b))
+	}
+
+	if addSize(math.MaxInt-10, 20) != math.MaxInt || addSize(10, -5) != math.MaxInt ||
+		mulSize(maxIntBulk, math.MaxInt/maxIntBulk+1) != math.MaxInt ||
+		bulkSize(math.MaxInt-1) != math.MaxInt || cmdSize("SET", math.MaxInt-1) != math.MaxInt {
+		t.Fatal("size saturation failed")
+	}
+	chunk := strings.Repeat("x", 1<<20)
+	hugeArgs := make([]any, 4200)
+	for i := range hugeArgs {
+		hugeArgs[i] = chunk
+	}
+	if _, sz, err := argsInfo(hugeArgs); err != nil || sz < maxCmdBuf || cmdSize("MSET", sz) < maxCmdBuf {
+		t.Fatalf("argsInfo overflow: sz=%d cmdSize=%d err=%v", sz, cmdSize("MSET", sz), err)
+	}
+}
+
+func TestConnScanIterators(t *testing.T) {
+	ctx := context.Background()
+
+	sc := &scriptedConn{data: []byte(tcmd(tstr("10"), tcmd(tstr("k1"), tstr("k2"))) + tcmd(tstr("0"), tcmd(tstr("k3"))))}
 	c, _ := NewConn(sc, WithReadTimeout(0), WithWriteTimeout(0))
-	var keys []string
-	for k, err := range c.ScanKeys(ctx, WithMatch("k*"), WithCount(50), WithType("string")) {
-		if err != nil {
-			t.Fatal(err)
-		}
-		keys = append(keys, k)
-	}
-	if len(keys) != 3 || keys[0] != "k1" || keys[2] != "k3" {
-		t.Fatalf("ScanKeys got %v", keys)
-	}
-	if !strings.Contains(sc.written.String(), tstr("TYPE")+tstr("string")) {
-		t.Fatalf("ScanKeys did not send TYPE: %q", sc.written.String())
+	defer c.Close()
+	if keys := collectSeq(t, c.ScanKeys(ctx, WithMatch("k*"), WithCount(50), WithType("string"))); len(keys) != 3 || keys[0] != "k1" || keys[2] != "k3" ||
+		!strings.Contains(sc.written.String(), tstr("TYPE")+tstr("string")) {
+		t.Fatalf("ScanKeys: %v sent=%q", keys, sc.written.String())
 	}
 
-	// SScan, HScan, ZScan.
 	cS := newTestConn(tcmd(tstr("0"), tcmd(tstr("m1"), tstr("m2"))), 0)
-	var members []string
-	for m, err := range cS.SScan(ctx, "myset", WithMatch("m*")) {
-		if err != nil {
-			t.Fatal(err)
-		}
-		members = append(members, m)
-	}
-	if len(members) != 2 || members[1] != "m2" {
-		t.Fatalf("SScan got %v", members)
-	}
-	// WithType rejected on SScan/HScan/ZScan, and a negative count anywhere.
-	for _, err := range cS.SScan(ctx, "myset", WithType("set")) {
-		if !errors.Is(err, ErrInvalidArgType) {
-			t.Fatalf("expect ErrInvalidArgType when WithType is passed to SScan, got %v", err)
-		}
-	}
-	for _, err := range cS.ScanKeys(ctx, WithCount(-1)) {
-		if !errors.Is(err, ErrInvalidArgType) {
-			t.Fatalf("expect ErrInvalidArgType for a negative count, got %v", err)
-		}
-	}
-
 	cH := newTestConn(tcmd(tstr("0"), tcmd(tstr("f1"), tstr("v1"), tstr("f2"), tstr("v2"))), 0)
-	var fvs []FieldValue
-	for fv, err := range cH.HScan(ctx, "myhash", WithCount(10)) {
-		if err != nil {
-			t.Fatal(err)
-		}
-		fvs = append(fvs, fv)
-	}
-	if len(fvs) != 2 || fvs[0] != (FieldValue{"f1", "v1"}) || fvs[1] != (FieldValue{"f2", "v2"}) {
-		t.Fatalf("HScan got %+v", fvs)
-	}
-
 	cZ := newTestConn(tcmd(tstr("0"), tcmd(tstr("u1"), tstr("1.5"), tstr("u2"), tstr("-2.25"))), 0)
-	var zms []ZMember
-	for zm, err := range cZ.ZScan(ctx, "myzset") {
-		if err != nil {
-			t.Fatal(err)
+	defer cS.Close()
+	defer cH.Close()
+	defer cZ.Close()
+	if members := collectSeq(t, cS.SScan(ctx, "myset", WithMatch("m*"))); len(members) != 2 || members[1] != "m2" {
+		t.Fatalf("SScan: %v", members)
+	}
+	if err := firstErr(cS.ScanKeys(ctx, WithCount(-1))); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("negative WithCount: %v", err)
+	}
+	if fvs := collectSeq(t, cH.HScan(ctx, "myhash", WithCount(10))); len(fvs) != 2 || fvs[0] != (FieldValue{"f1", "v1"}) || fvs[1] != (FieldValue{"f2", "v2"}) {
+		t.Fatalf("HScan: %+v", fvs)
+	}
+	if zms := collectSeq(t, cZ.ZScan(ctx, "myzset")); len(zms) != 2 || zms[0] != (ZMember{"u1", 1.5}) || zms[1] != (ZMember{"u2", -2.25}) {
+		t.Fatalf("ZScan: %+v", zms)
+	}
+
+	const page = "*2\r\n$1\r\n1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n"
+	for name, tc := range map[string]struct {
+		reply string
+		want  error
+	}{"error reply": {"-ERR boom\r\n", RedisError("ERR boom")}, "invalid page": {"+OK\r\n", ErrProtocol}} {
+		replies := tc.reply + strings.Repeat(page, 4)
+		for it, run := range map[string]func(*Client, *Conn) (int, error){
+			"Client.ScanKeys": func(cl *Client, _ *Conn) (int, error) { return rangeBodies(cl.ScanKeys(ctx)) },
+			"Client.SScan":    func(cl *Client, _ *Conn) (int, error) { return rangeBodies(cl.SScan(ctx, "k")) },
+			"Client.HScan":    func(cl *Client, _ *Conn) (int, error) { return rangeBodies(cl.HScan(ctx, "k")) },
+			"Client.ZScan":    func(cl *Client, _ *Conn) (int, error) { return rangeBodies(cl.ZScan(ctx, "k")) },
+			"Conn.ScanKeys":   func(_ *Client, cn *Conn) (int, error) { return rangeBodies(cn.ScanKeys(ctx)) },
+			"Conn.SScan":      func(_ *Client, cn *Conn) (int, error) { return rangeBodies(cn.SScan(ctx, "k")) },
+			"Conn.HScan":      func(_ *Client, cn *Conn) (int, error) { return rangeBodies(cn.HScan(ctx, "k")) },
+			"Conn.ZScan":      func(_ *Client, cn *Conn) (int, error) { return rangeBodies(cn.ZScan(ctx, "k")) },
+		} {
+			cl, _ := scriptedClient(t, replies)
+			cn := newTestConn(replies, 0)
+			if n, err := run(cl, cn); n != 1 || err != tc.want {
+				t.Errorf("%s %s: bodies=%d err=%v", it, name, n, err)
+			}
+			cn.Close()
 		}
-		zms = append(zms, zm)
 	}
-	if len(zms) != 2 || zms[0] != (ZMember{"u1", 1.5}) || zms[1] != (ZMember{"u2", -2.25}) {
-		t.Fatalf("ZScan got %+v", zms)
+
+	for name, reply := range map[string]string{
+		"nil": "*-1\r\n", "status": "+OK\r\n", "no pair": "*1\r\n" + tstr("0"),
+		"three elements": "*3\r\n$1\r\n0\r\n*0\r\n$5\r\nextra\r\n",
+		"cursor no num":  "*2\r\n" + tstr("x") + "*0\r\n", "items no array": "*2\r\n" + tstr("0") + tstr("a"),
+		"nil item":  "*2\r\n" + tstr("0") + "*2\r\n$-1\r\n" + tstr("a"),
+		"odd pairs": "*2\r\n" + tstr("0") + "*1\r\n" + tstr("a"),
+	} {
+		for iterName, scan := range connScanIters(ctx) {
+			if name == "odd pairs" && iterName != "HScan" && iterName != "ZScan" {
+				continue
+			}
+			conn := newTestConn(reply, 0)
+			if err := scan(conn); err != ErrProtocol || conn.Err() == nil {
+				t.Errorf("%s %s: err=%v closed=%t", iterName, name, err, conn.Err() != nil)
+			}
+			conn.Close()
+		}
+		if name == "odd pairs" {
+			continue
+		}
+		conn := newTestConn(reply, 0)
+		if _, _, err := conn.ScanPage(ctx, Cmd("SCAN", 0)); !errors.Is(err, ErrTypeMismatch) && err != ErrNil || conn.Err() != nil {
+			t.Errorf("ScanPage %s: err=%v closed=%t", name, err, conn.Err() != nil)
+		}
+		conn.Close()
+	}
+
+	conn := newTestConn("-WRONGTYPE no set\r\n", 0)
+	defer conn.Close()
+	if err := firstErr(conn.SScan(ctx, "k")); err != RedisError("WRONGTYPE no set") || conn.Err() != nil {
+		t.Errorf("error reply: %v", err)
+	}
+
+	for name, reply := range map[string]string{
+		"one element":  "*1\r\n-ERR nested\r\n",
+		"three elems":  "*3\r\n$1\r\n0\r\n*0\r\n-ERR nested\r\n",
+		"bad cursor":   "*2\r\n$1\r\nx\r\n-ERR nested\r\n",
+		"nil then err": "*2\r\n$1\r\n0\r\n*2\r\n$-1\r\n-ERR nested\r\n",
+		"odd then err": "*2\r\n$1\r\n0\r\n*3\r\n$1\r\na\r\n$1\r\nx\r\n-ERR nested\r\n",
+	} {
+		for iterName, scan := range connScanIters(ctx) {
+			c := newTestConn(reply, 0)
+			if err := scan(c); err != RedisError("ERR nested") || c.Err() != nil {
+				t.Errorf("%s nested %s: err=%v cerr=%v", iterName, name, err, c.Err())
+			}
+			c.Close()
+		}
+		cp := newTestConn(reply, 0)
+		if _, _, err := cp.ScanPage(ctx, Cmd("SCAN", 0)); err != RedisError("ERR nested") || cp.Err() != nil {
+			t.Errorf("ScanPage nested %s: err=%v cerr=%v", name, err, cp.Err())
+		}
+		cp.Close()
 	}
 }
-
-type deadlineConn struct {
-	chunkConn
-	rd, wd int
-}
-
-func (c *deadlineConn) SetReadDeadline(time.Time) error  { c.rd++; return nil }
-func (c *deadlineConn) SetWriteDeadline(time.Time) error { c.wd++; return nil }
 
 func TestDeadlinesOnlyWhenTouchingNetwork(t *testing.T) {
 	ctx := context.Background()
-	dc := &deadlineConn{chunkConn: chunkConn{data: []byte(strings.Repeat("+OK\r\n", 10))}}
+	dc := &scriptedConn{data: []byte(strings.Repeat("+OK\r\n", 10))}
 	c, _ := NewConn(dc, WithReadTimeout(time.Second), WithWriteTimeout(time.Second))
-	for range 10 {
-		if err := c.Send(ctx, "SET", "k", "v"); err != nil {
-			t.Fatal(err)
+	defer c.Close()
+	if err := c.Pipeline(ctx, func(p Pipeline) error {
+		for range 10 {
+			p.Send(Cmd("SET", "k", "v"))
 		}
-	}
-	if dc.wd != 0 {
-		t.Fatalf("expect no write deadline while buffering, got %d", dc.wd)
-	}
-	for range 10 {
-		if err := c.RecvReply(ctx, func(r *Reply) error { return nil }); err != nil {
-			t.Fatal(err)
+		if err := p.Err(); err != nil || len(dc.wd) != 0 {
+			return fmt.Errorf("buffered wd=%d err=%v", len(dc.wd), err)
 		}
-	}
-	if dc.wd != 1 || dc.rd != 1 {
-		t.Fatalf("expect 1 write and 1 read deadline, got %d and %d", dc.wd, dc.rd)
+		for range 10 {
+			mustNoErr(t, p.RecvReply(func(*Reply) error { return nil }))
+		}
+		return nil
+	}); err != nil || len(dc.wd) != 1 || len(dc.rd) != 1 {
+		t.Fatalf("pipeline deadlines: err=%v wd=%d rd=%d", err, len(dc.wd), len(dc.rd))
 	}
 
-	dc2 := &deadlineConn{chunkConn: chunkConn{data: []byte(strings.Repeat("+OK\r\n", 10)), chunk: 5}}
+	dc2 := &scriptedConn{data: []byte(strings.Repeat("+OK\r\n", 10)), chunk: 5}
 	c2, _ := NewConn(dc2, WithReadTimeout(time.Second), WithWriteTimeout(time.Second))
+	defer c2.Close()
 	for range 10 {
-		if err := c2.Exec(ctx, "SET", "k", "v"); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, c2.Exec(ctx, Cmd("SET", "k", "v")))
 	}
-	if dc2.rd != 10 {
-		t.Fatalf("expect 10 read deadlines, got %d", dc2.rd)
+	if len(dc2.rd) != 10 {
+		t.Fatalf("rd=%d, want 10", len(dc2.rd))
 	}
 }
 
-func TestSessionStateTrackingAndNthArgSync(t *testing.T) {
+func TestSessionSubcommandAndState(t *testing.T) {
 	ctx := context.Background()
-	// Push mode rejects sync commands with ErrPushMode.
-	c := newTestConn("+OK\r\n", 0)
-	if err := c.Exec(ctx, "SUBSCRIBE", "ch"); err != ErrPushMode {
-		t.Fatalf("expect ErrPushMode, got %v", err)
-	}
-	// CLIENT REPLY OFF rejected with ErrClientReply.
-	if err := c.Exec(ctx, "CLIENT", "REPLY", "OFF"); err != ErrClientReply {
-		t.Fatalf("expect ErrClientReply, got %v", err)
-	}
-	// CLIENT REPLY ON allowed and does not mark stateChanged.
-	if err := c.Exec(ctx, "CLIENT", "REPLY", "ON"); err != nil || c.state != 0 {
-		t.Fatalf("CLIENT REPLY ON: err=%v state=%d", err, c.state)
-	}
-	// nthArgAt correctly counts new slice/map arg types.
-	if sub, ok := nthArg([]any{[]bool{true}, "REPLY", "OFF"}, 1); !ok || sub != "REPLY" {
-		t.Fatalf("nthArg after []bool: %q %v", sub, ok)
-	}
-	if sub, ok := nthArg([]any{map[string]int64{"a": 1}, "DEBUG"}, 2); !ok || sub != "DEBUG" {
-		t.Fatalf("nthArg after map[string]int64: %q %v", sub, ok)
-	}
-}
+	c, _ := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
+	defer c.Close()
 
-type cancelBeforeArmConn struct {
-	net.Conn
-	once      sync.Once
-	cancel    context.CancelFunc
-	cancelSet chan struct{}
-}
-
-func (c *cancelBeforeArmConn) SetReadDeadline(t time.Time) error {
-	if t.Equal(time.Unix(1, 0)) {
-		err := c.Conn.SetReadDeadline(t)
-		select {
-		case <-c.cancelSet:
-		default:
-			close(c.cancelSet)
+	for _, args := range [][]any{
+		{"SUBSCRIBE", "ch"}, {"CLIENT", "REPLY", "OFF"}, {"CLIENT", []string{"REPLY", "OFF"}},
+		{"CLIENT", map[string]string{"REPLY": "OFF"}}, {"SCRIPT", map[string]any{"DEBUG": "YES"}},
+	} {
+		if err := c.Exec(ctx, Cmd(args[0].(string), args[1:]...)); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("%v: %v", args, err)
 		}
-		return err
 	}
-	c.once.Do(func() {
-		// Force context.AfterFunc to run SetReadDeadline(time.Unix(1, 0))
-		// BEFORE arm() applies the normal future read timeout.
-		c.cancel()
-		<-c.cancelSet
-	})
-	return c.Conn.SetReadDeadline(t)
+	if err := c.Exec(ctx, Cmd("CLIENT", "REPLY", "ON")); err != nil || c.state != 0 || c.pd != 0 || c.bw.Buffered() != 0 {
+		t.Fatalf("CLIENT REPLY ON: err=%v state=%d pd=%d", err, c.state, c.pd)
+	}
+	var tmp [maxNumLen]byte
+	if sub, ok := nthWireArg([]any{[]bool{true}, "REPLY", "OFF"}, 1, tmp[:0]); !ok || sub != "REPLY" {
+		t.Fatalf("nthWireArg after []bool: %q %v", sub, ok)
+	}
+	if err := c.Exec(ctx, Cmd("SCRIPT", []any{"DEBUG", "YES"})); err != nil || c.state&stateChanged == 0 {
+		t.Fatalf("SCRIPT DEBUG: err=%v state=%d", err, c.state)
+	}
+	mustNoErr(t, c.Exec(ctx, Cmd("CLIENT")))
 }
 
-func TestRecvReplyCancelBeforeArm(t *testing.T) {
-	client, server := net.Pipe()
-	defer server.Close()
-	go io.Copy(io.Discard, server)
-
+func TestBlockingRecvCancelBeforeArm(t *testing.T) {
+	client := discardPipe(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
-	hc := &cancelBeforeArmConn{
-		Conn:      client,
-		cancel:    cancel,
-		cancelSet: make(chan struct{}),
-	}
-	c, err := NewConn(hc, WithReadTimeout(5*time.Second))
-	if err != nil {
-		t.Fatal(err)
-	}
+	var once sync.Once
+	cancelSet := make(chan struct{})
+	c, _ := NewConn(&hookConn{
+		Conn: client,
+		onSetReadDeadline: func(dl time.Time) error {
+			if dl.Equal(time.Unix(1, 0)) {
+				err := client.SetReadDeadline(dl)
+				select {
+				case <-cancelSet:
+				default:
+					close(cancelSet)
+				}
+				return err
+			}
+			once.Do(func() { cancel(); <-cancelSet })
+			return client.SetReadDeadline(dl)
+		},
+	}, WithReadTimeout(5*time.Second))
 	defer c.Close()
 
 	start := time.Now()
-	err = c.RecvReply(ctx, func(r *Reply) error {
-		t.Fatal("fn should not be called")
-		return nil
-	})
-	if err != context.Canceled {
-		t.Fatalf("expect context.Canceled, got %v", err)
+	err := c.Exec(ctx, Cmd("BLPOP", "q", 0).Blocking())
+	if err != context.Canceled || time.Since(start) > time.Second {
+		t.Fatalf("err=%v elapsed=%v", err, time.Since(start))
 	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("RecvReply hung for %v instead of canceling immediately", elapsed)
-	}
-}
-
-func TestConnCallbackPanicRestoresState(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-	defer cancel()
-
-	// Conn.WithReply panic recovery restores br.hasLimit and keeps conn usable.
-	c := newTestConn(tstr("first")+tstr("second")+tstr("third"), 0)
-	var recovered any
-	func() {
-		defer func() { recovered = recover() }()
-		_ = c.WithReply(ctx, Cmd("GET", "k1"), func(r *Reply) error {
-			panic("boom-withreply")
-		})
-	}()
-	if recovered != "boom-withreply" {
-		t.Fatalf("expect panic boom-withreply, got %v", recovered)
-	}
-	if c.br.hasLimit {
-		t.Fatal("WithReply panic leaked br.hasLimit")
-	}
-	s, err := c.String(context.Background(), "GET", "k2")
-	if err != nil || s != "second" {
-		t.Fatalf("conn unusable after WithReply panic: s=%q err=%v", s, err)
-	}
-	// Error returned by fn (not from I/O) is preserved even under a deadline ctx.
-	if err := c.WithReply(ctx, Cmd("GET", "k3"), func(r *Reply) error {
-		return os.ErrDeadlineExceeded
-	}); err != os.ErrDeadlineExceeded {
-		t.Fatalf("expect fn error preserved, got %v", err)
-	}
-
-	// Conn.RecvReply panic recovery restores br.hasLimit and keeps conn usable.
-	c2 := newTestConn(tstr("m1")+tstr("m2"), 0)
-	recovered = nil
-	func() {
-		defer func() { recovered = recover() }()
-		_ = c2.RecvReply(ctx, func(r *Reply) error {
-			panic("boom-recvreply")
-		})
-	}()
-	if recovered != "boom-recvreply" {
-		t.Fatalf("expect panic boom-recvreply, got %v", recovered)
-	}
-	if c2.br.hasLimit {
-		t.Fatal("RecvReply panic leaked br.hasLimit")
-	}
-	var got string
-	if err := c2.RecvReply(context.Background(), func(r *Reply) error {
-		var err error
-		got, err = r.String()
-		return err
-	}); err != nil || got != "m2" {
-		t.Fatalf("conn unusable after RecvReply panic: got=%q err=%v", got, err)
-	}
-}
-
-func TestLargeBulkDirectRead(t *testing.T) {
-	ctx := context.Background()
-	payload := strings.Repeat("0123456789abcdef", 8<<10) // 128 KB (> maxReuseBuf)
-	bulk := tstr(payload)
-
-	// 1. Conn.Bytes / Conn.String / Conn.AppendBytes read directly without growing c.br.b.
-	c := newTestConn(bulk+bulk+bulk+"+PONG\r\n", 137) // odd chunk size exercises buffered prefix + readFull + split CRLF
-	b, err := c.Bytes(ctx, "GET", "big1")
-	if err != nil || string(b) != payload {
-		t.Fatalf("Bytes large: len=%d err=%v", len(b), err)
-	}
-	if len(c.br.b) != c.br.sz {
-		t.Fatalf("read buffer grew to %d on direct Bytes read", len(c.br.b))
-	}
-	s, err := c.String(ctx, "GET", "big2")
-	if err != nil || s != payload {
-		t.Fatalf("String large: len=%d err=%v", len(s), err)
-	}
-	if len(c.br.b) != c.br.sz {
-		t.Fatalf("read buffer grew to %d on direct String read", len(c.br.b))
-	}
-	dst := append(make([]byte, 0, 4+len(payload)), "pre:"...)
-	dst, err = c.AppendBytes(ctx, dst, "GET", "big3")
-	if err != nil || string(dst) != "pre:"+payload {
-		t.Fatalf("AppendBytes large: len=%d err=%v", len(dst), err)
-	}
-	if pong, err := c.String(ctx, "PING"); err != nil || pong != "PONG" {
-		t.Fatalf("trailing PING after large reads: %q %v", pong, err)
-	}
-
-	// 2. AppendBytes large achieves 0 allocs with pre-allocated destination.
-	cAlloc, err := NewConn(&FakeConn{reply: []byte(bulk)}, WithReadTimeout(0), WithWriteTimeout(0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cAlloc.Close()
-	buf := make([]byte, 0, len(payload))
-	allocs := testing.AllocsPerRun(50, func() {
-		var err error
-		buf, err = cAlloc.AppendBytes(ctx, buf[:0], "GET", "big")
-		if err != nil || len(buf) != len(payload) {
-			t.Fatal(len(buf), err)
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("AppendBytes 128KB expect 0 allocs, got %v", allocs)
-	}
-
-	// 3. Pipeline RecvBytes / RecvString / RecvAppendBytes work with large payloads.
-	cPipe := newTestConn(bulk+bulk+bulk+"+OK\r\n", 509)
-	pipe, err := cPipe.Pipeline(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pipe.Send("GET", "a")
-	pipe.Send("GET", "b")
-	pipe.Send("GET", "c")
-	pipe.Send("SET", "d", "1")
-	if pb, err := pipe.RecvBytes(); err != nil || string(pb) != payload {
-		t.Fatalf("pipe RecvBytes: len=%d err=%v", len(pb), err)
-	}
-	if ps, err := pipe.RecvString(); err != nil || ps != payload {
-		t.Fatalf("pipe RecvString: len=%d err=%v", len(ps), err)
-	}
-	if pa, err := pipe.RecvAppendBytes(buf[:0]); err != nil || string(pa) != payload {
-		t.Fatalf("pipe RecvAppendBytes: len=%d err=%v", len(pa), err)
-	}
-	if ok, err := pipe.RecvOK(); err != nil || !ok {
-		t.Fatalf("pipe trailing RecvOK: %v %v", ok, err)
-	}
-
-	// 4. Truncated EOF mid-body preserves dst prefix and marks conn failed.
-	cEOF := newTestConn(bulk[:len(bulk)-100], 0)
-	prefix := []byte("keep")
-	gotEOF, err := cEOF.AppendBytes(ctx, prefix, "GET", "trunc")
-	if err != io.EOF || string(gotEOF) != "keep" || cEOF.Err() != io.EOF {
-		t.Fatalf("truncated large bulk: got=%q err=%v cerr=%v", gotEOF, err, cEOF.Err())
-	}
-
-	// 5. Malformed trailing CRLF returns ErrProtocol and preserves dst prefix.
-	badCRLF := bulk[:len(bulk)-2] + "XX"
-	cBad := newTestConn(badCRLF, 0)
-	gotBad, err := cBad.AppendBytes(ctx, prefix, "GET", "badcrlf")
-	if err != ErrProtocol || string(gotBad) != "keep" || cBad.Err() != ErrProtocol {
-		t.Fatalf("bad CRLF large bulk: got=%q err=%v cerr=%v", gotBad, err, cBad.Err())
-	}
-}
-
-func TestReplyCallbackRejectsReentrantReads(t *testing.T) {
-	ctx := context.Background()
-	c, err := NewConn(&FakeConn{reply: []byte("$1\r\na\r\n")}, WithTimeout(0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-
-	// Reading another reply inside the callback would reset r and reuse the
-	// buffer raw aliases, so every such call is rejected before sending.
-	err = c.WithReply(ctx, Cmd("GET", "k"), func(r *Reply) error {
-		raw, err := r.RawBytes()
-		if err != nil {
-			return err
-		}
-		calls := map[string]func() error{
-			"String":    func() error { _, err := c.String(ctx, "GET", "k"); return err },
-			"Exec":      func() error { return c.Exec(ctx, "PING") },
-			"WithReply": func() error { return c.WithReply(ctx, Cmd("GET", "k"), func(*Reply) error { return nil }) },
-			"RecvReply": func() error { return c.RecvReply(ctx, func(*Reply) error { return nil }) },
-			"Pipeline":  func() error { _, err := c.Pipeline(ctx); return err },
-			"Tx":        func() error { return c.Tx(ctx, func(*Tx) error { return nil }) },
-		}
-		for name, call := range calls {
-			if err := call(); err != ErrPending {
-				t.Errorf("%s inside callback: expect ErrPending, got %v", name, err)
-			}
-		}
-		if s, err := r.String(); err != nil || s != "a" || string(raw) != "a" || c.Pending() != 0 {
-			t.Errorf("reply changed inside callback: %q %q err=%v pending=%d", s, raw, err, c.Pending())
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s, err := c.String(ctx, "GET", "k"); err != nil || s != "a" {
-		t.Fatalf("after callback: %q, %v", s, err)
-	}
-
-	// The other entry points with a callback hold the reply the same way.
-	cctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	inside := func(name string) func(r *Reply) error {
-		return func(r *Reply) error {
-			if err := c.Exec(ctx, "PING"); err != ErrPending {
-				t.Errorf("Exec inside %s: expect ErrPending, got %v", name, err)
-			}
-			if err := c.RecvReply(ctx, func(*Reply) error { return nil }); err != ErrPending {
-				t.Errorf("RecvReply inside %s: expect ErrPending, got %v", name, err)
-			}
-			if raw, err := r.RawBytes(); err != nil || string(raw) != "a" {
-				t.Errorf("reply changed inside %s: %q, %v", name, raw, err)
-			}
-			return nil
-		}
-	}
-	if err := c.WithReply(cctx, Cmd("GET", "k"), inside("WithReply with a cancelable ctx")); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Send(ctx, "GET", "k"); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.RecvReply(ctx, inside("RecvReply")); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Send(ctx, "GET", "k"); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.RecvReply(cctx, inside("RecvReply with a cancelable ctx")); err != nil {
-		t.Fatal(err)
-	}
-
-	// A panic in the callback ends it too.
-	func() {
-		defer func() { _ = recover() }()
-		_ = c.WithReply(ctx, Cmd("GET", "k"), func(*Reply) error { panic("boom") })
-	}()
-	if s, err := c.String(ctx, "GET", "k"); err != nil || s != "a" {
-		t.Fatalf("after panic: %q, %v", s, err)
-	}
-
-	// Pipeline and Tx callbacks are covered alike.
-	p, err := c.Pipeline(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.Send("GET", "k")
-	p.Send("GET", "k")
-	err = p.RecvReply(func(r *Reply) error {
-		if _, err := p.RecvString(); err != ErrPending {
-			t.Errorf("RecvString inside callback: expect ErrPending, got %v", err)
-		}
-		if err := p.Skip(1); err != ErrPending {
-			t.Errorf("Skip inside callback: expect ErrPending, got %v", err)
-		}
-		if err := p.Drain(); err != ErrPending {
-			t.Errorf("Drain inside callback: expect ErrPending, got %v", err)
-		}
-		if s, err := r.String(); err != nil || s != "a" || p.Len() != 1 {
-			t.Errorf("reply changed inside callback: %q err=%v len=%d", s, err, p.Len())
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// With no reply left, the callback still gets ErrPending, not ErrNoPending.
-	err = p.RecvReply(func(*Reply) error {
-		if _, err := p.RecvString(); err != ErrPending {
-			t.Errorf("RecvString inside last callback: expect ErrPending, got %v", err)
-		}
-		if err := p.Skip(1); err != ErrPending {
-			t.Errorf("Skip inside last callback: expect ErrPending, got %v", err)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	tc, err := NewConn(&FakeConn{reply: []byte("+OK\r\n+QUEUED\r\n*1\r\n:1\r\n")}, WithTimeout(0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tc.Close()
-	tp, err := tc.Pipeline(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = tc.Tx(ctx, func(tx *Tx) error {
-		tx.Send("INCR", "k")
-		// Only the Tx may use the Conn: it counts the replies it reads.
-		if err := tc.Send(ctx, "INCR", "k"); err != ErrPending {
-			t.Errorf("Send inside Tx: expect ErrPending, got %v", err)
-		}
-		if err := tc.RecvReply(ctx, func(*Reply) error { return tx.Exec() }); err != ErrPending {
-			t.Errorf("RecvReply inside Tx: expect ErrPending, got %v", err)
-		}
-		if tp.Send("INCR", "k"); tp.Err() != ErrPending {
-			t.Errorf("Pipeline.Send inside Tx: expect ErrPending, got %v", tp.Err())
-		}
-		if err := tc.Flush(ctx); err != ErrPending {
-			t.Errorf("Flush inside Tx: expect ErrPending, got %v", err)
-		}
-		if tx.Len() != 1 || tc.Pending() != 2 || tc.writes != 0 {
-			t.Errorf("expect MULTI and one command unsent, len=%d pending=%d writes=%d", tx.Len(), tc.Pending(), tc.writes)
-		}
-		err := tx.ExecReply(func(r *Reply) error {
-			if err := tc.Exec(ctx, "PING"); err != ErrPending {
-				t.Errorf("Exec inside ExecReply: expect ErrPending, got %v", err)
-			}
-			if err := tc.Send(ctx, "PING"); err != ErrPending {
-				t.Errorf("Send inside ExecReply: expect ErrPending, got %v", err)
-			}
-			if aa, err := r.Array(); err != nil || len(aa) != 1 {
-				t.Errorf("reply changed inside callback: %v, %v", aa, err)
-			}
-			return nil
-		})
-		// The Tx keeps the Conn after EXEC, until its callback returns: a
-		// nested Tx would replace the state the outer one still reads.
-		calls := map[string]func() error{
-			"Tx":   func() error { return tc.Tx(ctx, func(*Tx) error { return nil }) },
-			"Exec": func() error { return tc.Exec(ctx, "PING") },
-			"Send": func() error { return tc.Send(ctx, "PING") },
-		}
-		for name, call := range calls {
-			if err := call(); err != ErrPending {
-				t.Errorf("%s after EXEC inside Tx: expect ErrPending, got %v", name, err)
-			}
-		}
-		return err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tp, err = tc.Pipeline(ctx); err != nil {
-		t.Fatal(err)
-	}
-	err = tc.Tx(ctx, func(tx *Tx) error {
-		tx.Send("INCR", "k")
-		writes := tc.writes
-		if err := tp.Flush(); err != ErrPending || tp.Err() != ErrPending || tc.writes != writes {
-			t.Errorf("Pipeline.Flush inside Tx: expect a sticky ErrPending and no write, got %v, %v", err, tp.Err())
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("Tx after Tx: %v", err)
-	}
-
-	// A closed Conn reports that, not replies it can no longer read.
-	if err := tc.Send(ctx, "PING"); err != nil {
-		t.Fatal(err)
-	}
-	tc.Close()
-	if err := tc.Exec(ctx, "PING"); err != ErrClosed {
-		t.Fatalf("Exec on a closed Conn with pending replies: expect ErrClosed, got %v", err)
-	}
-	if _, err := tc.String(ctx, "GET", "k"); err != ErrClosed {
-		t.Fatalf("String on a closed Conn with pending replies: expect ErrClosed, got %v", err)
-	}
-}
-
-func TestBulkJustOverReuseLimitReadsDirectly(t *testing.T) {
-	ctx := context.Background()
-	// With its CRLF and the room left for a header, a value this long needs
-	// a read buffer larger than a Conn keeps, so it must be read directly
-	// instead of through a buffer allocated for every reply.
-	for _, n := range []int{64<<10 + 1, 64<<10 + minReadBufferSize, maxReuseBuf} {
-		val := strings.Repeat("x", n)
-		c, err := NewConn(&FakeConn{reply: []byte("$" + strconv.Itoa(n) + "\r\n" + val + "\r\n")}, WithTimeout(0))
-		if err != nil {
-			t.Fatal(err)
-		}
-		buf := make([]byte, 0, n)
-		allocs := testing.AllocsPerRun(20, func() {
-			if buf, err = c.AppendBytes(ctx, buf[:0], "GET", "k"); err != nil || string(buf) != val {
-				t.Fatalf("n=%d: AppendBytes len=%d err=%v", n, len(buf), err)
-			}
-		})
-		if allocs != 0 {
-			t.Fatalf("n=%d: AppendBytes expect 0 allocs, got %v", n, allocs)
-		}
-		allocs = testing.AllocsPerRun(20, func() {
-			if s, err := c.String(ctx, "GET", "k"); err != nil || s != val {
-				t.Fatalf("n=%d: String len=%d err=%v", n, len(s), err)
-			}
-		})
-		if allocs != 1 {
-			t.Fatalf("n=%d: String expect 1 alloc, got %v", n, allocs)
-		}
-		c.Close()
-	}
-
-	// The body and CR fill a 128KB buffer exactly, leaving LF on the network:
-	// the byte left over must move down rather than grow the buffer.
-	const n = 128<<10 - len("$131062\r\n") - 1
-	val := strings.Repeat("x", n)
-	c, err := NewConn(&FakeConn{reply: []byte("$" + strconv.Itoa(n) + "\r\n" + val + "\r\n")},
-		WithReadBuffer(128<<10), WithTimeout(0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	buf := make([]byte, 0, n)
-	allocs := testing.AllocsPerRun(20, func() {
-		if buf, err = c.AppendBytes(ctx, buf[:0], "GET", "k"); err != nil || string(buf) != val {
-			t.Fatalf("n=%d: AppendBytes len=%d err=%v", n, len(buf), err)
-		}
-	})
-	if allocs != 0 || len(c.br.b) != 128<<10 {
-		t.Fatalf("n=%d: AppendBytes expect 0 allocs and the same buffer, got %v allocs, %d bytes", n, allocs, len(c.br.b))
-	}
-}
-
-func TestSessionSubcommandMustBeKnown(t *testing.T) {
-	ctx := context.Background()
-	c, err := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithTimeout(0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	// A map hides its keys from session tracking, so CLIENT REPLY OFF would
-	// stop the replies and SCRIPT DEBUG would follow the conn into the pool.
-	for _, cmd := range []string{"CLIENT", "SCRIPT"} {
-		for _, arg := range []any{map[string]string{"REPLY": "OFF"}, map[string]any{"DEBUG": "YES"}, 1} {
-			if err := c.Exec(ctx, cmd, arg); !errors.Is(err, ErrInvalidArgType) {
-				t.Fatalf("%s %v: expect ErrInvalidArgType, got %v", cmd, arg, err)
-			}
-		}
-	}
-	if c.Pending() != 0 || c.state != 0 || c.bw.Buffered() != 0 {
-		t.Fatalf("expect nothing sent, pending=%d state=%d buffered=%d", c.Pending(), c.state, c.bw.Buffered())
-	}
-	// Subcommands given as strings, in slices too, are tracked as before.
-	if err := c.Exec(ctx, "SCRIPT", []any{"DEBUG", "YES"}); err != nil || c.state&stateChanged == 0 {
-		t.Fatalf("SCRIPT DEBUG: err=%v state=%d", err, c.state)
-	}
-	if err := c.Exec(ctx, "CLIENT", []string{"REPLY", "OFF"}); err != ErrClientReply {
-		t.Fatalf("CLIENT REPLY OFF: expect ErrClientReply, got %v", err)
-	}
-	if err := c.Exec(ctx, "CLIENT"); err != nil {
-		t.Fatalf("CLIENT without args goes to the server, got %v", err)
-	}
-}
-
-// recordDeadlineConn replies +OK to each command, in a read of its own, and
-// records the deadlines set.
-type recordDeadlineConn struct {
-	FakeConn
-	rd, wd []time.Time
-}
-
-func (c *recordDeadlineConn) SetReadDeadline(t time.Time) error  { c.rd = append(c.rd, t); return nil }
-func (c *recordDeadlineConn) SetWriteDeadline(t time.Time) error { c.wd = append(c.wd, t); return nil }
-
-// stepConn is a recordDeadlineConn that replies with the next of replies to
-// each read.
-type stepConn struct {
-	recordDeadlineConn
-	replies []string
-}
-
-func (c *stepConn) Read(b []byte) (int, error) {
-	if len(c.replies) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(b, c.replies[0])
-	c.replies = c.replies[1:]
-	return n, nil
 }
 
 func TestBlockingCommandReadDeadline(t *testing.T) {
 	const rt, wt = time.Second, 2 * time.Second
-	const brt = rt + time.Second      // of a blocking command, before its own timeout
-	const forever = time.Duration(-1) // no read deadline
-	dc := &recordDeadlineConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
-	c, err := NewConn(dc, WithReadTimeout(rt), WithWriteTimeout(wt))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	// check expects the last read deadline set since start to be want ahead.
-	check := func(t *testing.T, start time.Time, want time.Duration) {
+	const forever = time.Duration(-1)
+
+	dc := &scriptedConn{data: []byte("+OK\r\n"), loop: true}
+	c, _ := NewConn(dc, WithReadTimeout(rt), WithWriteTimeout(wt))
+	defer c.Close()
+	bg := context.Background()
+	cctx, ccancel := context.WithCancel(bg)
+	defer ccancel()
+	checkDeadline := func(what string, start time.Time, want time.Duration) {
 		t.Helper()
 		got := dc.rd[len(dc.rd)-1]
-		if want == forever {
-			if !got.IsZero() {
-				t.Fatalf("expect no read deadline, got one %v ahead", got.Sub(start))
-			}
-		} else if d := got.Sub(start); d < want || d > want+500*time.Millisecond {
-			t.Fatalf("expect a read deadline %v ahead, got %v", want, d)
+		if (want == forever && !got.IsZero()) || (want != forever && (got.Sub(start) < want || got.Sub(start) > want+500*time.Millisecond)) {
+			t.Fatalf("%s: read=%v (zero=%t), want %v", what, got.Sub(start), got.IsZero(), want)
 		}
 		if d := dc.wd[len(dc.wd)-1].Sub(start); d < wt || d > wt+500*time.Millisecond {
-			t.Fatalf("expect a write deadline %v ahead, got %v", wt, d)
+			t.Fatalf("%s: write=%v, want %v", what, d, wt)
 		}
 	}
-	for _, tc := range []struct {
-		cmd  string
-		args []any
-		want time.Duration
-	}{
-		{"GET", []any{"k"}, rt},
-		// The timeout, in seconds, is the last argument, however it is passed.
-		{"BLPOP", []any{"q", 5}, brt + 5*time.Second},
-		{"GET", []any{"k"}, rt}, // and it is for that command alone
-		{"brpop", []any{"q1", "q2", "0.5"}, brt + 500*time.Millisecond},
-		{"BLMOVE", []any{"a", "b", "LEFT", "RIGHT", 2.5}, brt + 2500*time.Millisecond},
-		{"BRPOPLPUSH", []any{"a", "b", uint8(3)}, brt + 3*time.Second},
-		{"BZPOPMIN", []any{[]string{"z1", "z2"}, float32(1.5)}, brt + 1500*time.Millisecond},
-		{"BZPOPMAX", []any{[]any{"z", []byte("4")}}, brt + 4*time.Second},
-		{"BLPOP", []any{"q", []int64{7}}, brt + 7*time.Second},
-		{"BLPOP", []any{"q", 0}, forever},
-		{"BLPOP", []any{"q", "0"}, forever},
-		{"BLPOP", []any{"q", 1e30}, forever},
-		{"GET", []any{"k"}, rt},
-		// Or the first.
-		{"BLMPOP", []any{2, 1, "q", "LEFT"}, brt + 2*time.Second},
-		{"BZMPOP", []any{0, 1, "z", "MIN"}, forever},
-		// In milliseconds.
-		{"WAIT", []any{1, 500}, brt + 500*time.Millisecond},
-		{"WAIT", []any{1, 0}, forever},
-		{"WAITAOF", []any{1, 0, 250}, brt + 250*time.Millisecond},
-		{"XREAD", []any{"COUNT", 10, "block", 3000, "STREAMS", "s", "$"}, brt + 3*time.Second},
-		{"XREAD", []any{"BLOCK", 0, "STREAMS", "s", "$"}, forever},
-		{"XREADGROUP", []any{"GROUP", "g", "c", "BLOCK", "1500", "NOACK", "STREAMS", "s", ">"}, brt + 1500*time.Millisecond},
-		// Among the options before STREAMS, in any order and however passed.
-		{"XREADGROUP", []any{"BLOCK", 0, "GROUP", "g", "c", "STREAMS", "s", ">"}, forever},
-		{"XREADGROUP", []any{"COUNT", 1, "BLOCK", 250, "GROUP", "g", "c", "STREAMS", "s", ">"}, brt + 250*time.Millisecond},
-		{"XREADGROUP", []any{"GROUP", "g", "c", "COUNT", 10, "CLAIM", 5000, "NOACK", "BLOCK", 60000, "STREAMS", "s", ">"}, brt + time.Minute},
-		{"XREAD", []any{[]string{"COUNT", "5", "BLOCK", "250", "STREAMS", "s", "$"}}, brt + 250*time.Millisecond},
-		{"XREAD", []any{[]any{[]byte("block"), int16(250)}, "STREAMS", "s", "$"}, brt + 250*time.Millisecond},
-		// The last BLOCK counts, as for Redis.
-		{"XREAD", []any{"BLOCK", 10, "BLOCK", 0, "STREAMS", "s", "$"}, forever},
-		{"XREAD", []any{"BLOCK", 0, "BLOCK", 10, "STREAMS", "s", "$"}, brt + 10*time.Millisecond},
-		// Seconds round up to the millisecond, as for Redis: to none, too.
-		{"BLPOP", []any{"q", "-0.0005"}, forever},
-		{"BLPOP", []any{"q", 0.0001}, brt + time.Millisecond},
-		{"BLPOP", []any{"q", true}, brt + time.Second},
-		{"BLPOP", []any{"q", []int{1, 5}}, brt + 5*time.Second},
-		// Too long to add up is forever.
-		{"BLPOP", []any{"q", maxBlock / int64(time.Second)}, brt + maxBlock/time.Second*time.Second},
-		{"BLPOP", []any{"q", maxBlock/int64(time.Second) + 1}, forever},
-		// A time.Duration counts as the nanoseconds that are sent.
-		{"BLPOP", []any{"q", time.Second}, forever},
-		{"WAIT", []any{1, time.Duration(250)}, brt + 250*time.Millisecond},
-		// What is no timeout does not block.
-		{"XREAD", []any{"STREAMS", "a", "BLOCK", 0, 1}, rt},
-		{"XREAD", []any{"STREAMS", "BLOCK", "0"}, rt},
-		{"XREADGROUP", []any{"GROUP", "BLOCK", "0", "STREAMS", "s", ">"}, rt},
-		{"XREADGROUP", []any{"COUNT", 1, "GROUP", "BLOCK", "0", "STREAMS", "s", ">"}, rt},
-		{"XREAD", []any{"COUNT", "BLOCK", "STREAMS", "s", "0"}, rt},
-		{"XREAD", []any{"COUNT", 10, "STREAMS", "s", "0"}, rt},
-		{"XREAD", []any{1, "BLOCK", 0}, rt},
-		{"XREAD", []any{"BLOCK"}, rt},
-		{"XREAD", nil, rt},
-		{"BLPOP", []any{"q", "soon"}, rt},
-		{"BLPOP", []any{"q", -1}, rt},
-		{"BLPOP", []any{"q", math.NaN()}, rt},
-		{"BLPOP", nil, rt},
-		{"BLPOP", []any{[]string{}}, rt},
-		{"BRPOP", []any{[]any{[]int{}, [][]byte{}}}, rt},
-		{"BZPOPMIN", []any{[]float64(nil)}, rt},
-		{"WAIT", []any{1}, rt},
-		{"BITCOUNT", []any{"k", 0}, rt},
+
+	// Non-blocking commands always use WithReadTimeout, even BLPOP/XREAD/WAIT.
+	for _, cmd := range []Command{
+		Cmd("GET", "k"),
+		Cmd("BLPOP", "q", 5),
+		Cmd("XREAD", "BLOCK", 0, "STREAMS", "s", "$"),
+		Cmd("WAIT", 1, 500),
 	} {
 		start := time.Now()
-		if err := c.Exec(ctx, tc.cmd, tc.args...); err != nil {
-			t.Fatal(tc.cmd, tc.args, err)
-		}
-		t.Run(tc.cmd, func(t *testing.T) { check(t, start, tc.want) })
+		mustNoErr(t, c.Exec(bg, cmd))
+		checkDeadline("non-blocking "+cmd.name, start, rt)
 	}
 
-	// A context deadline bounds a blocking command if it is earlier, also
-	// one that blocks forever.
-	for _, timeout := range []int{60, 0} {
-		deadline := time.Now().Add(10 * time.Second)
-		dctx, cancel := context.WithDeadline(ctx, deadline)
-		err := c.Exec(dctx, "BLPOP", "q", timeout)
-		cancel()
-		if got := dc.rd[len(dc.rd)-1]; err != nil || !got.Equal(deadline) {
-			t.Fatalf("BLPOP %d: expect the context deadline %v, got %v %v", timeout, deadline, got, err)
-		}
-	}
-	// A later one does not replace the timeouts.
-	dctx, cancel := context.WithTimeout(ctx, time.Hour)
-	defer cancel()
-	start := time.Now()
-	if err := c.Exec(dctx, "BLPOP", "q", 5); err != nil {
-		t.Fatal(err)
-	}
-	check(t, start, brt+5*time.Second)
-	start = time.Now()
-	if err := c.Exec(dctx, "GET", "k"); err != nil {
-		t.Fatal(err)
-	}
-	check(t, start, rt)
-
-	// Pipelined, the replies up to the one to the last blocking command
-	// get the longest timeout, and those after it none.
-	p, err := c.Pipeline(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		timeouts []int // of BLPOP, or -1 for a GET
-		want     []time.Duration
-	}{
-		{[]int{3, 9, -1}, []time.Duration{brt + 9*time.Second, brt + 9*time.Second, rt}},
-		{[]int{9, 3, -1, -1}, []time.Duration{brt + 9*time.Second, brt + 9*time.Second, rt, rt}},
-		{[]int{-1, 0, 9, -1}, []time.Duration{forever, forever, forever, rt}},
-		{[]int{4, -1, 0, -1}, []time.Duration{forever, forever, forever, rt}},
+	// Blocking() skips WithReadTimeout until first byte under a cancelable ctx.
+	for _, cmd := range []Command{
+		Cmd("BLPOP", "q", 5).Blocking(),
+		Cmd("XREAD", "BLOCK", 0, "STREAMS", "s", "$").Blocking(),
+		Cmd("WAIT", 1, 0).Blocking(),
 	} {
-		for _, timeout := range tc.timeouts {
-			if timeout < 0 {
-				p.Send("GET", "k")
-			} else {
-				p.Send("BLPOP", "q", timeout)
-			}
-		}
+		start := time.Now()
+		mustNoErr(t, c.Exec(cctx, cmd))
+		checkDeadline("blocking "+cmd.name, start, forever)
 		start = time.Now()
-		for i, want := range tc.want {
-			if _, err := p.RecvOK(); err != nil {
-				t.Fatal(err)
-			}
-			t.Run(fmt.Sprint(tc.timeouts, i), func(t *testing.T) { check(t, start, want) })
-		}
+		mustNoErr(t, c.Exec(bg, Cmd("GET", "k")))
+		checkDeadline("after blocking GET", start, rt)
 	}
-	start = time.Now()
-	if err := c.Exec(ctx, "GET", "k"); err != nil {
-		t.Fatal(err)
-	}
-	check(t, start, rt)
 
-	recv := func() {
-		t.Helper()
-		if err := c.RecvReply(ctx, func(*Reply) error { return nil }); err != nil {
-			t.Fatal(err)
-		}
+	// Blocking() respects ctx.Deadline().
+	deadline := time.Now().Add(10 * time.Second)
+	dctx, dcancel := context.WithDeadline(bg, deadline)
+	err := c.Exec(dctx, Cmd("BLPOP", "q", 60).Blocking())
+	dcancel()
+	if got := dc.rd[len(dc.rd)-1]; err != nil || !got.Equal(deadline) {
+		t.Fatalf("BLPOP deadline: got %v (%v), want %v", got, err, deadline)
 	}
-	// Queued in a Tx, a command does not block, whatever was queued before.
-	sc := &stepConn{replies: []string{"+OK\r\n", "+QUEUED\r\n", "+QUEUED\r\n", "+QUEUED\r\n", "*3\r\n+OK\r\n$-1\r\n$-1\r\n"}}
-	tc, err := NewConn(sc, WithReadTimeout(rt), WithWriteTimeout(wt))
-	if err != nil {
-		t.Fatal(err)
-	}
-	start = time.Now()
-	if err := tc.Tx(ctx, func(tx *Tx) error {
-		tx.Send("UNWATCH")
-		tx.Send("BLPOP", "q", 0)
-		tx.Send("XREAD", "BLOCK", 0, "STREAMS", "s", "$")
+
+	// Tx uses normal ReadTimeout for non-blocking commands.
+	sc := &scriptedConn{replies: []string{"+OK\r\n", "+QUEUED\r\n", "+QUEUED\r\n", "+QUEUED\r\n", "*3\r\n$-1\r\n*-1\r\n*-1\r\n"}}
+	tc, _ := NewConn(sc, WithReadTimeout(rt), WithWriteTimeout(wt))
+	defer tc.Close()
+	start := time.Now()
+	if err := tc.Tx(bg, func(tx Tx) error {
+		tx.Send(Cmd("GET", "k"))
+		tx.Send(Cmd("BLPOP", "q", 0))
+		tx.Send(Cmd("XREAD", "BLOCK", 0, "STREAMS", "s", "$"))
 		return nil
-	}); err != nil || len(sc.rd) == 0 || len(sc.replies) != 0 {
-		t.Fatalf("got %v, %d read deadlines, %d replies left", err, len(sc.rd), len(sc.replies))
+	}); err != nil || len(sc.rd) == 0 || len(sc.replies) != 0 || tc.blocked {
+		t.Fatalf("Tx: err=%v rd=%d rem=%d blocked=%t", err, len(sc.rd), len(sc.replies), tc.blocked)
 	}
 	for _, d := range sc.rd {
-		if d := d.Sub(start); d < rt || d > rt+500*time.Millisecond {
-			t.Fatalf("expect the read deadlines of a Tx %v ahead, got %v", rt, d)
+		if diff := d.Sub(start); diff < rt || diff > rt+500*time.Millisecond {
+			t.Fatalf("Tx deadline %v", diff)
 		}
 	}
-	// A MULTI sent by hand may not have begun a transaction, for Redis may
-	// have rejected it: what follows it is taken to block.
-	for i, cmd := range [][]any{{"MULTI"}, {"BLPOP", "q", 2}, {"EXEC"}} {
-		start = time.Now()
-		if err := c.Send(ctx, cmd[0].(string), cmd[1:]...); err != nil {
-			t.Fatal(err)
+
+	// Non-blocking Exec with Seconds/Milliseconds allocates 0.
+	count := time.Now().Second() + 1000
+	timeout, block := Seconds(time.Duration(count)*time.Second), Milliseconds(time.Duration(count)*time.Millisecond)
+	if allocs := testing.AllocsPerRun(100, func() {
+		if c.Exec(bg, Cmd("BLPOP", "q1", "q2", count)) != nil ||
+			c.Exec(bg, Cmd("BLPOP", "q1", "q2", timeout)) != nil ||
+			c.Exec(bg, Cmd("XREADGROUP", "GROUP", "g", "c", "COUNT", count, "BLOCK", block, "STREAMS", "s", ">")) != nil {
+			t.Fatal("unexpected Exec err")
 		}
-		recv()
-		check(t, start, []time.Duration{rt, brt + 2*time.Second, rt}[i])
-	}
-	if c.state != 0 {
-		t.Fatalf("expect the transaction ended, got state %b", c.state)
+	}); allocs != 0 {
+		t.Fatalf("non-blocking allocs=%v", allocs)
 	}
 
-	// A transaction dropped before it was sent leaves nothing of its commands.
-	dropped := errors.New("dropped")
-	if err := c.Tx(ctx, func(tx *Tx) error {
-		tx.Send("UNWATCH")
-		tx.Send("BLPOP", "q", 0)
-		return dropped
-	}); err != dropped {
-		t.Fatal(err)
-	}
-	if c.br.block != 0 || c.blockIn != 0 {
-		t.Fatalf("expect no reply awaited, got block %v for %d replies", c.br.block, c.blockIn)
-	}
-
-	// With a reply always pending, as when pipelining through a window, the
-	// timeout of a blocking command ends with its reply all the same.
-	for _, cmd := range [][]any{{"BLPOP", "q", 0}, {"GET", "a"}} {
-		if err := c.Send(ctx, cmd[0].(string), cmd[1:]...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	recv()
-	check(t, start, forever)
-	for range 3 {
-		if err := c.Send(ctx, "GET", "b"); err != nil {
-			t.Fatal(err)
-		}
-		start = time.Now()
-		recv()
-		check(t, start, rt)
-	}
-	recv()
-
-	// RecvReply under a context that can be canceled waits as long.
-	cctx, ccancel := context.WithCancel(ctx)
-	defer ccancel()
-	if err := c.Send(cctx, "BLPOP", "q", 5); err != nil {
-		t.Fatal(err)
-	}
-	start = time.Now()
-	if err := c.RecvReply(cctx, func(*Reply) error { return nil }); err != nil {
-		t.Fatal(err)
-	}
-	check(t, start, brt+5*time.Second)
-	// It watches the context once, as a call that sends the command does.
-	watch := func(recvReply bool) float64 {
-		return testing.AllocsPerRun(100, func() {
-			var err error
-			if !recvReply {
-				err = c.Exec(cctx, "BLPOP", "q", 5)
-			} else if err = c.Send(cctx, "BLPOP", "q", 5); err == nil {
-				err = c.RecvReply(cctx, func(*Reply) error { return nil })
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-	if exec, recv := watch(false), watch(true); exec == 0 || recv > exec {
-		t.Fatalf("expect RecvReply to allocate as Exec does for a context to watch, got %v and %v", recv, exec)
-	}
-
-	// A read timeout too long to add to is none.
-	long, err := NewConn(dc, WithReadTimeout(math.MaxInt64), WithWriteTimeout(wt))
-	if err != nil {
-		t.Fatal(err)
-	}
-	start = time.Now()
-	if err := long.Exec(ctx, "BLPOP", "q", 5); err != nil {
-		t.Fatal(err)
-	}
-	check(t, start, forever)
-
-	// Looking for the timeout costs no allocation.
-	timeout, block := time.Now().Second()+1000, time.Duration(time.Now().Second()+1000)
-	allocs := testing.AllocsPerRun(100, func() {
-		if err := c.Exec(ctx, "BLPOP", "q1", "q2", timeout); err != nil {
-			t.Fatal(err)
-		}
-		if err := c.Exec(ctx, "XREADGROUP", "GROUP", "g", "c", "COUNT", timeout, "BLOCK", block, "STREAMS", "s", ">"); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("blocking commands: expect 0 allocs, got %v", allocs)
-	}
-
-	// Without a read timeout there is none to extend.
-	dc = &recordDeadlineConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
-	c, _ = NewConn(dc, WithReadTimeout(0), WithWriteTimeout(0))
-	if err := c.Exec(ctx, "BLPOP", "q", 5); err != nil || len(dc.rd) != 0 {
-		t.Fatalf("expect no read deadline set, got %v %v", dc.rd, err)
+	dc0 := &scriptedConn{data: []byte("+OK\r\n"), loop: true}
+	c0, _ := NewConn(dc0, WithReadTimeout(0), WithWriteTimeout(0))
+	defer c0.Close()
+	if err := c0.Exec(bg, Cmd("BLPOP", "q", 5)); err != nil || len(dc0.rd) != 0 {
+		t.Fatalf("readTimeout=0 rd=%v err=%v", dc0.rd, err)
 	}
 }
 
-// The wait for the reply to a blocking command on a Conn, and what ends it.
 func TestBlockingCommandAwait(t *testing.T) {
 	bg := context.Background()
-	// serve returns a Conn of a server that sends on got for each write of
-	// the Conn, and replies to the first with replies, one write each.
 	serve := func(wrap func(net.Conn) net.Conn, timeout time.Duration, replies ...string) (*Conn, <-chan struct{}) {
 		t.Helper()
 		client, server := net.Pipe()
-		t.Cleanup(func() { server.Close() })
 		got := make(chan struct{}, 16)
 		go func() {
-			buf := make([]byte, 256)
-			for i := 0; ; i++ {
+			for buf := make([]byte, 256); ; {
 				if _, err := server.Read(buf); err != nil {
 					return
 				}
 				got <- struct{}{}
-				for _, reply := range replies {
-					if _, err := server.Write([]byte(reply)); err != nil {
+				for _, r := range replies {
+					if _, err := server.Write([]byte(r)); err != nil {
 						return
 					}
 				}
 				replies = nil
 			}
 		}()
-		var nc net.Conn = client
+		nc := net.Conn(client)
 		if wrap != nil {
 			nc = wrap(client)
 		}
-		c, err := NewConn(nc, WithTimeout(timeout))
-		if err != nil {
-			t.Fatal(err)
-		}
+		c, _ := NewConn(nc, WithReadTimeout(timeout), WithWriteTimeout(timeout))
+		t.Cleanup(func() { c.Close(); server.Close() })
 		return c, got
 	}
-	// canceled expects call, under a context canceled once the server got
-	// its command, to fail with context.Canceled.
-	canceled := func(c *Conn, got <-chan struct{}, call func(ctx context.Context) error) {
+	canceled := func(c *Conn, got <-chan struct{}, call func(context.Context) error) {
 		t.Helper()
 		ctx, cancel := context.WithCancel(bg)
 		defer cancel()
@@ -1396,121 +805,115 @@ func TestBlockingCommandAwait(t *testing.T) {
 		select {
 		case err := <-errc:
 			if err != context.Canceled || c.Err() == nil {
-				t.Fatalf("expect context.Canceled and the conn closed, got %v, %v", err, c.Err())
+				t.Fatalf("err=%v cerr=%v", err, c.Err())
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatal("the end of the context did not end the wait")
+			t.Fatal("cancel did not end wait")
 		}
 	}
-	blpop := func(c *Conn) func(ctx context.Context) error {
-		return func(ctx context.Context) error { return c.Exec(ctx, "BLPOP", "q", 0) }
+	blpop := func(c *Conn) func(context.Context) error {
+		return func(ctx context.Context) error { return c.Exec(ctx, Cmd("BLPOP", "q", 0).Blocking()) }
 	}
 
-	// A cancel that comes once the reply began to arrive does not cut it.
 	var hc *hookConn
-	c, _ := serve(func(nc net.Conn) net.Conn {
-		hc = &hookConn{Conn: nc, interrupted: make(chan bool, 1)}
-		return hc
-	}, 5*time.Second, "*2\r\n$1\r\nq", "\r\n$1\r\nv\r\n")
+	c, _ := serve(func(nc net.Conn) net.Conn { hc = &hookConn{Conn: nc, interrupted: make(chan bool, 1)}; return hc },
+		5*time.Second, "*2\r\n$1\r\nq", "\r\n$1\r\nv\r\n")
 	ctx, cancel := context.WithCancel(bg)
-	hc.afterRead = func() {
-		cancel()
-		<-hc.interrupted
-	}
-	if kv, err := c.Strings(ctx, "BLPOP", "q", 5); err != nil || len(kv) != 2 || kv[1] != "v" || c.Err() != nil {
-		t.Fatalf("expect the reply under way to be read, got %q %v", kv, err)
+	hc.afterRead = func() { cancel(); <-hc.interrupted }
+	if kv, err := c.Strings(ctx, Cmd("BLPOP", "q", 5).Blocking()); err != nil || len(kv) != 2 || kv[1] != "v" || c.Err() != nil {
+		t.Fatalf("mid-reply cancel: %q %v cerr=%v", kv, err, c.Err())
 	}
 
-	// The rest of a reply comes under the read timeout alone, also with
-	// another blocking command pending.
-	c, _ = serve(func(nc net.Conn) net.Conn {
-		hc = &hookConn{Conn: nc}
-		return hc
-	}, time.Second, "*2\r\n$1\r\nq", "\r\n$1\r\nv\r\n", "*-1\r\n")
+	// First byte waits with zero deadline; rest of frame re-arms WithReadTimeout.
+	c, _ = serve(func(nc net.Conn) net.Conn { hc = &hookConn{Conn: nc}; return hc },
+		time.Second, "*2\r\n$1\r\nq", "\r\n$1\r\nv\r\n")
 	start := time.Now()
-	bp, err := c.Pipeline(bg)
-	if err != nil {
-		t.Fatal(err)
+	cctx, ccancel := context.WithCancel(bg)
+	defer ccancel()
+	if kv, err := c.Strings(cctx, Cmd("BLPOP", "q", 30).Blocking()); err != nil || len(kv) != 2 || kv[1] != "v" {
+		t.Fatalf("Blocking re-arm: %q %v", kv, err)
 	}
-	bp.Send("BLPOP", "q", 30)
-	bp.Send("BLPOP", "q", 30)
-	if kv, err := bp.RecvStrings(); err != nil || len(kv) != 2 {
-		t.Fatalf("got %q %v", kv, err)
-	}
-	if _, err := bp.RecvStrings(); err != ErrNil {
-		t.Fatalf("expect ErrNil, got %v", err)
-	}
-	rd := hc.deadlines()
-	if len(rd) != 3 || rd[0].Sub(start) < 31*time.Second || rd[1].Sub(start) > 2*time.Second || rd[2].Sub(start) < 31*time.Second {
-		t.Fatalf("expect read deadlines 31s, 1s and 31s ahead, got %v", rd)
+	if rd := hc.deadlines(); len(rd) != 2 || !rd[0].IsZero() || rd[1].Sub(start) < time.Second || rd[1].Sub(start) > 2*time.Second {
+		t.Fatalf("read deadlines=%v", rd)
 	}
 
-	// A net.Conn without read deadlines is closed to end the wait.
-	c, got := serve(func(nc net.Conn) net.Conn { return &hookConn{Conn: nc, noDeadlines: true} }, 0)
-	canceled(c, got, blpop(c))
-	// Also when the reply came just before: the Conn is of no use then.
-	c, _ = serve(func(nc net.Conn) net.Conn {
+	cWait, got := serve(func(nc net.Conn) net.Conn { return &hookConn{Conn: nc, noDeadlines: true} }, 0)
+	canceled(cWait, got, blpop(cWait))
+
+	cAfter, _ := serve(func(nc net.Conn) net.Conn {
 		hc = &hookConn{Conn: nc, noDeadlines: true, closed: make(chan bool, 1)}
 		return hc
 	}, 0, "*-1\r\n")
 	ctx, cancel = context.WithCancel(bg)
-	hc.afterRead = func() {
-		cancel()
-		<-hc.closed
+	hc.afterRead = func() { cancel(); <-hc.closed }
+	if err := blpop(cAfter)(ctx); err != context.Canceled || cAfter.Err() == nil {
+		t.Fatalf("after-read noDeadlines: %v cerr=%v", err, cAfter.Err())
 	}
-	if err := c.Exec(ctx, "BLPOP", "q", 0); err != context.Canceled || c.Err() == nil {
-		t.Fatalf("expect context.Canceled and the conn closed, got %v, %v", err, c.Err())
-	}
-	c, _ = serve(func(nc net.Conn) net.Conn {
-		hc = &hookConn{Conn: nc, noDeadlines: true, closed: make(chan bool, 1)}
-		return hc
-	}, 0, "+OK\r\n")
-	ctx, cancel = context.WithCancel(bg)
-	hc.afterRead = func() {
-		cancel()
-		<-hc.closed
-	}
-	if err := c.Send(ctx, "GET", "k"); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.RecvReply(ctx, func(*Reply) error { return nil }); err != context.Canceled || c.Err() == nil {
-		t.Fatalf("RecvReply: expect context.Canceled and the conn closed, got %v, %v", err, c.Err())
-	}
-	c, got = serve(func(nc net.Conn) net.Conn { return &hookConn{Conn: nc, noDeadlines: true} }, 0)
-	canceled(c, got, func(ctx context.Context) error {
-		if err := c.Send(ctx, "MONITOR"); err != nil {
-			return err
-		}
-		return c.RecvReply(ctx, func(*Reply) error { return nil })
-	})
 
-	// RecvReply under a context of its own leaves the next call its.
-	c, got = serve(nil, 5*time.Second, "+OK\r\n")
-	ctx, cancel = context.WithCancel(bg)
-	defer cancel()
-	if err := c.Send(ctx, "GET", "k"); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.RecvReply(ctx, func(*Reply) error { return nil }); err != nil {
-		t.Fatal(err)
-	}
-	<-got
-	canceled(c, got, blpop(c))
-
-	// Replies that came together are read without waiting for more.
 	c, _ = serve(nil, 5*time.Second, "+OK\r\n*-1\r\n")
-	ctx, cancel = context.WithTimeout(bg, 2*time.Second)
-	defer cancel()
-	p, err := c.Pipeline(ctx)
-	if err != nil {
-		t.Fatal(err)
+	dctx, dcancel := context.WithTimeout(bg, 2*time.Second)
+	defer dcancel()
+	mustNoErr(t, c.Pipeline(dctx, func(p Pipeline) error {
+		p.Send(Cmd("GET", "k"))
+		p.Send(Cmd("BLPOP", "q", 0))
+		ok, err1 := p.RecvOK()
+		_, err2 := p.RecvStrings()
+		if err1 != nil || !ok || err2 != ErrNil {
+			return fmt.Errorf("GET=%v/%v BLPOP=%v", ok, err1, err2)
+		}
+		return nil
+	}))
+}
+
+func TestOwnCommandsRequireTheirReply(t *testing.T) {
+	ctx := context.Background()
+	unawaited := []string{"+QUEUED\r\n", ":1\r\n", "$-1\r\n", tstr("OK"), "*1\r\n+OK\r\n"}
+
+	for _, reply := range unawaited {
+		cw := newTestConn(reply, 0)
+		called := false
+		if err := cw.Watch(ctx, []string{"k"}, func(*Conn) error { called = true; return nil }); err != ErrProtocol || called || cw.Err() == nil {
+			t.Errorf("WATCH %q: err=%v called=%t closed=%t", reply, err, called, cw.Err() != nil)
+		}
+		cw.Close()
+
+		cu := newTestConn("+OK\r\n"+reply, 0)
+		if err := cu.Watch(ctx, []string{"k"}, func(*Conn) error { return nil }); err != nil || cu.Err() != ErrProtocol {
+			t.Errorf("UNWATCH %q: err=%v cerr=%v", reply, err, cu.Err())
+		}
+		cu.Close()
+
+		cli, _, _ := subServer(t, time.Second, func([]string) string { return reply })
+		var errs []error
+		for _, err := range cli.Monitor(ctx) {
+			errs = append(errs, err)
+		}
+		if len(errs) != 1 || errs[0] != ErrProtocol || cli.Stats().Open != 0 {
+			t.Errorf("MONITOR %q: errs=%v stats=%+v", reply, errs, cli.Stats())
+		}
 	}
-	p.Send("GET", "k")
-	p.Send("BLPOP", "q", 0)
-	if ok, err := p.RecvOK(); err != nil || !ok {
-		t.Fatalf("GET: got %v %v", ok, err)
+
+	cwErr := newTestConn("-ERR denied\r\n", 0)
+	defer cwErr.Close()
+	if err := cwErr.Watch(ctx, []string{"k"}, func(*Conn) error { return nil }); err != RedisError("ERR denied") || cwErr.Err() != nil {
+		t.Errorf("WATCH err reply: %v closed=%t", err, cwErr.Err() != nil)
 	}
-	if _, err := p.RecvStrings(); err != ErrNil {
-		t.Fatalf("BLPOP: expect ErrNil, got %v", err)
+
+	for _, reply := range append(unawaited, "+OK\r\n") {
+		var now time.Duration
+		dials := 0
+		cli, _ := Open("", WithHealthCheck(time.Second), WithDialer(func(context.Context) (*Conn, error) {
+			if dials++; dials == 1 {
+				return newTestConn("+OK\r\n"+reply, 0), nil
+			}
+			return newTestConn("+OK\r\n", 0), nil
+		}))
+		cli.clock = func() time.Duration { return now }
+		mustNoErr(t, cli.Exec(ctx, Cmd("SET", "k", "v")))
+		now += 2 * time.Second
+		if err := cli.Exec(ctx, Cmd("SET", "k", "v")); err != nil || dials != 2 {
+			t.Errorf("health %q: err=%v dials=%d", reply, err, dials)
+		}
+		cli.Close()
 	}
 }

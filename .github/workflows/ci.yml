@@ -24,10 +24,13 @@ jobs:
       matrix:
         # the version in go.mod, and the latest one
         go: ['1.25.x', stable]
+    env:
+      # the TestRedis tests fail, instead of skipping, without the server
+      REDISGO_REQUIRE_REDIS: 1
     services:
-      # for TestRedis, which is skipped without a server on 127.0.0.1:6379
+      # for the TestRedis tests: the minor version they are run against
       redis:
-        image: redis:8-alpine
+        image: redis:8.12-alpine
         ports:
           - 6379:6379
         options: >-
@@ -60,11 +63,8 @@ jobs:
       - name: test
         run: go test -race -count=1 -timeout 5m ./...
 
-      # fails if TestRedis was skipped, without the redis service
       - name: test against redis
-        shell: bash
-        run: |
-          go test -run '^TestRedis$' -v -count=1 -timeout 1m . | grep -- '--- PASS: TestRedis'
+        run: go test -run '^TestRedis' -count=1 -timeout 3m ./...
 
       # 32-bit platforms, where int and atomic alignment differ
       - name: test on 386

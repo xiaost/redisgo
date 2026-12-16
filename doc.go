@@ -1,8 +1,9 @@
-// Package redisgo is a zero-dependency Redis client (RESP2) with safe defaults
-// and allocation-free hot paths. It talks to a single Redis server: Cluster,
-// Sentinel, and RESP3 are not supported.
+// Package redisgo is a lean, high-performance RESP2 client for one Redis
+// server with zero external dependencies. Cluster, Sentinel, and RESP3 are not
+// supported.
 //
-// Create a [Client] with [Open] or [OpenURL] and share it across goroutines:
+// Open a [Client], share it across goroutines, and pass a [Command] from [Cmd],
+// [Script.Cmd], or [Script.CmdSHA]:
 //
 //	client, err := redisgo.Open("127.0.0.1:6379")
 //	if err != nil {
@@ -10,61 +11,90 @@
 //	}
 //	defer client.Close()
 //
-//	if err := client.Exec(ctx, "SET", "key", "value", "EX", 60); err != nil {
-//		return err
-//	}
-//	s, err := client.String(ctx, "GET", "key") // ErrNil if the key is missing
+//	err = client.Exec(ctx, redisgo.Cmd("SET", "key", "value", "EX", redisgo.Seconds(time.Minute)))
+//	s, err := client.String(ctx, redisgo.Cmd("GET", "key")) // ErrNil if missing
 //
-// Use [Client.Pipeline] to batch commands, [Client.Tx] and [Client.Watch] for
-// transactions, [Client.Scan] with [Cmd] to unpack a reply into typed
-// destinations, and [Client.Subscribe] for Pub/Sub. A [Conn] is a single
-// connection with the same command methods, not safe for concurrent use.
+// # Commands and Scope
 //
-// # Arguments
+// redisgo focuses on the RESP2 protocol and connection lifecycle: it does not
+// check Redis business command syntax, option names, or command-specific unit
+// rules, so any server or module command is sent as written. Every command is
+// sent once and never retried.
 //
-// Arguments may be string, []byte, bool, int, uint, and float types of any
-// size, and time.Time. []string, [][]byte, []bool, []int, []int32, []int64,
-// []uint32, []uint64, []float32, []float64, []any, and map[string]T with T
-// string, []byte, int, int64, float64, or any (holding scalars) are flattened
-// into separate arguments. A time.Duration is sent as nanoseconds and a
-// net.IP as its bytes, which Scan reads back. Other types fail with
-// [ErrInvalidArgType], other named types included: convert them.
+// Only protocol-control commands are refused with [ErrInvalidArgument]:
+//   - dedicated APIs: MULTI, EXEC, DISCARD ([Client.Tx]), WATCH, UNWATCH
+//     ([Client.Watch]), SUBSCRIBE, PSUBSCRIBE, UNSUBSCRIBE, PUNSUBSCRIBE
+//     ([Client.Subscribe], [Subscription]), and MONITOR ([Client.Monitor]);
+//   - unsupported protocol modes: HELLO with protocol != 2, SSUBSCRIBE,
+//     SUNSUBSCRIBE, SYNC, PSYNC, REPLCONF, and CLIENT REPLY OFF or SKIP;
+//   - on single-command [Client] methods: connection-state commands (SELECT,
+//     AUTH, HELLO with AUTH or SETNAME, RESET, QUIT, ASKING, READONLY,
+//     READWRITE, CLIENT SETNAME/SETINFO/CACHING/NO-EVICT/NO-TOUCH/TRACKING/KILL,
+//     SCRIPT DEBUG) and connection-dependent commands (WAIT, WAITAOF).
 //
-// # Convenience and allocations
+// # API Overview
 //
-// The getters return values the caller owns, which is the simple and safe
-// default. Where a hot path must not allocate, there is a scoped alternative:
+//   - Single value: [Client.Exec] (discard reply), [Client.OK], [Client.String],
+//     [Client.Bytes], [Client.Int], [Client.Int64], [Client.Float64],
+//     [Client.Bool], [Client.Strings], [Client.BytesSlice], [Client.StringMap].
+//   - Multiple or nullable values: [Client.Scan] with [Optional].
+//   - Zero-allocation reads: [Client.AppendBytes] into a reused buffer, or
+//     [Client.WithReply] with [Reply.RawBytes] / [Reply.Array] (valid only in fn).
+//   - Batching & transactions: [Client.Pipeline], [Client.Tx], [Client.Watch].
+//   - Streams & iterators: [Client.ScanKeys], [Client.SScan], [Client.HScan],
+//     [Client.ZScan], [Client.ScanPage], [Client.Subscribe], [Client.PSubscribe],
+//     [Client.Monitor].
+//   - Dedicated connection: [Client.WithConn] (pooled), [Client.Dial], [Dial],
+//     [DialURL], [NewConn].
+//   - Testing without Redis: subpackage [github.com/xiaost/redisgo/redistest]
+//     provides an in-memory RESP2 mock server via [WithNetDialer] with zero
+//     production overhead.
 //
-//   - [Client.Exec], [Client.OK], [Client.Int64], [Client.Float64], and
-//     [Client.Bool] do not allocate.
-//   - [Client.String] and [Client.Bytes] allocate the returned value.
-//     [Client.AppendBytes] appends to the caller's buffer instead, and
-//     [Client.WithReply] with [Reply.RawBytes] reads the reply in place; the
-//     bytes are valid only inside the callback.
-//   - [Client.Strings], [Client.BytesSlice], and [Client.StringMap] allocate
-//     what they return; [Reply.Array] inside [Client.WithReply] reads the
-//     elements in place.
-//   - [Client.Scan] does not allocate for numeric and bool destinations, plain
-//     or [Optional], and for reused *[]byte destinations.
-//   - [Subscription.Receive] copies each message; [Conn.RecvReply] reads it in
-//     place.
+// [Conn] mirrors [Client] on all command, script, batch, transaction, and scan
+// methods; WithConn, Subscribe, PSubscribe, and Monitor are Client-only.
 //
-// The same applies to [Conn] and the Recv methods of [Pipeline]. A reply over
-// 64KB, or over [WithReadBuffer] if larger, also allocates a temporary read
-// buffer, except a bulk string read by String, Bytes, or AppendBytes.
+// # Arguments and Formatting Wrappers
 //
-// # Contexts and timeouts
+// Accepted argument types are a closed set: string, []byte, bool ("1"/"0"),
+// all signed/unsigned integer types, float32, float64, [Seconds], [Milliseconds],
+// and flattened slices ([]string, [][]byte, []bool, []int, []int32, []int64,
+// []uint32, []uint64, []float32, []float64, []any up to depth 8).
 //
-// [WithReadTimeout] and [WithWriteTimeout] bound each reply and each write,
-// and a context deadline bounds the whole call, the wait for a pooled
-// connection included; whichever comes first applies. A blocking command such
-// as BLPOP or XREAD BLOCK adds its own timeout to the read timeout, or
-// removes the read timeout if it blocks forever, so it needs no setup.
+// Ambiguous or unordered types fail with [ErrInvalidArgument] before I/O:
+//   - time.Duration: pass [Seconds](d), [Milliseconds](d), or d.Seconds();
+//   - time.Time: pass t.Unix(), t.UnixMilli(), or t.Format(time.RFC3339Nano);
+//   - net.IP: pass ip.String() or []byte(ip);
+//   - maps, other slices, structs, and other named types: flatten or convert.
 //
-// Canceling the context ends the wait for a connection, for the reply to a
-// blocking command, and for a message in [Subscription.Receive] or
-// [Conn.RecvReply]. [Client.Close] ends them too, but for a message in
-// Conn.RecvReply and on a Conn of [Client.Dial]. Other I/O in progress runs
-// to its timeout. Watching a context that can be canceled makes a blocking
-// command allocate.
+// Whole-number floats encode as exact integers; -0.0 encodes as "-0".
+//
+// # Allocations
+//
+// Under a cancelable ctx with deadline, for an inline non-blocking [Cmd] and a
+// reply up to 64KB (<= 1024 top-level / <= 4096 nested array elements):
+//   - 0 allocs/op: Exec, OK, Int, Int64, Float64, Bool, AppendBytes (with cap),
+//     WithReply + RawBytes, Scan / Pipeline.RecvScan into numeric/bool
+//     (plain or Optional) or reused *[]byte, pooled Pipeline/Tx/WithConn,
+//     Subscription.ReceiveReply, and RedisError.Code;
+//   - 1 alloc/op: String, Bytes (returned value only), and Subscription.Receive
+//     on a named channel (payload only).
+//
+// Stored/interface-passed Commands, [Command.Blocking] watches, and switching
+// ctx on a [Subscription] allocate as expected.
+//
+// # Timeouts, Blocking Commands, and Cancellation
+//
+// Ordinary calls check ctx.Err() before I/O and bound each read/write by
+// min(ctx.Deadline(), timeout) (30s defaults, 0 allocs); canceling ctx does
+// not interrupt an in-flight non-blocking read or write.
+//
+// Mark blocking commands (such as BLPOP, XREAD BLOCK, or WAIT on a [Conn])
+// with [Command.Blocking]: it skips [WithReadTimeout] until the first reply
+// byte arrives, watches ctx.Done() and [Client.Close] for immediate
+// interruption, re-arms WithReadTimeout for the rest of the frame, and refuses
+// a ctx that cannot end. The default TCP dialer enables Keepalive (15s idle,
+// 5s interval, 3 probes) to detect dead peers on idle connections.
+//
+// Timeouts caused by ctx's deadline match context.DeadlineExceeded once
+// ctx.Err() reports it; option timeouts match os.ErrDeadlineExceeded.
 package redisgo

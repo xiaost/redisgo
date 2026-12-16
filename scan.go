@@ -1,36 +1,81 @@
 package redisgo
 
-type scanOptKind uint8
+// ScanKeysOption configures ScanKeys: WithMatch, WithCount, or WithType.
+// Of an option given twice the last counts; a nil one is refused.
+type ScanKeysOption interface {
+	scanKeysOption()
+}
 
-const (
-	scanOptNone scanOptKind = iota
-	scanOptMatch
-	scanOptCount
-	scanOptType
+// ScanOption configures ScanKeys, SScan, HScan, and ZScan: WithMatch or
+// WithCount. WithType, which only SCAN takes, is a ScanKeysOption alone, and
+// does not compile as a ScanOption.
+type ScanOption interface {
+	ScanKeysOption
+	scanOption()
+}
+
+type (
+	scanMatch string
+	scanCount int64
+	scanType  string
 )
 
-// ScanOption configures ScanKeys, SScan, HScan, and ZScan iterators.
-type ScanOption struct {
-	kind scanOptKind
-	str  string
-	num  int64
-}
+func (scanMatch) scanKeysOption() {}
+func (scanMatch) scanOption()     {}
+func (scanCount) scanKeysOption() {}
+func (scanCount) scanOption()     {}
+func (scanType) scanKeysOption()  {}
 
-// WithMatch filters iterated elements using Redis MATCH pattern. An empty
-// pattern does not filter.
+// WithMatch sends the MATCH pattern, which Redis applies to the elements of
+// each page. The default, and an empty pattern, is none: every element.
 func WithMatch(pattern string) ScanOption {
-	return ScanOption{kind: scanOptMatch, str: pattern}
+	return scanMatch(pattern)
 }
 
-// WithCount sets the Redis COUNT hint per page.
+// WithCount sends the COUNT hint, how much work Redis does for each page.
+// The default, and zero, is none, which Redis takes as 10. A negative count
+// is refused.
 func WithCount(n int64) ScanOption {
-	return ScanOption{kind: scanOptCount, num: n}
+	return scanCount(n)
 }
 
-// WithType filters keys by Redis data type (for example "string", "hash",
-// "set", "zset", "list", "stream"). Only supported by ScanKeys.
-func WithType(typ string) ScanOption {
-	return ScanOption{kind: scanOptType, str: typ}
+// WithType sends the TYPE of the keys that ScanKeys yields, such as "string",
+// "hash", "set", "zset", "list", or "stream". The default, and an empty type,
+// is none: every key.
+func WithType(typ string) ScanKeysOption {
+	return scanType(typ)
+}
+
+// scanSpec is what the options of an iterator say, the last of each kind
+// counting, and the refusal of them, if any.
+type scanSpec struct {
+	match, typ string
+	count      int64
+	err        error
+}
+
+// scanSpecOf reads opts, by their types, so that they do not escape: the
+// iterator keeps what they say, not them.
+func scanSpecOf[O ScanKeysOption](opts []O) scanSpec {
+	var s scanSpec
+	for _, opt := range opts {
+		switch o := any(opt).(type) {
+		case scanMatch:
+			s.match = string(o)
+		case scanCount:
+			s.count = int64(o)
+		case scanType:
+			s.typ = string(o)
+		default:
+			return scanSpec{err: errNilOption}
+		}
+	}
+	if s.count < 0 {
+		s.err = errScanCount
+	} else if len(s.match) > maxCmdLen || len(s.typ) > maxCmdLen {
+		s.err = errBulkTooLarge
+	}
+	return s
 }
 
 type scanOptions struct {
@@ -38,49 +83,25 @@ type scanOptions struct {
 	tailLen int
 }
 
-func buildScanOptions(opts []ScanOption, allowType bool) (scanOptions, error) {
-	var (
-		match    string
-		hasMatch bool
-		count    int64
-		hasCount bool
-		typ      string
-		hasType  bool
-	)
-	for _, opt := range opts {
-		switch opt.kind {
-		case scanOptNone:
-		case scanOptMatch:
-			match = opt.str
-			hasMatch = opt.str != ""
-		case scanOptCount:
-			if opt.num < 0 {
-				return scanOptions{}, errScanCount
-			}
-			count = opt.num
-			hasCount = opt.num > 0
-		case scanOptType:
-			if opt.str != "" && !allowType {
-				return scanOptions{}, errScanType
-			}
-			typ = opt.str
-			hasType = opt.str != ""
-		}
-	}
+// options returns the arguments that s adds to each page, or its refusal.
+func (s *scanSpec) options() (scanOptions, error) {
 	var so scanOptions
-	if hasMatch {
+	if s.err != nil {
+		return so, s.err
+	}
+	if s.match != "" {
 		so.tail[so.tailLen] = "MATCH"
-		so.tail[so.tailLen+1] = match
+		so.tail[so.tailLen+1] = s.match
 		so.tailLen += 2
 	}
-	if hasCount {
+	if s.count > 0 {
 		so.tail[so.tailLen] = "COUNT"
-		so.tail[so.tailLen+1] = count
+		so.tail[so.tailLen+1] = s.count
 		so.tailLen += 2
 	}
-	if hasType {
+	if s.typ != "" {
 		so.tail[so.tailLen] = "TYPE"
-		so.tail[so.tailLen+1] = typ
+		so.tail[so.tailLen+1] = s.typ
 		so.tailLen += 2
 	}
 	return so, nil

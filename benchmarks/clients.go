@@ -108,29 +108,29 @@ func ensureSeeded(tb testing.TB) {
 				tb.Fatalf("seed %s: %v", addr, err)
 			}
 		}
-		must(cli.Exec(ctx, "SET", keySmall, valSmall))
-		must(cli.Exec(ctx, "SET", keyLarge, valLarge))
-		must(cli.Exec(ctx, "SET", keyCounter, 41))
-		must(cli.Exec(ctx, "MSET",
+		must(cli.Exec(ctx, redisgo.Cmd("SET", keySmall, valSmall)))
+		must(cli.Exec(ctx, redisgo.Cmd("SET", keyLarge, valLarge)))
+		must(cli.Exec(ctx, redisgo.Cmd("SET", keyCounter, 41)))
+		must(cli.Exec(ctx, redisgo.Cmd("MSET",
 			keysMGet5[0], "value-01",
 			keysMGet5[1], "value-02",
 			keysMGet5[3], "value-04",
 			keysMGet5[4], "value-05",
-		))
-		must(cli.Exec(ctx, "DEL", keysMGet5[2], keyHash, keyHMGet))
-		h := make(map[string]string, 10)
+		)))
+		must(cli.Exec(ctx, redisgo.Cmd("DEL", keysMGet5[2], keyHash, keyHMGet)))
+		fields := make([]any, 0, 20)
 		for i := range 10 {
-			h[fmt.Sprintf("field_%02d", i)] = fmt.Sprintf("value_%02d_payload", i)
+			fields = append(fields, fmt.Sprintf("field_%02d", i), fmt.Sprintf("value_%02d_payload", i))
 		}
-		must(cli.Exec(ctx, "HSET", keyHash, h))
-		must(cli.Exec(ctx, "HSET", keyHMGet,
+		must(cli.Exec(ctx, redisgo.Cmd("HSET", keyHash, fields)))
+		must(cli.Exec(ctx, redisgo.Cmd("HSET", keyHMGet,
 			"name", "alice",
 			"age", "30",
 			"score", "98.5",
 			"active", "1",
-		))
-		must(cli.Exec(ctx, "SET", keyTxA, 0))
-		must(cli.Exec(ctx, "SET", keyTxB, 0))
+		)))
+		must(cli.Exec(ctx, redisgo.Cmd("SET", keyTxA, 0)))
+		must(cli.Exec(ctx, redisgo.Cmd("SET", keyTxB, 0)))
 	})
 }
 
@@ -149,7 +149,7 @@ func openRedisgo(tb testing.TB) (*redisgo.Client, *ioTracker) {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	if err := cli.Ping(context.Background()); err != nil {
+	if err := cli.Exec(context.Background(), redisgo.Cmd("PING")); err != nil {
 		cli.Close()
 		tb.Fatal(err)
 	}

@@ -4,72 +4,33 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"math/rand/v2"
 	"net"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func tstr(s string) string {
-	b := make([]byte, 0, 30+len(s))
-	b = append(b, '$')
-	b = strconv.AppendInt(b, int64(len(s)), 10)
-	b = append(b, crlf...)
-	b = append(b, s...)
-	b = append(b, crlf...)
-	return string(b)
-}
-
-func tcmd(aa ...string) string {
-	s := strings.Join(aa, "")
-	b := make([]byte, 0, 30+len(s))
-	b = append(b, '*')
-	b = strconv.AppendInt(b, int64(len(aa)), 10)
-	b = append(b, crlf...)
-	b = append(b, s...)
-	return string(b)
-}
-
 func encode(t *testing.T, cmd string, args ...any) string {
 	t.Helper()
 	n, size, err := argsInfo(args)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	b := appendCommand(nil, cmd, n, args)
-	if len(b) > cmdSize(cmd, size) {
-		t.Fatalf("encoded %d bytes exceeds bound %d: %q", len(b), cmdSize(cmd, size), b)
-	}
-	if strings.Count(string(b), "\r\n") != 1+2*(n+1) {
-		t.Fatalf("bulk count mismatch: %q", b)
+	if len(b) > cmdSize(cmd, size) || strings.Count(string(b), "\r\n") != 1+2*(n+1) {
+		t.Fatalf("bad encoded %d (bound %d): %q", len(b), cmdSize(cmd, size), b)
 	}
 	return string(b)
 }
 
-func TestCommandTimeZeroAlloc(t *testing.T) {
-	ctx := context.Background()
-	ts := time.Date(2026, 11, 29, 2, 30, 0, 123456789, time.UTC)
-	c, err := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	allocs := testing.AllocsPerRun(100, func() {
-		if err := c.Exec(ctx, "SET", "ts", ts); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("time.Time arg expect 0 allocs, got %v", allocs)
-	}
-}
-
 func TestCommand(t *testing.T) {
-	ts := time.Date(2026, 11, 29, 2, 30, 0, 0, time.UTC)
-	cases := []struct {
+	for _, c := range []struct {
 		cmd  string
 		args []any
 		want string
@@ -95,278 +56,339 @@ func TestCommand(t *testing.T) {
 		{"CMD", []any{[]float32{0.5, -1.5}}, tcmd(tstr("CMD"), tstr("0.5"), tstr("-1.5"))},
 		{"CMD", []any{[]float64{1.5, -2.5}}, tcmd(tstr("CMD"), tstr("1.5"), tstr("-2.5"))},
 		{"CMD", []any{[]any{"x", []any{1, []string{"y"}, true}}}, tcmd(tstr("CMD"), tstr("x"), tstr("1"), tstr("y"), tstr("1"))},
-		{"CMD", []any{map[string]string{"f1": "v1"}}, tcmd(tstr("CMD"), tstr("f1"), tstr("v1"))},
-		{"CMD", []any{map[string][]byte{"f1": []byte("v1")}}, tcmd(tstr("CMD"), tstr("f1"), tstr("v1"))},
-		{"CMD", []any{map[string]int{"f1": 7}}, tcmd(tstr("CMD"), tstr("f1"), tstr("7"))},
-		{"CMD", []any{map[string]int64{"f1": 42}}, tcmd(tstr("CMD"), tstr("f1"), tstr("42"))},
-		{"CMD", []any{map[string]float64{"f1": 2.5}}, tcmd(tstr("CMD"), tstr("f1"), tstr("2.5"))},
-		{"CMD", []any{map[string]any{"f1": true}}, tcmd(tstr("CMD"), tstr("f1"), tstr("1"))},
-		{"CMD", []any{map[string]string{}}, tcmd(tstr("CMD"))},
-		{"SET", []any{"ts", ts}, tcmd(tstr("SET"), tstr("ts"), tstr("2026-11-29T02:30:00Z"))},
-	}
-	for _, c := range cases {
+		{"CMD", []any{2592000.0, 1e6, float32(1e6), 123456789.5, -0.5, 0.0},
+			tcmd(tstr("CMD"), tstr("2592000"), tstr("1000000"), tstr("1000000"), tstr("123456789.5"), tstr("-0.5"), tstr("0"))},
+		{"CMD", []any{1e20, 1e21, 1e-6, 1e-7, float32(1e21), float32(1e-7)},
+			tcmd(tstr("CMD"), tstr("100000000000000000000"), tstr("1e+21"), tstr("0.000001"), tstr("1e-07"), tstr("1e+21"), tstr("1e-07"))},
+		{"INCRBY", []any{"k", float64(1 << 60)}, tcmd(tstr("INCRBY"), tstr("k"), tstr("1152921504606846976"))},
+		{"INCRBY", []any{"k", float32(-1 << 60)}, tcmd(tstr("INCRBY"), tstr("k"), tstr("-1152921504606846976"))},
+		{"CMD", []any{math.Nextafter(0x1p63, 0), -0x1p63, 0x1p63, math.Nextafter(-0x1p63, math.Inf(-1)), float64(1 << 64)},
+			tcmd(tstr("CMD"), tstr("9223372036854774784"), tstr("-9223372036854775808"), tstr("9223372036854775808"), tstr("-9223372036854777856"), tstr("18446744073709551616"))},
+		{"CMD", []any{math.Nextafter32(0x1p63, 0), float32(0x1p63), math.Nextafter32(1e21, 0), math.Nextafter(1e21, 0)},
+			tcmd(tstr("CMD"), tstr("9223371487098961920"), tstr("9223372036854775808"), tstr("999999949672133165056"), tstr("999999999999999868928"))},
+		{"CMD", []any{[]float32{1 << 27}, []float64{1 << 60}, []any{float64(-1 << 60), float32(-1 << 27)}},
+			tcmd(tstr("CMD"), tstr("134217728"), tstr("1152921504606846976"), tstr("-1152921504606846976"), tstr("-134217728"))},
+		{"CMD", []any{math.Copysign(0, -1), float32(math.Copysign(0, -1)), math.NaN()},
+			tcmd(tstr("CMD"), tstr("-0"), tstr("-0"), tstr("NaN"))},
+		{"CMD", []any{-0.0000012345678901234567, math.Inf(1), math.Inf(-1), []float64{1e6}, []any{1e6}},
+			tcmd(tstr("CMD"), tstr("-0.0000012345678901234567"), tstr("+Inf"), tstr("-Inf"), tstr("1000000"), tstr("1000000"))},
+	} {
 		if got := encode(t, c.cmd, c.args...); got != c.want {
 			t.Errorf("%s %v:\nexpect: %q\nget:    %q", c.cmd, c.args, c.want, got)
 		}
 	}
 }
 
-func TestCommandMapMultiKeys(t *testing.T) {
-	got := encode(t, "HSET", "k", map[string]any{
-		"s": "str",
-		"b": []byte("bin"),
-		"i": 7,
-		"f": 2.5,
-		"t": true,
-	})
-	if !strings.HasPrefix(got, "*12\r\n$4\r\nHSET\r\n$1\r\nk\r\n") {
-		t.Fatalf("unexpected HSET header: %q", got)
-	}
-	for _, pair := range []string{
-		tstr("s") + tstr("str"),
-		tstr("b") + tstr("bin"),
-		tstr("i") + tstr("7"),
-		tstr("f") + tstr("2.5"),
-		tstr("t") + tstr("1"),
-	} {
-		if !strings.Contains(got, pair) {
-			t.Fatalf("missing pair %q in %q", pair, got)
-		}
-	}
-}
-
-func TestCommandInvalidArg(t *testing.T) {
+func TestCommandInvalidArgs(t *testing.T) {
+	const mapHint = "put its keys and values in a []any, in the order that the command takes them"
 	cyc := []any{nil}
 	cyc[0] = cyc
 	deep := []any{"leaf"}
 	for range maxArgDepth {
 		deep = []any{deep}
 	}
-	for _, a := range []any{
-		nil, 1i, struct{}{}, []struct{}{}, &struct{}{},
-		map[string][]int{"k": {1}},
-		map[string]any{"k": []int{1}},
-		cyc,
-		deep,
+	cyclicMap := map[string]any{}
+	cyclicMap["self"] = cyclicMap
+
+	for i, tc := range []struct {
+		args []any
+		want string
+	}{
+		{[]any{"k", map[string]string{"f": "v"}}, "args[1] (map[string]string): a map has no order: " + mapHint},
+		{[]any{"k", map[string]any{}}, "args[1] (map[string]interface {}): a map has no order: " + mapHint},
+		{[]any{"k", map[string]int{"f": 1}}, "args[1] (map[string]int): a map has no order: " + mapHint},
+		{[]any{"k", []any{"f", map[string][]byte{"f": nil}}}, "args[1][1] (map[string][]uint8): a map has no order: " + mapHint},
+		{[]any{"k", map[int]string{1: "v"}}, "args[1] (map[int]string): a map has no order: " + mapHint},
+		{[]any{cyclicMap}, "args[0] (map[string]interface {}): a map has no order: " + mapHint},
+		{[]any{"k", 1i}, "args[1]"}, {[]any{"k", []struct{}{}}, "args[1]"},
+		{[]any{"k", map[string][]int{"k": {1}}}, "args[1]"}, {[]any{"k", deep}, "args[1]"},
+		{[]any{"k", struct{}{}}, "args[1] (struct {}): unsupported type: encode it as a string or []byte, as json.Marshal does"},
+		{[]any{nil}, "args[0] is nil: leave it out"},
+		{[]any{"k", "EX", Seconds(time.Second), struct{}{}}, "args[3] (struct {}): unsupported type"},
+		{[]any{[]any{"a", struct{}{}}}, "args[0][1] (struct {}): unsupported type"},
+		{[]any{[]any{"a", []any{"b", testID(1)}}}, "args[0][1][1] (redisgo.testID): unsupported type: pass int64(v)"},
+		{[]any{"k", cyc}, "args[1][0][0][0][0][0][0][0][0] ([]interface {}): nested more than 8 deep: flatten it into one []any"},
+		{[]any{[]uint16{1}}, "args[0] ([]uint16): unsupported type: put its elements in a []any"},
+		{[]any{&struct{}{}}, "args[0] (*struct {}): unsupported type"},
+		{[]any{"k", testID(1)}, "args[1] (redisgo.testID): unsupported type"},
+		{[]any{[]any{testLevel(1)}}, "args[0][0] (redisgo.testLevel): unsupported type: pass int64(v) or v.String()"},
+		{[]any{[]testID{1}}, "args[0] ([]redisgo.testID): unsupported type"},
+		{[]any{testOctets{1}}, "args[0] (redisgo.testOctets): unsupported type"},
+		{[]any{[]any{[]testOctet{1}}}, "args[0][0] ([]redisgo.testOctet): unsupported type"},
 	} {
-		_, _, err := argsInfo([]any{"k", a})
-		if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), "args[1] (") {
-			t.Errorf("%T: expect ErrInvalidArgType naming args[1], got %v", a, err)
+		if _, _, err := argsInfo(tc.args); !errors.Is(err, ErrInvalidArgument) || !strings.HasPrefix(err.Error(), "redisgo: invalid argument: "+tc.want) {
+			t.Errorf("%d: got %v, want prefix %q", i, err, tc.want)
 		}
 	}
-}
 
-func TestSendInvalidArgKeepsConn(t *testing.T) {
 	ctx := context.Background()
-	c := newTestConn("+PONG\r\n", 0)
-	if err := c.Send(ctx, "SET", "k", struct{}{}); !errors.Is(err, ErrInvalidArgType) {
-		t.Fatal(err)
+	c := newTestConn("+PONG\r\n+OK\r\n+OK\r\n+OK\r\n", 0)
+	defer c.Close()
+	if err := c.Exec(ctx, Cmd("HSET", "k", map[string]string{"f": "v"})); !errors.Is(err, ErrInvalidArgument) || c.pd != 0 || c.bw.Buffered() != 0 {
+		t.Fatalf("HSET map: %v", err)
 	}
-	if c.Err() != nil || c.pd != 0 || c.bw.Buffered() != 0 {
-		t.Fatalf("conn poisoned: err=%v pd=%d buffered=%d", c.Err(), c.pd, c.bw.Buffered())
+	if err := sendRaw(c, "SET", "k", struct{}{}); !errors.Is(err, ErrInvalidArgument) || c.Err() != nil || c.pd != 0 || c.bw.Buffered() != 0 {
+		t.Fatalf("conn poisoned: %v", c.Err())
 	}
-	if b, err := c.Bytes(ctx, "PING"); err != nil || string(b) != "PONG" {
+	if b, err := c.Bytes(ctx, Cmd("PING")); err != nil || string(b) != "PONG" {
 		t.Fatal(b, err)
 	}
+	for _, args := range [][]any{{"z", map[string]float64{"10": 20}}, {"z", "NX", map[string]int{"a": 1}}, {[]any{"z", map[string]any{"a": 1.5}}}} {
+		if err := sendRaw(c, "zadd", args...); !errors.Is(err, ErrInvalidArgument) || !strings.HasSuffix(err.Error(), mapHint) || c.pd != 0 {
+			t.Errorf("ZADD %v: %v", args, err)
+		}
+	}
+	for _, tc := range [][]any{{"ZADD", "z", []any{20, "10"}}, {"HSET", "h", []any{"10", 20}}} {
+		mustNoErr(t, sendRaw(c, tc[0].(string), tc[1:]...))
+	}
+
+	c2 := newTestConn("+OK\r\n", 0)
+	defer c2.Close()
+	sc := NewScript("return 1")
+	cli := openFakeClient(t, "+OK\r\n")
+	for want, err := range map[string]error{
+		"args[1] (struct {})": c2.Exec(ctx, sc.Cmd([]string{"key"}, "ok", struct{}{})),
+		"args[0] (struct {})": c2.Pipeline(ctx, func(p Pipeline) error { p.Send(sc.CmdSHA(nil, struct{}{})); return p.Err() }),
+		"nil callback":        cli.WithConn(ctx, nil),
+		"nil or zero *Script": cli.LoadScript(ctx, nil),
+		"Watch without keys":  cli.Watch(ctx, nil, func(*Conn) error { return nil }),
+		"zero Command, or Cmd with an empty command name": c2.Exec(ctx, Command{}),
+		"Cmd with an empty command name":                  c2.Exec(ctx, Cmd("", "k")),
+		"negative Skip count":                             c2.Pipeline(ctx, func(p Pipeline) error { return p.Skip(-1) }),
+		"over 512M elements":                              c2.Exec(ctx, Cmd("MGET", bigArgDAG())),
+	} {
+		if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), want) || c2.Err() != nil || c2.pd != 0 {
+			t.Errorf("got %v, want %q (cerr=%v pd=%d)", err, want, c2.Err(), c2.pd)
+		}
+	}
+
+	// Command names with whitespace or control bytes are refused without echoing the name.
+	for _, badName := range []string{"CONFIG GET", "SET\tk", "GET\r\n", "GET\n", "GET\x00secret", "GET\x1f", "GET\x7f", " PING"} {
+		for label, err := range map[string]error{
+			"Client": cli.Exec(ctx, Cmd(badName, "a")),
+			"Conn":   c2.Exec(ctx, Cmd(badName, "a")),
+			"Pipe":   c2.Pipeline(ctx, func(p Pipeline) error { p.Send(Cmd(badName, "a")); return p.Err() }),
+			"Tx":     c2.Tx(ctx, func(tx Tx) error { tx.Send(Cmd(badName, "a")); return tx.Err() }),
+		} {
+			if err != errCmdNameSpace || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "CONFIG") {
+				t.Errorf("%s %q: got %v, want %v", label, badName, err, errCmdNameSpace)
+			}
+		}
+	}
+
+	// Nil ctx takes precedence identically on Client and Conn even with a bad Command.
+	if err := cli.Exec(nil, Command{}); err != errNilCtx {
+		t.Errorf("Client nil ctx + zero Command: got %v, want %v", err, errNilCtx)
+	}
+	if err := c2.Exec(nil, Command{}); err != errNilCtx {
+		t.Errorf("Conn nil ctx + zero Command: got %v, want %v", err, errNilCtx)
+	}
+
+	// Outgoing RESP2 bounds (512MB bulk, 512M elements), tested at exact boundaries via maxCmdLen.
+	if maxCmdLen != maxLen {
+		t.Fatalf("maxCmdLen=%d, want %d", maxCmdLen, maxLen)
+	}
+	func() {
+		defer func(n int) { maxCmdLen = n }(maxCmdLen)
+		maxCmdLen = 64
+		okStr, bigStr := strings.Repeat("a", 64), strings.Repeat("a", 65)
+		okBytes, bigBytes := []byte(okStr), []byte(bigStr)
+		okList, bigList := make([]string, 63), make([]string, 64)
+		okVals, bigVals := make([]any, 63), make([]any, 64)
+		for i := range okVals {
+			okVals[i], bigVals[i] = "x", "x"
+		}
+		bigVals[63] = "x"
+
+		for name, cmd := range map[string]Command{
+			"name ok":     Cmd(okStr),
+			"string ok":   Cmd("SET", okStr, okBytes),
+			"[]string ok": Cmd("MGET", okList),
+			"[]any ok":    Cmd("MGET", okVals),
+		} {
+			if err := newTestConn("+OK\r\n", 0).Exec(ctx, cmd); err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		for name, tc := range map[string]struct {
+			cmd  Command
+			want error
+		}{
+			"name too large":       {Cmd(bigStr), errNameTooLarge},
+			"string too large":     {Cmd("SET", "k", bigStr), errBulkTooLarge},
+			"[]byte too large":     {Cmd("SET", "k", bigBytes), errBulkTooLarge},
+			"[]string elem large":  {Cmd("MGET", []string{bigStr}), errBulkTooLarge},
+			"[][]byte elem large":  {Cmd("MGET", [][]byte{bigBytes}), errBulkTooLarge},
+			"[]any string large":   {Cmd("MGET", []any{bigStr}), errBulkTooLarge},
+			"[]any []string large": {Cmd("MGET", []any{[]string{bigStr}}), errBulkTooLarge},
+			"[]string too many":    {Cmd("MGET", bigList), errCmdTooMany},
+			"[][]byte too many":    {Cmd("MGET", make([][]byte, 64)), errCmdTooMany},
+			"[]bool too many":      {Cmd("MGET", make([]bool, 64)), errCmdTooMany},
+			"[]int too many":       {Cmd("MGET", make([]int, 64)), errCmdTooMany},
+			"[]any too many":       {Cmd("MGET", bigVals), errCmdTooMany},
+			"scalars too many":     {Cmd("MGET", okList, "extra"), errCmdTooMany},
+		} {
+			if err := newTestConn("+OK\r\n", 0).Exec(ctx, tc.cmd); err != tc.want {
+				t.Errorf("%s: got %v, want %v", name, err, tc.want)
+			}
+		}
+
+		// Non-Command APIs refuse >maxCmdLen before dialing, borrowing, or checking closed state.
+		var closedCli *Client
+		var closedConn *Conn
+		var closedSub *Subscription
+		bigScript := NewScript(bigStr)
+		for name, err := range map[string]error{
+			"Open password":     func() error { _, e := Open("localhost:6379", WithPassword(bigStr)); return e }(),
+			"Dial username":     func() error { _, e := Dial(ctx, "localhost:6379", WithUsername(bigStr)); return e }(),
+			"OpenURL password":  func() error { _, e := OpenURL("redis://:" + bigStr + "@localhost:6379"); return e }(),
+			"Client.LoadScript": closedCli.LoadScript(ctx, bigScript),
+			"Conn.LoadScript":   closedConn.LoadScript(ctx, bigScript),
+			"Client.Watch":      closedCli.Watch(ctx, []string{bigStr}, func(*Conn) error { return nil }),
+			"Conn.Watch":        closedConn.Watch(ctx, []string{bigStr}, func(*Conn) error { return nil }),
+			"Client.Subscribe":  func() error { _, e := closedCli.Subscribe(ctx, bigStr); return e }(),
+			"Client.PSubscribe": func() error { _, e := closedCli.PSubscribe(ctx, bigStr); return e }(),
+			"Sub.Subscribe":     closedSub.Subscribe(ctx, bigStr),
+			"Client.ScanKeys":   firstErr(closedCli.ScanKeys(ctx, WithMatch(bigStr))),
+			"Conn.ScanKeys":     firstErr(closedConn.ScanKeys(ctx, WithType(bigStr))),
+			"Client.SScan key":  firstErr(closedCli.SScan(ctx, bigStr)),
+			"Conn.SScan key":    firstErr(closedConn.SScan(ctx, bigStr)),
+			"Client.HScan key":  firstErr(closedCli.HScan(ctx, bigStr)),
+			"Conn.HScan key":    firstErr(closedConn.HScan(ctx, bigStr)),
+			"Client.ZScan key":  firstErr(closedCli.ZScan(ctx, bigStr)),
+			"Conn.ZScan key":    firstErr(closedConn.ZScan(ctx, bigStr)),
+		} {
+			if err != errBulkTooLarge {
+				t.Errorf("%s: got %v, want %v", name, err, errBulkTooLarge)
+			}
+		}
+		if err := closedCli.Watch(ctx, bigList, func(*Conn) error { return nil }); err != errCmdTooMany {
+			t.Errorf("Client.Watch too many keys: %v", err)
+		}
+		if _, err := closedCli.Subscribe(ctx, bigList...); err != errCmdTooMany {
+			t.Errorf("Client.Subscribe too many channels: %v", err)
+		}
+	}()
 }
 
-func TestSendLargeCommand(t *testing.T) {
-	ctx := context.Background()
-	sink := new(bytes.Buffer)
-	fc := &chunkConn{data: []byte("+OK\r\n"), FakeConn: FakeConn{}}
-	c, err := NewConn(fc, WithWriteBuffer(256), WithReadTimeout(0), WithWriteTimeout(0))
-	if err != nil {
-		t.Fatal(err)
+// bigArgDAG returns a tiny []any DAG (~64KB RAM, depth 4) that expands to
+// 512M elements (maxLen), exercising real count saturation without 512MB RAM.
+func bigArgDAG() []any {
+	leaf := make([]bool, 1<<16)
+	rep := func(v any, n int) []any {
+		s := make([]any, n)
+		for i := range s {
+			s[i] = v
+		}
+		return s
 	}
+	return rep(rep(rep(leaf, 16), 16), 32)
+}
+
+func TestSendAndStreamLargeCommands(t *testing.T) {
+	ctx := context.Background()
+
+	sink := new(bytes.Buffer)
+	c, _ := NewConn(&scriptedConn{data: []byte("+OK\r\n")}, WithWriteBuffer(256), WithReadTimeout(0), WithWriteTimeout(0))
 	c.bw.Reset(sink)
 	val := strings.Repeat("v", 1<<20)
-	if err := c.Send(ctx, "SET", "k", val); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Flush(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if sink.String() != tcmd(tstr("SET"), tstr("k"), tstr(val)) {
-		t.Fatal("bad encoding of large command")
-	}
-	if c.cmd != nil {
-		t.Fatalf("scratch buffer of %d bytes kept alive", cap(c.cmd))
+	if sendRaw(c, "SET", "k", val) != nil || c.flushOut() != nil || sink.String() != tcmd(tstr("SET"), tstr("k"), tstr(val)) || c.cmd != nil {
+		t.Fatalf("1MB send failed or kept c.cmd=%d", cap(c.cmd))
 	}
 	sink.Reset()
-	if err := c.Send(ctx, "SET", "k", strings.Repeat("v", 300)); err != nil {
-		t.Fatal(err)
+	if sendRaw(c, "SET", "k", strings.Repeat("v", 300)) != nil || c.flushOut() != nil || cap(c.cmd) == 0 || cap(c.cmd) > maxCmdBuf {
+		t.Fatalf("small scratch c.cmd=%d", cap(c.cmd))
 	}
-	if err := c.Flush(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if cap(c.cmd) == 0 || cap(c.cmd) > maxCmdBuf {
-		t.Fatalf("expect a small scratch buffer to be kept, cap=%d", cap(c.cmd))
-	}
-}
 
-func TestWriteCommandMatchesAppendCommand(t *testing.T) {
-	big := strings.Repeat("x", maxCmdBuf+1024)
-	cases := []struct {
-		name string
+	for _, n := range []int{0, 1, 9, 10, 99, 100, 999, 1000, 9999, 10000, 100000} {
+		encoded := appendBulkString(nil, strings.Repeat("a", n))
+		if got := bulkSize(n); got < len(encoded) || (n < 10000 && got > len(encoded)+3) {
+			t.Fatalf("n=%d: bulkSize=%d actual=%d", n, got, len(encoded))
+		}
+	}
+
+	assertStream := func(cmd string, args []any, bufSizes ...int) {
+		t.Helper()
+		n, size, err := argsInfo(args)
+		mustNoErr(t, err)
+		want := appendCommand(nil, cmd, n, args)
+		if len(want) > cmdSize(cmd, size) {
+			t.Fatalf("len %d > cmdSize %d", len(want), cmdSize(cmd, size))
+		}
+		for _, bs := range bufSizes {
+			var out bytes.Buffer
+			bw := bufio.NewWriterSize(&out, bs)
+			if err := writeCommand(bw, cmd, n, args); err != nil || bw.Flush() != nil || !bytes.Equal(out.Bytes(), want) {
+				t.Fatalf("%s buf=%d mismatch (%dB vs %dB)", cmd, bs, out.Len(), len(want))
+			}
+		}
+	}
+	for _, tc := range []struct {
 		cmd  string
 		args []any
 	}{
-		{"scalars", "CMD", []any{"", "abc", []byte("def"), []byte(nil), true, false,
+		{"CMD", []any{"", "abc", []byte("def"), []byte(nil), true, false,
 			int8(-8), int16(-16), int32(-32), int64(math.MinInt64), math.MaxInt,
 			uint8(8), uint16(16), uint32(32), uint64(math.MaxUint64), uint(math.MaxUint),
 			float32(0.1), -math.MaxFloat64, math.SmallestNonzeroFloat64}},
-		{"slices", "CMD", []any{
-			[]string{"s1", "", "s2"},
-			[][]byte{[]byte("b1"), nil, []byte("b2")},
-			[]bool{true, false},
-			[]int{-1, 0, 1},
-			[]int32{-3, 3},
-			[]int64{math.MinInt64, math.MaxInt64},
-			[]uint32{0, 7},
-			[]uint64{0, math.MaxUint64},
-			[]float32{0.5, -0.5},
-			[]float64{1.5, -2.5},
+		{"CMD", []any{
+			[]string{"s1", "", "s2"}, [][]byte{[]byte("b1"), nil, []byte("b2")}, []bool{true, false},
+			[]int{-1, 0, 1}, []int32{-3, 3}, []int64{math.MinInt64, math.MaxInt64},
+			[]uint32{0, 7}, []uint64{0, math.MaxUint64},
+			[]float32{0.5, -0.5, 1 << 27}, []float64{1.5, -2.5, 1 << 60, math.Nextafter(1e21, 0)},
 			[]any{"nested", []any{int32(7), []string{"deep"}}},
 		}},
-		{"maps_single", "HSET", []any{"k",
-			map[string]string{"f1": "v1"},
-			map[string][]byte{"f2": []byte("v2")},
-			map[string]int{"f2a": 10},
-			map[string]int64{"f2b": -20},
-			map[string]float64{"f2c": 3.5},
-			map[string]any{"f3": int8(-1)},
-			map[string]any{"f4": int16(-2)},
-			map[string]any{"f5": int32(-3)},
-			map[string]any{"f6": int64(-4)},
-			map[string]any{"f7": uint(5)},
-			map[string]any{"f8": uint8(6)},
-			map[string]any{"f9": uint16(7)},
-			map[string]any{"f10": uint32(8)},
-			map[string]any{"f11": uint64(9)},
-			map[string]any{"f12": float32(1.5)},
-			map[string]any{"f13": float64(2.5)},
-			map[string]any{"f14": []byte("bytes")},
-			map[string]any{"f15": "str"},
-			map[string]any{"f16": true},
-		}},
-		{"large", "SET", []any{"k", big}},
+		{"HSET", []any{"k", []any{
+			"f3", int8(-1), "f4", int16(-2), "f5", int32(-3), "f6", int64(-4),
+			"f7", uint(5), "f8", uint8(6), "f9", uint16(7), "f10", uint32(8), "f11", uint64(9),
+			"f12", float32(1.5), "f13", float64(2.5), "f14", []byte("bytes"), "f15", "str", "f16", true,
+		}}},
+		{"SET", []any{"k", strings.Repeat("x", maxCmdBuf+1024)}},
+	} {
+		assertStream(tc.cmd, tc.args, 16, 256, 2048, maxCmdBuf)
 	}
-	for _, bufSize := range []int{16, 256, 2048, maxCmdBuf} {
-		for _, tc := range cases {
-			n, size, err := argsInfo(tc.args)
-			if err != nil {
-				t.Fatalf("%s: %v", tc.name, err)
-			}
-			want := appendCommand(nil, tc.cmd, n, tc.args)
-			if len(want) > cmdSize(tc.cmd, size) {
-				t.Fatalf("%s: len %d exceeds cmdSize %d", tc.name, len(want), cmdSize(tc.cmd, size))
-			}
-			var sink bytes.Buffer
-			bw := bufio.NewWriterSize(&sink, bufSize)
-			if err := writeCommand(bw, tc.cmd, n, tc.args); err != nil {
-				t.Fatalf("%s (buf=%d): %v", tc.name, bufSize, err)
-			}
-			if err := bw.Flush(); err != nil {
-				t.Fatalf("%s (buf=%d): %v", tc.name, bufSize, err)
-			}
-			if !bytes.Equal(sink.Bytes(), want) {
-				t.Fatalf("%s (buf=%d): writeCommand mismatch (got %dB, want %dB)", tc.name, bufSize, sink.Len(), len(want))
-			}
+	for _, arg := range []any{
+		Seconds(-9223372036 * time.Second), Milliseconds(-9223372036854 * time.Millisecond),
+		int64(math.MinInt64), uint64(math.MaxUint64), -0.0000012345678901234567, float32(-1.2345678e-05), true,
+	} {
+		for k := range 80 {
+			assertStream("CMD", []any{strings.Repeat("x", maxCmdBuf-80+k), arg, []any{arg}, []any{"k", arg}}, 256)
 		}
-	}
-}
-
-func TestBulkSizeBoundaries(t *testing.T) {
-	for _, n := range []int{0, 1, 9, 10, 99, 100, 999, 1000, 9999, 10000, 100000} {
-		s := strings.Repeat("a", n)
-		encoded := appendBulkString(nil, s)
-		if got := bulkSize(n); got < len(encoded) {
-			t.Fatalf("n=%d: bulkSize=%d < actual=%d", n, got, len(encoded))
-		}
-		if n < 10000 && bulkSize(n) > len(encoded)+3 {
-			t.Fatalf("n=%d: bulkSize=%d too loose for actual=%d", n, bulkSize(n), len(encoded))
-		}
-	}
-}
-
-func TestSendStreamingAndFlushNoAlloc(t *testing.T) {
-	ctx := context.Background()
-	big := strings.Repeat("b", 128<<10)
-	c, err := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	allocs := testing.AllocsPerRun(50, func() {
-		if err := c.Exec(ctx, "SET", "k", big); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("128KB SET: expect 0 allocs, got %v", allocs)
-	}
-	if c.cmd != nil {
-		t.Fatalf("128KB SET should not allocate c.cmd, got cap=%d", cap(c.cmd))
 	}
 
+	big128, val1M := strings.Repeat("b", 128<<10), strings.Repeat("b", 1<<20)
+	cBig, _ := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
 	ints := make([]int64, 50)
 	for i := range ints {
 		ints[i] = int64(i + 1000)
 	}
-	cInts, _ := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
-	if err := cInts.Exec(ctx, "SADD", "k", ints); err != nil {
-		t.Fatal(err)
+	if allocs := testing.AllocsPerRun(50, func() { mustNoErr(t, cBig.Exec(ctx, Cmd("SET", "k", big128))) }); allocs != 0 || cBig.cmd != nil {
+		t.Fatalf("128KB SET allocs=%v c.cmd=%d", allocs, cap(cBig.cmd))
 	}
-	if cap(cInts.cmd) != 0 {
-		t.Fatalf("50-int SADD should fit in default wbuf without c.cmd, got cap=%d", cap(cInts.cmd))
+	if err := cBig.Exec(ctx, Cmd("SADD", "k", ints)); err != nil || cap(cBig.cmd) != 0 {
+		t.Fatalf("50-int SADD: err=%v cap=%d", err, cap(cBig.cmd))
 	}
-
-	cPipe, _ := NewConn(&FakeConn{reply: []byte("+OK\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
-	allocs = testing.AllocsPerRun(50, func() {
-		pipe, err := cPipe.Pipeline(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for range 200 {
-			pipe.Send("SET", "key", "value")
-		}
-		if err := pipe.Skip(200); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("200-cmd pipeline send/skip: expect 0 allocs, got %v", allocs)
-	}
-	if cap(cPipe.cmd) != 0 {
-		t.Fatalf("pipelining small commands should not allocate c.cmd, got cap=%d", cap(cPipe.cmd))
+	if allocs := testing.AllocsPerRun(50, func() {
+		mustNoErr(t, cBig.Pipeline(ctx, func(pipe Pipeline) error {
+			for range 200 {
+				pipe.Send(Cmd("SET", "key", "value"))
+			}
+			return pipe.Skip(200)
+		}))
+	}); allocs != 0 || cap(cBig.cmd) != 0 {
+		t.Fatalf("200-cmd pipe allocs=%v cap=%d", allocs, cap(cBig.cmd))
 	}
 
-	cf, _ := NewConn(&failConn{}, WithReadTimeout(0), WithWriteTimeout(0))
-	if err := cf.Send(ctx, "SET", "k", big); err == nil || cf.Err() != err || !cf.closed {
-		t.Fatalf("expected fatal write error on streaming fail, err=%v cerr=%v closed=%v", err, cf.Err(), cf.closed)
+	cf, _ := NewConn(&scriptedConn{writeErr: errors.New("write failed")}, WithReadTimeout(0), WithWriteTimeout(0))
+	if err := sendRaw(cf, "SET", "k", big128); err == nil || cf.Err() != err || !cf.closed {
+		t.Fatalf("streaming fail: err=%v cerr=%v closed=%v", err, cf.Err(), cf.closed)
 	}
-}
 
-type captureWriteConn struct {
-	FakeConn
-	buf    bytes.Buffer
-	writes int
-}
-
-func (c *captureWriteConn) Write(b []byte) (int, error) {
-	c.writes++
-	return c.buf.Write(b)
-}
-
-func TestSendLargeCommandWriteCalls(t *testing.T) {
-	ctx := context.Background()
-	val128K := strings.Repeat("a", 128<<10)
-	val1M := strings.Repeat("b", 1<<20)
 	ints4000 := make([]int, 4000)
 	for i := range ints4000 {
 		ints4000[i] = i
 	}
-
-	cases := []struct {
+	for _, tc := range []struct {
 		name      string
 		wbuf      int
 		preSend   bool
@@ -374,47 +396,428 @@ func TestSendLargeCommandWriteCalls(t *testing.T) {
 		args      []any
 		maxWrites int
 	}{
-		{"128KB_default_wbuf", 2048, false, "SET", []any{"k", val128K}, 4},
-		{"1MB_default_wbuf", 2048, false, "SET", []any{"k", val1M}, 18},
-		{"1MB_small_wbuf_256", 256, false, "SET", []any{"k", val1M}, 18},
-		{"128KB_tiny_wbuf_1", 1, false, "SET", []any{"k", val128K}, 4},
-		{"128KB_large_wbuf_128K", 128 << 10, false, "SET", []any{"k", val128K}, 2},
-		{"4000_ints_default_wbuf", 2048, false, "SADD", []any{"s", ints4000}, 2},
-		{"128KB_with_buffered_prefix", 2048, true, "SET", []any{"k", val128K}, 5},
-	}
-
-	for _, tc := range cases {
-		wc := &captureWriteConn{FakeConn: FakeConn{reply: []byte("+OK\r\n")}}
-		c, err := NewConn(wc, WithWriteBuffer(tc.wbuf), WithReadTimeout(0), WithWriteTimeout(0))
-		if err != nil {
-			t.Fatal(err)
-		}
+		{"128KB_default", 2048, false, "SET", []any{"k", big128}, 4},
+		{"1MB_default", 2048, false, "SET", []any{"k", val1M}, 18},
+		{"1MB_256", 256, false, "SET", []any{"k", val1M}, 18},
+		{"128KB_1", 1, false, "SET", []any{"k", big128}, 4},
+		{"128KB_128K", 128 << 10, false, "SET", []any{"k", big128}, 2},
+		{"4000_ints", 2048, false, "SADD", []any{"s", ints4000}, 2},
+		{"128KB_prefix", 2048, true, "SET", []any{"k", big128}, 5},
+	} {
+		wc := &scriptedConn{data: []byte("+OK\r\n"), loop: true}
+		cw, _ := NewConn(wc, WithWriteBuffer(tc.wbuf), WithReadTimeout(0), WithWriteTimeout(0))
 		var want bytes.Buffer
 		if tc.preSend {
-			if err := c.Send(ctx, "PING"); err != nil {
-				t.Fatalf("%s: preSend: %v", tc.name, err)
-			}
+			_ = sendRaw(cw, "PING")
 			want.Write(appendCommand(nil, "PING", 0, nil))
 		}
-		if err := c.Send(ctx, tc.cmd, tc.args...); err != nil {
-			t.Fatalf("%s: Send: %v", tc.name, err)
+		if err := sendRaw(cw, tc.cmd, tc.args...); err != nil || cw.flushOut() != nil {
+			t.Fatal(tc.name, err)
 		}
-		if err := c.Flush(ctx); err != nil {
-			t.Fatalf("%s: Flush: %v", tc.name, err)
-		}
-		n, _, err := argsInfo(tc.args)
-		if err != nil {
-			t.Fatalf("%s: argsInfo: %v", tc.name, err)
-		}
+		n, _, _ := argsInfo(tc.args)
 		want.Write(appendCommand(nil, tc.cmd, n, tc.args))
-		if !bytes.Equal(wc.buf.Bytes(), want.Bytes()) {
-			t.Fatalf("%s: wire encoding mismatch (got %dB, want %dB)", tc.name, wc.buf.Len(), want.Len())
+		if !bytes.Equal(wc.written.Bytes(), want.Bytes()) || cw.cmd != nil || wc.writes > tc.maxWrites {
+			t.Fatalf("%s: match=%v c.cmd=%d writes=%d", tc.name, bytes.Equal(wc.written.Bytes(), want.Bytes()), cap(cw.cmd), wc.writes)
 		}
-		if c.cmd != nil {
-			t.Fatalf("%s: expected c.cmd == nil after >maxCmdBuf send, got cap=%d", tc.name, cap(c.cmd))
+	}
+}
+
+func TestControlCommandsWireTextAndPoolReuse(t *testing.T) {
+	ctx := t.Context()
+
+	// Always-refused commands (not supported + dedicated APIs).
+	conn := newTestConn("", 0)
+	defer conn.Close()
+	for _, cmd := range []Command{
+		Cmd("sync"), Cmd("PSYNC", "?", -1), Cmd("REPLCONF", "ACK", 0),
+		Cmd("SSUBSCRIBE", "c"), Cmd("SUNSUBSCRIBE", "c"),
+		Cmd("MULTI"), Cmd("EXEC"), Cmd("DISCARD"), Cmd("WATCH", "k"), Cmd("UNWATCH"),
+		Cmd("SUBSCRIBE", "c"), Cmd("PSUBSCRIBE", "c*"), Cmd("UNSUBSCRIBE", "c"), Cmd("PUNSUBSCRIBE", "c*"),
+		Cmd("MONITOR"),
+		Cmd("HELLO", 3), Cmd("HELLO", "3"), Cmd("HELLO", []byte("3")), Cmd("HELLO", true),
+		Cmd("HELLO", Seconds(3*time.Second)), Cmd("HELLO", []int{3}), Cmd("HELLO", []any{[]byte("1")}),
+		Cmd("CLIENT", "REPLY", "OFF"), Cmd("CLIENT", []byte("REPLY"), []byte("SKIP")),
+		Cmd("CLIENT", []string{"reply", "off"}), Cmd("CLIENT", []byte("REPLY\x00x"), []byte("SKIP\x00y")),
+	} {
+		if err := conn.Exec(ctx, cmd); !errors.Is(err, ErrInvalidArgument) || conn.pd != 0 || conn.bw.Buffered() != 0 {
+			t.Errorf("%s %v: got %v, want ErrInvalidArgument", cmd.name, cmd.args, err)
 		}
-		if wc.writes > tc.maxWrites {
-			t.Errorf("%s: got %d conn.Write calls, want <= %d", tc.name, wc.writes, tc.maxWrites)
+	}
+
+	// Non-dirty HELLO / CLIENT / SCRIPT commands succeed on single-command Client calls.
+	okWire := &scriptedConn{data: []byte("+OK\r\n"), loop: true}
+	okCli := openDialClient(t, func(context.Context) (*Conn, error) { return NewConn(okWire) })
+	for _, cmd := range []Command{
+		Cmd("HELLO"), Cmd("HELLO", 2), Cmd("HELLO", "2"), Cmd("HELLO", []byte("2")),
+		Cmd("CLIENT", "ID"), Cmd("CLIENT", []byte("LIST")), Cmd("CLIENT", "REPLY", "ON"),
+		Cmd("SCRIPT", "EXISTS", "deadbeef"), Cmd("SCRIPT", "FLUSH"),
+	} {
+		if err := okCli.Exec(ctx, cmd); err != nil {
+			t.Errorf("%s %v on Client: %v", cmd.name, cmd.args, err)
+		}
+	}
+
+	// WAIT / WAITAOF refused on single-command Client calls, allowed in WithConn / Pipeline while keeping Conn reusable.
+	var waitDials atomic.Int32
+	waitCli := openDialClient(t, func(context.Context) (*Conn, error) {
+		waitDials.Add(1)
+		return NewConn(&scriptedConn{data: []byte(":1\r\n"), loop: true})
+	})
+	for _, cmd := range []Command{Cmd("wait", 1, 100), Cmd("WAITAOF", 1, 0, Milliseconds(time.Second))} {
+		if err := waitCli.Exec(ctx, cmd); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "WithConn") {
+			t.Errorf("%s on Client: %v", cmd.name, err)
+		}
+	}
+	if waitDials.Load() != 0 {
+		t.Fatalf("WAIT refusal dialed %d times", waitDials.Load())
+	}
+	mustNoErr(t, waitCli.WithConn(ctx, func(c *Conn) error {
+		mustNoErr(t, c.Exec(ctx, Cmd("SET", "k", "v")))
+		mustNoErr(t, c.Exec(ctx, Cmd("WAIT", 1, 100)))
+		return c.Exec(ctx, Cmd("WAITAOF", 1, 0, Milliseconds(time.Second)))
+	}))
+	mustNoErr(t, waitCli.Pipeline(ctx, func(p Pipeline) error {
+		p.Send(Cmd("SET", "k", "v"))
+		p.Send(Cmd("WAIT", 1, 100))
+		return p.Skip(2)
+	}))
+	mustNoErr(t, waitCli.Exec(ctx, Cmd("PING")))
+	if waitDials.Load() != 1 {
+		t.Fatalf("WAIT closed pooled conn: dials=%d, want 1", waitDials.Load())
+	}
+
+	// State-mutating / self-closing commands (matched across Go argument types) are refused on single-cmd Client
+	// and close the pooled Conn on release when run in WithConn.
+	dirtyCmds := []Command{
+		Cmd("SELECT", 1),
+		Cmd("AUTH", "pass"),
+		Cmd("HELLO", 2, "AUTH", "default", "pass"),
+		Cmd("HELLO", []byte("2"), []byte("SETNAME"), "app"),
+		Cmd("RESET"),
+		Cmd("QUIT"),
+		Cmd("ASKING"),
+		Cmd("READONLY"),
+		Cmd("READWRITE"),
+		Cmd("CLIENT", "SETNAME", "app"),
+		Cmd("CLIENT", []byte("SETNAME"), "app"),
+		Cmd("CLIENT", []string{"SETINFO", "LIB-NAME", "x"}),
+		Cmd("CLIENT", []byte("CACHING"), "YES"),
+		Cmd("CLIENT", "NO-EVICT", "ON"),
+		Cmd("CLIENT", "NO-TOUCH", "ON"),
+		Cmd("CLIENT", "TRACKING", "ON"),
+		Cmd("CLIENT", "KILL", "ID", 1),
+		Cmd("CLIENT", []byte("KILL\x00x"), "ID", 1),
+		Cmd("SCRIPT", "DEBUG", "YES"),
+		Cmd("SCRIPT", []byte("DEBUG"), "NO"),
+	}
+	for _, cmd := range dirtyCmds {
+		var dials atomic.Int32
+		cli := openDialClient(t, func(context.Context) (*Conn, error) {
+			dials.Add(1)
+			return NewConn(&scriptedConn{data: []byte("+OK\r\n"), loop: true})
+		})
+		if err := cli.Exec(ctx, cmd); !errors.Is(err, ErrInvalidArgument) || dials.Load() != 0 {
+			t.Errorf("Client %s %v: err=%v dials=%d", cmd.name, cmd.args, err, dials.Load())
+		}
+		mustNoErr(t, cli.WithConn(ctx, func(c *Conn) error { return c.Exec(ctx, cmd) }))
+		mustNoErr(t, cli.Exec(ctx, Cmd("PING")))
+		if dials.Load() != 2 {
+			t.Errorf("WithConn %s %v did not close pooled conn: dials=%d", cmd.name, cmd.args, dials.Load())
+		}
+		cli.Close()
+	}
+}
+
+func TestBlockingCommandAndReadTimeoutHint(t *testing.T) {
+	// Unbounded contexts are refused before borrowing (even on full pool or closed Client) and on Conn.
+	var closedCli *Client
+	for _, ctx := range []context.Context{context.Background(), context.TODO()} {
+		if err := closedCli.Exec(ctx, Cmd("BLPOP", "q", 0).Blocking()); err != errBlockingCtx {
+			t.Errorf("closed Client unbounded blocking: got %v, want %v", err, errBlockingCtx)
+		}
+		conn := newTestConn("+OK\r\n", 0)
+		if err := conn.Exec(ctx, Cmd("BLPOP", "q", 0).Blocking()); err != errBlockingCtx || conn.pd != 0 {
+			t.Errorf("Conn unbounded blocking: got %v, want %v", err, errBlockingCtx)
+		}
+		conn.Close()
+	}
+
+	// Full pool (WithMaxActive(1)): unbounded Blocking() refuses immediately without waiting on pool.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	poolCli := openDialClient(t, func(context.Context) (*Conn, error) {
+		return NewConn(&scriptedConn{data: []byte("+OK\r\n"), loop: true})
+	}, WithMaxActive(1))
+	go func() {
+		_ = poolCli.WithConn(context.Background(), func(*Conn) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	if err := poolCli.Exec(context.Background(), Cmd("BLPOP", "q", 0).Blocking()); err != errBlockingCtx {
+		t.Fatalf("full pool unbounded blocking: got %v, want %v", err, errBlockingCtx)
+	}
+	close(release)
+	poolCli.Close()
+
+	// Command.Blocking is refused in Pipeline.Send and Tx.Send, even when ctx is canceled mid-callback.
+	for _, cancelBeforeSend := range []bool{false, true} {
+		c := newTestConn("+OK\r\n", 0)
+		bctx, bcancel := context.WithCancel(context.Background())
+		if err := c.Pipeline(bctx, func(p Pipeline) error {
+			if cancelBeforeSend {
+				bcancel()
+			}
+			p.Send(Cmd("BLPOP", "q", 0).Blocking())
+			return p.Err()
+		}); err != errBlockingInPipe || c.pd != 0 {
+			t.Errorf("Pipeline cancel=%v: got %v, want %v", cancelBeforeSend, err, errBlockingInPipe)
+		}
+		bcancel()
+		bctx2, bcancel2 := context.WithCancel(context.Background())
+		if err := c.Tx(bctx2, func(tx Tx) error {
+			if cancelBeforeSend {
+				bcancel2()
+			}
+			tx.Send(Cmd("BLPOP", "q", 0).Blocking())
+			return tx.Err()
+		}); err != errBlockingInTx || c.pd != 0 {
+			t.Errorf("Tx cancel=%v: got %v, want %v", cancelBeforeSend, err, errBlockingInTx)
+		}
+		bcancel2()
+		c.Close()
+	}
+
+	// Non-blocking WithReadTimeout wraps os.ErrDeadlineExceeded with conditional Command.Blocking hint
+	// and does NOT match ErrInvalidArgument.
+	clientSide, serverSide := net.Pipe()
+	defer serverSide.Close()
+	go func() {
+		buf := make([]byte, 256)
+		_, _ = serverSide.Read(buf)
+	}()
+	c, err := NewConn(clientSide, WithReadTimeout(20*time.Millisecond), WithWriteTimeout(time.Second))
+	mustNoErr(t, err)
+	defer c.Close()
+	err = c.Exec(t.Context(), Cmd("BLPOP", "q", 0))
+	ne, isNetErr := err.(net.Error)
+	if !errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, ErrInvalidArgument) || !isNetErr || !ne.Timeout() || !strings.Contains(err.Error(), "Command.Blocking") {
+		t.Fatalf("non-blocking ReadTimeout: got %v (net.Error=%v)", err, isNetErr)
+	}
+
+	// ctx deadline timeout does NOT add the ReadTimeout hint.
+	clientSide2, serverSide2 := net.Pipe()
+	defer serverSide2.Close()
+	go func() {
+		buf := make([]byte, 256)
+		_, _ = serverSide2.Read(buf)
+	}()
+	c2, err := NewConn(clientSide2, WithReadTimeout(time.Second), WithWriteTimeout(time.Second))
+	mustNoErr(t, err)
+	defer c2.Close()
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer shortCancel()
+	err = c2.Exec(shortCtx, Cmd("GET", "k"))
+	if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "Command.Blocking") {
+		t.Fatalf("ctx deadline: got %v", err)
+	}
+
+	// Blocking() skips ReadTimeout until the first reply byte, then re-arms ReadTimeout for the rest of the frame.
+	clientSide3, serverSide3 := net.Pipe()
+	defer serverSide3.Close()
+	go func() {
+		buf := make([]byte, 256)
+		_, _ = serverSide3.Read(buf)
+		time.Sleep(60 * time.Millisecond)             // longer than ReadTimeout (25ms)
+		_, _ = serverSide3.Write([]byte("$10\r\nhi")) // partial frame; stalls rest
+	}()
+	c3, err := NewConn(clientSide3, WithReadTimeout(25*time.Millisecond), WithWriteTimeout(time.Second))
+	mustNoErr(t, err)
+	defer c3.Close()
+	bctx, bcancel := context.WithTimeout(context.Background(), time.Second)
+	defer bcancel()
+	start := time.Now()
+	_, err = c3.String(bctx, Cmd("BLPOP", "q", 0).Blocking())
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond || !errors.Is(err, os.ErrDeadlineExceeded) || strings.Contains(err.Error(), "Command.Blocking") {
+		t.Fatalf("blocking mid-frame timeout: elapsed=%v err=%v", elapsed, err)
+	}
+
+	// Client.Close interrupts Blocking() inside WithConn, but NOT a standalone Conn from Client.Dial.
+	waitCli := openDialClient(t, func(context.Context) (*Conn, error) {
+		cl, sv := net.Pipe()
+		go func() {
+			defer sv.Close()
+			buf := make([]byte, 256)
+			_, _ = sv.Read(buf)
+			<-time.After(2 * time.Second)
+		}()
+		return NewConn(cl, WithReadTimeout(20*time.Millisecond), WithWriteTimeout(time.Second))
+	})
+	standalone, err := waitCli.Dial(t.Context())
+	mustNoErr(t, err)
+	defer standalone.Close()
+
+	withConnDone := make(chan error, 1)
+	go func() {
+		withConnDone <- waitCli.WithConn(t.Context(), func(conn *Conn) error {
+			return conn.Exec(t.Context(), Cmd("BLPOP", "q", 0).Blocking())
+		})
+	}()
+	standaloneCtx, standaloneCancel := context.WithCancel(context.Background())
+	standaloneDone := make(chan error, 1)
+	go func() {
+		standaloneDone <- standalone.Exec(standaloneCtx, Cmd("BLPOP", "q", 0).Blocking())
+	}()
+	time.Sleep(30 * time.Millisecond)
+	mustNoErr(t, waitCli.Close())
+
+	select {
+	case err := <-withConnDone:
+		mustErrIs(t, err, ErrClosed)
+	case <-time.After(time.Second):
+		t.Fatal("Client.Close did not interrupt WithConn blocking command")
+	}
+	select {
+	case err := <-standaloneDone:
+		t.Fatalf("Client.Close interrupted standalone Client.Dial conn: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	standaloneCancel()
+	select {
+	case err := <-standaloneDone:
+		mustErrIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("canceling ctx did not interrupt standalone blocking command")
+	}
+}
+
+func TestFloatArgBound(t *testing.T) {
+	check := func(f float64, bits int) {
+		t.Helper()
+		var tmp [maxNumLen]byte
+		b := appendFloat(tmp[:0], f, bits)
+		if len(b) > maxNumLen {
+			t.Fatalf("%v: %q > maxNumLen", f, b)
+		}
+		got, err := strconv.ParseFloat(string(b), bits)
+		if err != nil || got != f && !(math.IsNaN(got) && math.IsNaN(f)) {
+			t.Fatalf("%v: %q -> %v (%v)", f, b, got, err)
+		}
+		if f != 0 && f == math.Trunc(f) && f >= -0x1p63 && f < 0x1p63 {
+			if want := strconv.FormatInt(int64(f), 10); string(b) != want {
+				t.Fatalf("%v: %q, want %s", f, b, want)
+			}
+		}
+		if f != 0 && !math.IsInf(f, 0) && !math.IsNaN(f) {
+			lower, upper := 1e-6, 1e21
+			if bits == 32 {
+				lower, upper = float64(float32(lower)), float64(float32(upper))
+			}
+			abs := math.Abs(f)
+			if bytes.ContainsAny(b, "eE") != (abs < lower || abs >= upper) {
+				t.Fatalf("float%d(%v): %q", bits, f, b)
+			}
+			if abs >= 0x1p63 && abs < upper {
+				if want := strconv.FormatFloat(f, 'f', 0, bits); string(b) != want {
+					t.Fatalf("float%d(%v): %q, want %s", bits, f, b, want)
+				}
+			}
+		}
+	}
+	for _, edge := range []float64{1e-6, 0x1p24, 0x1p53, 0x1p63, 0x1p64, 1e21} {
+		for _, toward := range []float64{0, math.Inf(1)} {
+			check(math.Nextafter(edge, toward), 64)
+			check(float64(math.Nextafter32(float32(edge), float32(toward))), 32)
+		}
+	}
+	for _, f := range []float64{0, math.Copysign(0, -1), 1, -1, 2592000, 1e6, 1e15, 1e20, 999999999999999868928, 1e21, 1e-6, 999e-9,
+		-0.0000012345678901234567, -1.2345678901234567e-05, -123456789012345680000, 0.1, -math.MaxFloat64,
+		math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64, 2.2250738585072014e-308, math.MaxInt64, math.MinInt64,
+		math.Inf(1), math.Inf(-1), math.NaN()} {
+		check(f, 64)
+		check(float64(float32(f)), 32)
+	}
+	rnd := rand.New(rand.NewPCG(1, 2))
+	for range 2000 {
+		check(math.Float64frombits(rnd.Uint64()), 64)
+		check(float64(math.Float32frombits(rnd.Uint32())), 32)
+		check(-math.Float64frombits(rnd.Uint64()>>12|0x3ea<<52), 64)
+		check(-math.Float64frombits(rnd.Uint64()>>12|0x444<<52), 64)
+	}
+}
+
+func TestCommandDurations(t *testing.T) {
+	for _, tc := range []struct {
+		arg  any
+		want string
+	}{
+		{Seconds(90 * time.Second), "90"},
+		{Seconds(time.Hour), "3600"},
+		{Seconds(0), "0"},
+		{Seconds(-time.Second), "-1"},
+		{Seconds(math.MaxInt64 / time.Second * time.Second), "9223372036"},
+		{Seconds(math.MinInt64 / time.Second * time.Second), "-9223372036"},
+		{Milliseconds(90 * time.Second), "90000"},
+		{Milliseconds(1500 * time.Millisecond), "1500"},
+		{Milliseconds(time.Millisecond), "1"},
+		{Milliseconds(0), "0"},
+		{Milliseconds(-time.Second), "-1000"},
+		{Milliseconds(math.MaxInt64 / time.Millisecond * time.Millisecond), "9223372036854"},
+		{Milliseconds(math.MinInt64 / time.Millisecond * time.Millisecond), "-9223372036854"},
+	} {
+		if got := fmt.Sprint(tc.arg); got != tc.want {
+			t.Errorf("String: got %q, want %q", got, tc.want)
+		}
+		if got, want := encode(t, "CMD", tc.arg, []any{[]any{tc.arg}}), tcmd(tstr("CMD"), tstr(tc.want), tstr(tc.want)); got != want {
+			t.Errorf("%T(%v): got %q, want %q", tc.arg, tc.arg, got, want)
+		}
+		args := []any{strings.Repeat("x", maxCmdBuf+1), tc.arg, []any{tc.arg}}
+		n, _, _ := argsInfo(args)
+		for _, size := range []int{256, maxCmdBuf} {
+			var streamed bytes.Buffer
+			bw := bufio.NewWriterSize(&streamed, size)
+			if writeCommand(bw, "CMD", n, args) != nil || bw.Flush() != nil || streamed.String() != string(appendCommand(nil, "CMD", n, args)) {
+				t.Errorf("%T(%v) buf=%d: streamed differs", tc.arg, tc.arg, size)
+			}
+		}
+	}
+
+	// Non-whole Seconds / Milliseconds format as time.Duration in String() and are refused at argsInfo.
+	for _, tc := range []struct {
+		arg     any
+		wantStr string
+		wantSub string
+	}{
+		{Seconds(60), "60ns", "give a whole-second time.Duration"},
+		{Seconds(1500 * time.Millisecond), "1.5s", "Truncate(time.Second)"},
+		{Seconds(4999871042), "4.999871042s", "Truncate(time.Second)"},
+		{Seconds(-500 * time.Millisecond), "-500ms", "Truncate(time.Second)"},
+		{Milliseconds(60), "60ns", "give a whole-millisecond time.Duration"},
+		{Milliseconds(1500 * time.Microsecond), "1.5ms", "Truncate(time.Millisecond)"},
+		{Milliseconds(4999871042), "4.999871042s", "Truncate(time.Millisecond)"},
+		{Milliseconds(-time.Microsecond), "-1µs", "give a whole-millisecond time.Duration"},
+	} {
+		if got := fmt.Sprint(tc.arg); got != tc.wantStr {
+			t.Errorf("%T String: got %q, want %q", tc.arg, got, tc.wantStr)
+		}
+		if _, _, err := argsInfo([]any{"k", tc.arg}); !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), tc.wantSub) {
+			t.Errorf("%T(%v): got %v, want %q", tc.arg, tc.arg, err, tc.wantSub)
+		}
+	}
+
+	c := newTestConn(strings.Repeat("+OK\r\n", 102), 0)
+	defer c.Close()
+	ctx, ttl := context.Background(), time.Duration(time.Now().Unix())*time.Second
+	if allocs := testing.AllocsPerRun(100, func() {
+		mustNoErr(t, c.Exec(ctx, Cmd("SET", "k", "v", "EX", Seconds(ttl), []any{"PX", Milliseconds(ttl)})))
+	}); allocs != 0 {
+		t.Fatalf("allocs=%v", allocs)
+	}
+	for _, cmd := range []Command{Cmd("EXPIRE", "k", time.Minute), Cmd("CLIENT", testStatus("REPLY"), "OFF")} {
+		if err := c.Exec(ctx, cmd); !errors.Is(err, ErrInvalidArgument) || c.Err() != nil || c.pd != 0 {
+			t.Fatalf("%s: %v", cmd.name, err)
 		}
 	}
 }
@@ -423,171 +826,70 @@ func BenchmarkCommand(b *testing.B) {
 	b.ReportAllocs()
 	buf := make([]byte, 0, 1024)
 	for b.Loop() {
-		cmd := "GET"
-		a1 := "key"
-		a2 := 1
-		args := []any{a1, a2}
+		args := []any{"key", 1}
 		n, _, _ := argsInfo(args)
-		buf = appendCommand(buf[:0], cmd, n, args)
+		buf = appendCommand(buf[:0], "GET", n, args)
 	}
 }
 
-type (
-	testID     int64
-	testStatus string
-	testRaw    []byte
-	testTTL    time.Duration
-	testOctet  uint8
-	testOctets []testOctet
-	testLevel  int
-)
-
-func (testLevel) String() string { return "level" }
-
-func TestCommandDurationAndIP(t *testing.T) {
-	// A time.Duration is sent as nanoseconds and a net.IP as its bytes,
-	// wherever a scalar is: as an argument, in []any, and as a
-	// map[string]any value.
-	ip := net.ParseIP("192.0.2.1")
-	got := encode(t, "CMD", time.Minute, ip, net.IP{10, 0, 0, 1}, net.IP(nil),
-		[]any{-time.Second, []any{ip}},
-		map[string]any{"ttl": time.Duration(math.MinInt64)}, map[string]any{"ip": ip})
-	want := tcmd(tstr("CMD"), tstr("60000000000"), tstr(string(ip)), tstr("\n\x00\x00\x01"), tstr(""),
-		tstr("-1000000000"), tstr(string(ip)),
-		tstr("ttl"), tstr("-9223372036854775808"), tstr("ip"), tstr(string(ip)))
-	if got != want {
-		t.Fatalf("got %q\nwant %q", got, want)
-	}
-	if len(ip) != net.IPv6len {
-		t.Fatalf("expect the 16 bytes of an IP, got %d", len(ip))
-	}
-
-	// Commands past maxCmdBuf are streamed by a second encoder, through a
-	// chunk buffer or straight into a large bufio.Writer.
-	big := strings.Repeat("x", maxCmdBuf+1)
-	args := []any{big, time.Duration(math.MaxInt64), ip, map[string]any{"k": time.Second},
-		[]any{time.Duration(-7), []any{ip, map[string]any{"ip": ip}}}}
-	n, _, err := argsInfo(args)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, size := range []int{256, maxCmdBuf} {
-		var streamed bytes.Buffer
-		bw := bufio.NewWriterSize(&streamed, size)
-		if err := writeCommand(bw, "CMD", n, args); err != nil {
-			t.Fatal(err)
-		}
-		if err := bw.Flush(); err != nil {
-			t.Fatal(err)
-		}
-		if want := string(appendCommand(nil, "CMD", n, args)); streamed.String() != want {
-			t.Fatalf("streamed encoding through a %d-byte writer differs from the buffered one", size)
-		}
-	}
-
-	// They cost no allocation, like the basic types. The values are not
-	// constants, which convert to an interface without allocating whether
-	// or not the argument escapes.
-	c := newTestConn(strings.Repeat("+OK\r\n", 102), 0)
-	ctx := context.Background()
-	ttl := time.Duration(time.Now().UnixNano())
-	addr := net.IP(strconv.AppendInt(nil, int64(ttl), 10))
-	nested := []any{"nested", ttl, []any{addr}}
-	allocs := testing.AllocsPerRun(100, func() {
-		if err := c.Exec(ctx, "HSET", "host", "ttl", ttl, "ip", addr, nested); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("time.Duration and net.IP args: expect 0 allocs, got %v", allocs)
-	}
-
-	// No other named type is taken, whatever is under it and whatever its
-	// methods: what to send for it would be a guess.
-	for _, v := range []any{
-		testID(1), testStatus("on"), testRaw("raw"), testTTL(time.Second), testLevel(7), testOctets{1},
-		time.March, json.Number("1.50"), json.RawMessage(`{"a":1}`), net.HardwareAddr{1, 2},
-		[]time.Duration{time.Second}, []net.IP{ip}, &ttl, &ip,
-	} {
-		for _, args := range [][]any{{"k", v}, {[]any{"k", v}}, {map[string]any{"k": v}}} {
-			if _, _, err := argsInfo(args); !errors.Is(err, ErrInvalidArgType) {
-				t.Errorf("%T in %T: expect ErrInvalidArgType, got %v", v, args[len(args)-1], err)
-			}
-		}
-	}
-	if err := c.Exec(ctx, "CLIENT", testStatus("REPLY"), "OFF"); !errors.Is(err, ErrInvalidArgType) || c.Err() != nil {
-		t.Fatalf("expect ErrInvalidArgType and a usable conn, got %v, conn error %v", err, c.Err())
-	}
-}
-
-func TestCommandArgErrorDetail(t *testing.T) {
-	cyclicMap := map[string]any{}
-	cyclicMap["self"] = cyclicMap
+func BenchmarkAppendBulkFloat(b *testing.B) {
 	for _, tc := range []struct {
-		args []any
-		want string
+		name  string
+		value float64
+		bits  int
 	}{
-		{[]any{"k", struct{}{}}, "args[1] (struct {}): unsupported type"},
-		{[]any{nil}, "args[0] (nil): unsupported type"},
-		{[]any{"k", "EX", time.Time{}, struct{}{}}, "args[3] (struct {}): unsupported type"},
-		{[]any{[]any{"a", struct{}{}}}, "args[0] ([]interface {}): holds struct {}: unsupported type"},
-		{[]any{map[string]any{"k": []int{1}}}, "args[0] (map[string]interface {}): holds []int: unsupported type"},
-		{[]any{[]time.Duration{1}}, "args[0] ([]time.Duration): unsupported type"},
-		{[]any{&struct{}{}}, "args[0] (*struct {}): unsupported type"},
-		{[]any{map[string]any{"k": struct{}{}}}, "args[0] (map[string]interface {}): holds struct {}: unsupported type"},
-		{[]any{cyclicMap}, "args[0] (map[string]interface {}): holds map[string]interface {}: unsupported type"},
-		{[]any{[]any{cyclicMap}}, "args[0] ([]interface {}): holds map[string]interface {}: holds map[string]interface {}: unsupported type"},
-		// A named type is not taken, nor is a slice of one flattened or
-		// taken for bytes.
-		{[]any{"k", testID(1)}, "args[1] (redisgo.testID): unsupported type"},
-		{[]any{[]any{testLevel(1)}}, "args[0] ([]interface {}): holds redisgo.testLevel: unsupported type"},
-		{[]any{[]testID{1}}, "args[0] ([]redisgo.testID): unsupported type"},
-		{[]any{testOctets{1}}, "args[0] (redisgo.testOctets): unsupported type"},
-		{[]any{[]any{[]testOctet{1}}}, "args[0] ([]interface {}): holds []redisgo.testOctet: unsupported type"},
+		{"Float32Integer", 1 << 27, 32}, {"Float32Fraction", float64(float32(0.1)), 32},
+		{"Float64Integer", 1 << 60, 64}, {"Float64Fraction", 0.1, 64},
+		{"Float64OutsideInt64", math.Nextafter(1e21, 0), 64}, {"Float64Exponent", 1e-7, 64},
 	} {
-		_, _, err := argsInfo(tc.args)
-		if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%v: got %v, want %q", tc.args, err, tc.want)
-		}
-	}
-
-	// The index counts the caller's arguments, not those a Script adds.
-	c := newTestConn("+OK\r\n", 0)
-	ctx := context.Background()
-	sc := NewScript("return 1")
-	err := c.Run(ctx, sc.Cmd([]string{"key"}, "ok", struct{}{}))
-	if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), "args[1] (struct {})") {
-		t.Fatalf("script args: got %v", err)
-	}
-	pipe, _ := c.Pipeline(ctx)
-	pipe.SendEvalSHA(sc, nil, struct{}{})
-	if err := pipe.Err(); !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), "args[0] (struct {})") {
-		t.Fatalf("pipeline script args: got %v", err)
-	}
-	if c.Err() != nil || c.Pending() != 0 {
-		t.Fatalf("rejected args must not touch the conn: err=%v pending=%d", c.Err(), c.Pending())
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var buf [maxFloatBulk]byte
+			for b.Loop() {
+				appendBulkFloat(buf[:0], tc.value, tc.bits)
+			}
+		})
 	}
 }
 
-func TestInvalidArgErrorsNameTheArgument(t *testing.T) {
-	ctx := context.Background()
-	c := newTestConn("+OK\r\n", 0)
-	cli, err := Open("", WithDialer(func(context.Context) (*Conn, error) { return newTestConn("+OK\r\n", 0), nil }))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cli.Close()
-	pipe, _ := c.Pipeline(ctx)
-	for want, err := range map[string]error{
-		"nil callback":                     cli.WithConn(ctx, nil),
-		"nil Script":                       cli.LoadScript(ctx, nil),
-		"no keys to watch":                 cli.Watch(ctx, nil, func(*Conn) error { return nil }),
-		"Command without a name or Script": c.Run(ctx, Command{}),
-		"negative Skip count":              pipe.Skip(-1),
-		"subcommand of CLIENT and SCRIPT":  c.Exec(ctx, "CLIENT", 1),
-	} {
-		if !errors.Is(err, ErrInvalidArgType) || !strings.Contains(err.Error(), want) {
-			t.Errorf("got %v, want ErrInvalidArgType with %q", err, want)
+func BenchmarkXClaimEncode(b *testing.B) {
+	for _, count := range []int{1, 16, 256, 1024, 4096} {
+		ids := make([]any, count)
+		for i := range ids {
+			ids[i] = strconv.Itoa(i+1) + "-0"
+		}
+		for _, flat := range []bool{true, false} {
+			name := "nested"
+			args := []any{"s", "g", "c", Milliseconds(time.Minute), ids}
+			if flat {
+				name = "flat"
+				args = append([]any{"s", "g", "c", Milliseconds(time.Minute)}, ids...)
+			}
+			args = append(args, "IDLE", Milliseconds(time.Second), "JUSTID")
+			b.Run(name+"/"+strconv.Itoa(count), func(b *testing.B) {
+				b.ReportAllocs()
+				_, size, _ := argsInfo(args)
+				wire := make([]byte, 0, cmdSize("XCLAIM", size))
+				for b.Loop() {
+					total, _, _ := argsInfo(args)
+					wire = appendCommand(wire[:0], "XCLAIM", total, args)
+				}
+			})
 		}
 	}
+}
+
+func bulks(t *testing.T, b []byte) (out []string) {
+	t.Helper()
+	for len(b) > 0 {
+		if b[0] != '$' {
+			t.Fatalf("no bulk string at %q", b)
+		}
+		i := slices.Index(b, '\r')
+		n, err := strconv.Atoi(string(b[1:i]))
+		mustNoErr(t, err)
+		out = append(out, string(b[i+2:i+2+n]))
+		b = b[i+2+n+2:]
+	}
+	return out
 }
