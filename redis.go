@@ -1136,19 +1136,26 @@ func parseInt(b []byte) (int64, error) {
 	return n, nil
 }
 
-// parseLen parses the length field of a bulk string or array header.
+// parseLen parses the length field of a bulk string or array header: -1 or
+// digits, of a value up to maxLen.
 func parseLen(b []byte) (int, error) {
-	if len(b) > 0 && b[0] < '0' {
+	if len(b) == 0 || b[0] < '0' {
 		if ss(b) == "-1" {
 			return -1, nil
 		}
 		return 0, ErrProtocol
 	}
-	n, err := parseInt(b)
-	if err != nil || n < -1 || n > maxLen {
+	n := 0
+	for _, ch := range b {
+		if ch < '0' || ch > '9' || n > maxLen/10 {
+			return 0, ErrProtocol
+		}
+		n = n*10 + int(ch-'0')
+	}
+	if n > maxLen {
 		return 0, ErrProtocol
 	}
-	return int(n), nil
+	return n, nil
 }
 
 // read reads a reply into r, which is nested in depth arrays.

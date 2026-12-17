@@ -328,9 +328,13 @@ func cmdSize(cmd string, argsize int) int {
 // n is the number of bulk strings args expand to, as returned by argsInfo,
 // which must have validated args already.
 func appendCommand(b []byte, cmd string, n int, args []any) []byte {
-	b = append(b, '*')
-	b = strconv.AppendInt(b, int64(n+1), 10)
-	b = append(b, cr, lf)
+	if uint(n) < 9 {
+		b = append(b, '*', byte('1'+n), cr, lf)
+	} else {
+		b = append(b, '*')
+		b = strconv.AppendInt(b, int64(n+1), 10)
+		b = append(b, cr, lf)
+	}
 	b = appendBulkString(b, cmd)
 	return appendArgs(b, args)
 }
@@ -437,9 +441,16 @@ func appendBulkBool(b []byte, v bool) []byte {
 }
 
 func appendBulkString(b []byte, s string) []byte {
-	b = append(b, '$')
-	b = strconv.AppendInt(b, int64(len(s)), 10)
-	b = append(b, cr, lf)
+	switch n := len(s); {
+	case n < 10:
+		b = append(b, '$', byte('0'+n), cr, lf)
+	case n < 100:
+		b = append(b, '$', byte('0'+n/10), byte('0'+n%10), cr, lf)
+	default:
+		b = append(b, '$')
+		b = strconv.AppendInt(b, int64(n), 10)
+		b = append(b, cr, lf)
+	}
 	b = append(b, s...)
 	return append(b, cr, lf)
 }

@@ -77,6 +77,19 @@ func TestCommand(t *testing.T) {
 			t.Errorf("%s %v:\nexpect: %q\nget:    %q", c.cmd, c.args, c.want, got)
 		}
 	}
+
+	// Bulk lengths and argument counts around the 1- and 2-digit headers that
+	// appendBulkString and appendCommand write without strconv.
+	for _, n := range []int{0, 1, 8, 9, 10, 11, 99, 100, 101} {
+		s := strings.Repeat("a", n)
+		if got, want := encode(t, "CMD", s), tcmd(tstr("CMD"), tstr(s)); got != want {
+			t.Errorf("bulk of %d bytes:\nexpect: %q\nget:    %q", n, want, got)
+		}
+		want := tcmd(append([]string{tstr("CMD")}, slices.Repeat([]string{tstr("")}, n)...)...)
+		if got := encode(t, "CMD", make([]string, n)); got != want {
+			t.Errorf("%d args:\nexpect: %q\nget:    %q", n, want, got)
+		}
+	}
 }
 
 func TestCommandInvalidArgs(t *testing.T) {

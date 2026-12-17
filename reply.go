@@ -1632,8 +1632,13 @@ func (r *Reply) wipe(trim bool) int {
 		r.unhide(len(r.array))
 	}
 	nested := 0
-	for i := range r.array {
-		nested += r.array[i].wipe(true)
+	aa := r.array
+	for i := range aa {
+		if e := &aa[i]; e.array == nil { // e.wipe(true) without the call; hide means nothing without an array
+			e.t, e.hide, e.b, e.i = typeUnset, 0, nil, 0
+		} else {
+			nested += e.wipe(true)
+		}
 	}
 	if nested > maxNested || trim && cap(r.array) > maxArrayPrealloc {
 		r.array, r.hide = nil, 0
