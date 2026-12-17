@@ -130,7 +130,7 @@ Add new decisions in a `docs(agents)` commit before changing code.
   - **0 allocs/op**: `Exec`, `OK`, `Int`, `Int64`, `Float64`, `Bool`, `AppendBytes`, `WithReply` + `RawBytes`, `Scan` / `Pipeline.RecvScan` into numeric/bool (`T` or `Optional[T]`) or reused `*[]byte`, pooled `Pipeline`, `Tx`, `WithConn`, `Subscription.ReceiveReply`.
   - **1 alloc/op**: `String`, `Bytes` (returned value only), `Subscription.Receive` on a named channel (payload only).
   - Kept/interface-passed `Command`, `Command.Blocking()` watch, and `Subscription` switching `ctx` allocate as expected.
-- **Safety & portability**: race-free, `GOARCH=386`-safe, RESP2 bounds (512MB bulk/line, 512M array elements, 64 nesting depth), idempotent `Close()` without flushing unsent commands.
+- **Safety & bounds**: race-free, RESP2 bounds (512MB bulk/line, 512M array elements, 64 nesting depth), idempotent `Close()` without flushing unsent commands.
 - **Live tests**: named `TestRedis<Topic>` (and no other test begins with `TestRedis`); skip when `127.0.0.1:6379` is unreachable unless `REDISGO_REQUIRE_REDIS` is set; touch only `redisgo:ci:<topic>:<unique>` keys and clean them up; never mutate global server state.
 - **No compatibility baseline yet**: change or remove exported API freely without deprecation shims or `!` markers.
 
@@ -141,7 +141,6 @@ Run before finishing any code change:
 ```sh
 gofmt -l .                                         # must produce no output
 go vet ./...
-GOOS=linux GOARCH=386 go vet ./...                 # CI also runs `GOARCH=386 go test -count=1 -timeout 5m ./...` on Linux
 go test -race -count=1 -timeout 5m ./...
 REDISGO_REQUIRE_REDIS=1 go test -run '^TestRedis' -count=1 -timeout 3m ./...   # needs Redis at 127.0.0.1:6379
 go test -run '^$' -bench . -benchtime=1x -timeout 5m ./...

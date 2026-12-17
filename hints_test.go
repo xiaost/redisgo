@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/constant"
 	"go/importer"
 	"go/parser"
@@ -191,18 +192,20 @@ type cachedImporter struct {
 
 func (c *cachedImporter) Import(path string) (*types.Package, error) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if pkg, ok := c.pkgs[path]; ok {
-		c.mu.Unlock()
 		return pkg, nil
 	}
-	c.mu.Unlock()
+	// Type-check stdlib packages (such as net) from pure Go source without
+	// shelling out to `go tool cgo`, which is slow and requires a C toolchain.
+	prev := build.Default.CgoEnabled
+	build.Default.CgoEnabled = false
 	pkg, err := c.base.Import(path)
+	build.Default.CgoEnabled = prev
 	if err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
 	c.pkgs[path] = pkg
-	c.mu.Unlock()
 	return pkg, nil
 }
 
