@@ -1704,7 +1704,7 @@ func (c *Conn) doScanPage(cmd *Command, n, size int) (uint64, []string, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	cursor, items, err := r.scanResult()
+	cursor, items, err := r.scanResultInto(nil)
 	c.releaseReply()
 	return cursor, items, err
 }

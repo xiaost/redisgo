@@ -79,6 +79,15 @@ func mulSize(elemSize, count int) int {
 	return elemSize * count
 }
 
+// scalarsInfo is argInfoExtra of a slice of count bools or numbers, each of
+// at most elemSize encoded bytes.
+func scalarsInfo(count, elemSize int) (n, size int, err error) {
+	if count >= maxCmdLen {
+		return 0, 0, errCmdTooMany
+	}
+	return count, mulSize(elemSize, count), nil
+}
+
 // argsInfo validates args and returns the number of bulk strings they
 // expand to and an upper bound of their encoded size.
 //
@@ -202,8 +211,6 @@ type flatArgs []any
 
 func argInfoExtra(a any, depth int) (n, size int, err error) {
 	switch v := a.(type) {
-	case flatArgs:
-		return argsInfo(v)
 	case Seconds:
 		if time.Duration(v)%time.Second != 0 {
 			return 0, 0, errBadArg
@@ -226,53 +233,21 @@ func argInfoExtra(a any, depth int) (n, size int, err error) {
 			size = addSize(size, bulkSize(len(x)))
 		}
 	case []bool:
-		if len(v) >= maxCmdLen {
-			return 0, 0, errCmdTooMany
-		}
-		n = len(v)
-		size = mulSize(maxBoolBulk, len(v))
+		return scalarsInfo(len(v), maxBoolBulk)
 	case []int:
-		if len(v) >= maxCmdLen {
-			return 0, 0, errCmdTooMany
-		}
-		n = len(v)
-		size = mulSize(maxIntBulk, len(v))
+		return scalarsInfo(len(v), maxIntBulk)
 	case []int32:
-		if len(v) >= maxCmdLen {
-			return 0, 0, errCmdTooMany
-		}
-		n = len(v)
-		size = mulSize(maxInt32Bulk, len(v))
+		return scalarsInfo(len(v), maxInt32Bulk)
 	case []int64:
-		if len(v) >= maxCmdLen {
-			return 0, 0, errCmdTooMany
-		}
-		n = len(v)
-		size = mulSize(maxIntBulk, len(v))
+		return scalarsInfo(len(v), maxIntBulk)
 	case []uint32:
-		if len(v) >= maxCmdLen {
-			return 0, 0, errCmdTooMany
-		}
-		n = len(v)
-		size = mulSize(maxInt32Bulk, len(v))
+		return scalarsInfo(len(v), maxInt32Bulk)
 	case []uint64:
-		if len(v) >= maxCmdLen {
-			return 0, 0, errCmdTooMany
-		}
-		n = len(v)
-		size = mulSize(maxIntBulk, len(v))
+		return scalarsInfo(len(v), maxIntBulk)
 	case []float32:
-		if len(v) >= maxCmdLen {
-			return 0, 0, errCmdTooMany
-		}
-		n = len(v)
-		size = mulSize(maxFloatBulk, len(v))
+		return scalarsInfo(len(v), maxFloatBulk)
 	case []float64:
-		if len(v) >= maxCmdLen {
-			return 0, 0, errCmdTooMany
-		}
-		n = len(v)
-		size = mulSize(maxFloatBulk, len(v))
+		return scalarsInfo(len(v), maxFloatBulk)
 	case []any:
 		if depth >= maxArgDepth {
 			return 0, 0, errBadArg
