@@ -467,6 +467,11 @@ func checkDynHint(t *testing.T, src *source, tc dynHintCase, at string, got erro
 func TestArgumentHints(t *testing.T) {
 	src := loadSource(t)
 	ip, ttl := net.ParseIP("192.0.2.1"), time.Minute
+	rawMsgHint := "pass []byte(v)"
+	if _, ok := any(json.RawMessage(nil)).(interface{ String() string }); ok {
+		// Under jsonv2 (Go 1.27+), json.RawMessage aliases jsontext.Value, which implements fmt.Stringer.
+		rawMsgHint = "pass []byte(v) or v.String()"
+	}
 	cases := []dynHintCase{
 		{time.Minute, "time.Duration", "no unit", "pass Seconds(v) or Milliseconds(v) or v.Seconds()"},
 		{&ttl, "*time.Duration", "no unit", "pass Seconds(*v) or Milliseconds(*v) or (*v).Seconds()"},
@@ -490,7 +495,7 @@ func TestArgumentHints(t *testing.T) {
 		{testNames{"a"}, "testNames", "unsupported type", "pass []string(v) or v.String()"},
 		{time.March, "time.Month", "unsupported type", "pass int64(v) or v.String()"},
 		{json.Number("1.50"), "json.Number", "unsupported type", "pass string(v)"},
-		{json.RawMessage(`{}`), "json.RawMessage", "unsupported type", "pass []byte(v)"},
+		{json.RawMessage(`{}`), "json.RawMessage", "unsupported type", rawMsgHint},
 		{net.HardwareAddr{1, 2}, "net.HardwareAddr", "unsupported type", "pass []byte(v) or v.String()"},
 		{[4]byte{1}, "[4]byte", "unsupported type", "pass v[:]"},
 		{errors.New("e"), "error", "unsupported type", "pass v.Error()"},
