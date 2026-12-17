@@ -47,7 +47,7 @@ func WithType(typ string) ScanKeysOption {
 }
 
 // scanSpec is what the options of an iterator say, the last of each kind
-// counting, and the refusal of them, if any.
+// counting, and the refusal of a nil one, if any.
 type scanSpec struct {
 	match, typ string
 	count      int64
@@ -55,7 +55,9 @@ type scanSpec struct {
 }
 
 // scanSpecOf reads opts, by their types, so that they do not escape: the
-// iterator keeps what they say, not them.
+// iterator keeps what they say, not them. It leaves the checks of what they
+// say to options, so that the methods that call it stay small enough to be
+// inlined, and with them the iterator into the range loop of the caller.
 func scanSpecOf[O ScanKeysOption](opts []O) scanSpec {
 	var s scanSpec
 	for _, opt := range opts {
@@ -70,11 +72,6 @@ func scanSpecOf[O ScanKeysOption](opts []O) scanSpec {
 			return scanSpec{err: errNilOption}
 		}
 	}
-	if s.count < 0 {
-		s.err = errScanCount
-	} else if len(s.match) > maxCmdLen || len(s.typ) > maxCmdLen {
-		s.err = errBulkTooLarge
-	}
 	return s
 }
 
@@ -84,10 +81,16 @@ type scanOptions struct {
 }
 
 // options returns the arguments that s adds to each page, or its refusal.
-func (s *scanSpec) options() (scanOptions, error) {
+func (s scanSpec) options() (scanOptions, error) {
 	var so scanOptions
 	if s.err != nil {
 		return so, s.err
+	}
+	if s.count < 0 {
+		return so, errScanCount
+	}
+	if len(s.match) > maxCmdLen || len(s.typ) > maxCmdLen {
+		return so, errBulkTooLarge
 	}
 	if s.match != "" {
 		so.tail[so.tailLen] = "MATCH"
@@ -105,4 +108,31 @@ func (s *scanSpec) options() (scanOptions, error) {
 		so.tailLen += 2
 	}
 	return so, nil
+}
+
+// scanPages yields the items of each page that fetch returns, from cursor 0,
+// until Redis returns cursor 0, fetch fails, which yields its error, or yield
+// returns false. It gives the slice of a page, cleared, to the next to reuse.
+func scanPages[T any](yield func(T, error) bool, fetch func(cursor uint64, dst []T) (uint64, []T, error)) {
+	var cursor uint64
+	var page []T
+	for {
+		next, items, err := fetch(cursor, page)
+		if err != nil {
+			var zero T
+			yield(zero, err)
+			return
+		}
+		page = items
+		for _, item := range page {
+			if !yield(item, nil) {
+				return
+			}
+		}
+		clear(page)
+		if next == 0 {
+			return
+		}
+		cursor = next
+	}
 }

@@ -1907,26 +1907,9 @@ func (c *Conn) ScanKeys(ctx context.Context, opts ...ScanKeysOption) iter.Seq2[s
 			yield("", err)
 			return
 		}
-		var cursor uint64
-		var page []string
-		for {
-			next, items, err := c.scanKeysPageCtx(ctx, cursor, &so, page)
-			if err != nil {
-				yield("", err)
-				return
-			}
-			page = items
-			for _, k := range page {
-				if !yield(k, nil) {
-					return
-				}
-			}
-			clear(page)
-			if next == 0 {
-				return
-			}
-			cursor = next
-		}
+		scanPages(yield, func(cursor uint64, dst []string) (uint64, []string, error) {
+			return c.scanKeysPageCtx(ctx, cursor, &so, dst)
+		})
 	}
 }
 
@@ -1943,26 +1926,9 @@ func (c *Conn) SScan(ctx context.Context, key string, opts ...ScanOption) iter.S
 			yield("", errBulkTooLarge)
 			return
 		}
-		var cursor uint64
-		var page []string
-		for {
-			next, items, err := c.sscanPageCtx(ctx, key, cursor, &so, page)
-			if err != nil {
-				yield("", err)
-				return
-			}
-			page = items
-			for _, m := range page {
-				if !yield(m, nil) {
-					return
-				}
-			}
-			clear(page)
-			if next == 0 {
-				return
-			}
-			cursor = next
-		}
+		scanPages(yield, func(cursor uint64, dst []string) (uint64, []string, error) {
+			return c.sscanPageCtx(ctx, key, cursor, &so, dst)
+		})
 	}
 }
 
@@ -1979,26 +1945,9 @@ func (c *Conn) HScan(ctx context.Context, key string, opts ...ScanOption) iter.S
 			yield(FieldValue{}, errBulkTooLarge)
 			return
 		}
-		var cursor uint64
-		var page []FieldValue
-		for {
-			next, items, err := c.hscanPageCtx(ctx, key, cursor, &so, page)
-			if err != nil {
-				yield(FieldValue{}, err)
-				return
-			}
-			page = items
-			for _, fv := range page {
-				if !yield(fv, nil) {
-					return
-				}
-			}
-			clear(page)
-			if next == 0 {
-				return
-			}
-			cursor = next
-		}
+		scanPages(yield, func(cursor uint64, dst []FieldValue) (uint64, []FieldValue, error) {
+			return c.hscanPageCtx(ctx, key, cursor, &so, dst)
+		})
 	}
 }
 
@@ -2015,26 +1964,9 @@ func (c *Conn) ZScan(ctx context.Context, key string, opts ...ScanOption) iter.S
 			yield(ZMember{}, errBulkTooLarge)
 			return
 		}
-		var cursor uint64
-		var page []ZMember
-		for {
-			next, items, err := c.zscanPageCtx(ctx, key, cursor, &so, page)
-			if err != nil {
-				yield(ZMember{}, err)
-				return
-			}
-			page = items
-			for _, zm := range page {
-				if !yield(zm, nil) {
-					return
-				}
-			}
-			clear(page)
-			if next == 0 {
-				return
-			}
-			cursor = next
-		}
+		scanPages(yield, func(cursor uint64, dst []ZMember) (uint64, []ZMember, error) {
+			return c.zscanPageCtx(ctx, key, cursor, &so, dst)
+		})
 	}
 }
 
