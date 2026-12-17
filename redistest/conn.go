@@ -1,6 +1,7 @@
 package redistest
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"os"
@@ -95,7 +96,7 @@ func isClosedChan(c <-chan struct{}) bool {
 // deadlock against server replies.
 type pipeBuf struct {
 	mu     sync.Mutex
-	buf    []byte
+	buf    bytes.Buffer
 	closed bool
 	ready  chan struct{}
 }
@@ -117,15 +118,10 @@ func (b *pipeBuf) read(p []byte, dl *pipeDeadline, localClosed *atomic.Bool) (in
 			b.mu.Unlock()
 			return 0, net.ErrClosed
 		}
-		if len(b.buf) > 0 {
-			n := copy(p, b.buf)
-			b.buf = b.buf[n:]
-			if len(b.buf) == 0 {
-				b.buf = b.buf[:0]
-			} else if cap(b.buf) > 4096 && len(b.buf) <= cap(b.buf)/2 {
-				compacted := make([]byte, len(b.buf))
-				copy(compacted, b.buf)
-				b.buf = compacted
+		if b.buf.Len() > 0 {
+			n, _ := b.buf.Read(p)
+			if c := b.buf.Cap(); c > 4096 && b.buf.Len() <= c/2 {
+				b.buf = *bytes.NewBuffer(bytes.Clone(b.buf.Bytes())) // let go of a mostly read large array
 			}
 			b.mu.Unlock()
 			return n, nil
@@ -163,7 +159,7 @@ func (b *pipeBuf) write(p []byte, dl *pipeDeadline, localClosed *atomic.Bool) (i
 	if len(p) == 0 {
 		return 0, nil
 	}
-	b.buf = append(b.buf, p...)
+	b.buf.Write(p)
 	close(b.ready)
 	b.ready = make(chan struct{})
 	return len(p), nil
@@ -185,7 +181,6 @@ type memConn struct {
 	wdl         pipeDeadline
 	localClosed atomic.Bool
 	once        sync.Once
-	other       *memConn
 }
 
 func newMemConnPair() (*memConn, *memConn) {
@@ -193,8 +188,6 @@ func newMemConnPair() (*memConn, *memConn) {
 	s2c := newPipeBuf()
 	client := &memConn{r: s2c, w: c2s, rdl: makePipeDeadline(), wdl: makePipeDeadline()}
 	server := &memConn{r: c2s, w: s2c, rdl: makePipeDeadline(), wdl: makePipeDeadline()}
-	client.other = server
-	server.other = client
 	return client, server
 }
 

@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"reflect"
 	"slices"
@@ -46,7 +47,6 @@ const (
 type Reply struct {
 	kind  replyKind
 	s     string
-	b     []byte
 	n     int64
 	elems []Reply
 }
@@ -79,7 +79,7 @@ func Bulk(s string) Reply {
 
 // BulkBytes returns a RESP2 bulk string reply copied from b.
 func BulkBytes(b []byte) Reply {
-	return Reply{kind: replyBulk, b: slices.Clone(b)}
+	return Reply{kind: replyBulk, s: string(b)}
 }
 
 // Int returns a RESP2 integer reply (":n\r\n").
@@ -118,15 +118,9 @@ func encodeReply(dst []byte, r Reply) []byte {
 		return append(dst, '\r', '\n')
 	case replyBulk:
 		dst = append(dst, '$')
-		if r.b != nil {
-			dst = strconv.AppendInt(dst, int64(len(r.b)), 10)
-			dst = append(dst, '\r', '\n')
-			dst = append(dst, r.b...)
-		} else {
-			dst = strconv.AppendInt(dst, int64(len(r.s)), 10)
-			dst = append(dst, '\r', '\n')
-			dst = append(dst, r.s...)
-		}
+		dst = strconv.AppendInt(dst, int64(len(r.s)), 10)
+		dst = append(dst, '\r', '\n')
+		dst = append(dst, r.s...)
 		return append(dst, '\r', '\n')
 	case replyInt:
 		dst = append(dst, ':')
@@ -141,9 +135,6 @@ func encodeReply(dst []byte, r Reply) []byte {
 		dst = strconv.AppendInt(dst, int64(len(r.elems)), 10)
 		dst = append(dst, '\r', '\n')
 		for _, elem := range r.elems {
-			if elem.kind == replyDefault || elem.kind == replyClose {
-				panic("redistest.Array: element must be a concrete Reply, not zero Reply{} or CloseConn")
-			}
 			dst = encodeReply(dst, elem)
 		}
 		return dst
@@ -240,9 +231,7 @@ func (s *Server) Client(opts ...redisgo.Option) *redisgo.Client {
 			panic("redistest.Server.Client: WithTLSConfig is not supported by the plain RESP2 mock server")
 		}
 	}
-	all := make([]redisgo.Option, len(opts)+1)
-	copy(all, opts)
-	all[len(opts)] = redisgo.WithNetDialer(s.Dialer())
+	all := append(slices.Clone(opts), redisgo.WithNetDialer(s.Dialer()))
 	c, err := redisgo.Open("127.0.0.1:6379", all...)
 	if err != nil {
 		panic("redistest.Server.Client: " + err.Error())
@@ -259,10 +248,7 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
-	conns := make([]*serverConn, 0, len(s.conns))
-	for sc := range s.conns {
-		conns = append(conns, sc)
-	}
+	conns := slices.Collect(maps.Keys(s.conns))
 	s.mu.Unlock()
 
 	for _, sc := range conns {
@@ -293,47 +279,37 @@ func (s *Server) Reset() {
 // Message pushes a Pub/Sub message ("message", channel, payload) to every
 // active connection currently subscribed to channel via SUBSCRIBE.
 func (s *Server) Message(channel, payload string) {
-	frame := encodeReply(nil, Array(Bulk("message"), Bulk(channel), Bulk(payload)))
-	s.mu.Lock()
-	var targets []*serverConn
-	for sc := range s.conns {
-		if _, ok := sc.chans[channel]; ok {
-			targets = append(targets, sc)
-		}
-	}
-	s.mu.Unlock()
-	for _, sc := range targets {
-		_ = sc.writeRaw(frame)
-	}
+	s.push(Array(Bulk("message"), Bulk(channel), Bulk(payload)), func(sc *serverConn) bool {
+		_, ok := sc.chans[channel]
+		return ok
+	})
 }
 
 // PMessage pushes a pattern Pub/Sub message ("pmessage", pattern, channel,
 // payload) to every active connection currently subscribed to pattern via
 // PSUBSCRIBE.
 func (s *Server) PMessage(pattern, channel, payload string) {
-	frame := encodeReply(nil, Array(Bulk("pmessage"), Bulk(pattern), Bulk(channel), Bulk(payload)))
-	s.mu.Lock()
-	var targets []*serverConn
-	for sc := range s.conns {
-		if _, ok := sc.pats[pattern]; ok {
-			targets = append(targets, sc)
-		}
-	}
-	s.mu.Unlock()
-	for _, sc := range targets {
-		_ = sc.writeRaw(frame)
-	}
+	s.push(Array(Bulk("pmessage"), Bulk(pattern), Bulk(channel), Bulk(payload)), func(sc *serverConn) bool {
+		_, ok := sc.pats[pattern]
+		return ok
+	})
 }
 
 // MonitorLine pushes a MONITOR simple string line ("+line\r\n") to every
 // active connection currently in MONITOR mode. It panics if line contains CR
 // or LF.
 func (s *Server) MonitorLine(line string) {
-	frame := encodeReply(nil, Status(line))
+	s.push(Status(line), func(sc *serverConn) bool { return sc.monitor })
+}
+
+// push writes r to every active connection that match selects.
+// match runs with s.mu held; the writes happen after s.mu is released.
+func (s *Server) push(r Reply, match func(sc *serverConn) bool) {
+	frame := encodeReply(nil, r)
 	s.mu.Lock()
 	var targets []*serverConn
 	for sc := range s.conns {
-		if sc.monitor {
+		if match(sc) {
 			targets = append(targets, sc)
 		}
 	}
@@ -394,14 +370,15 @@ func (sc *serverConn) handle(cmd []string) bool {
 			queued := sc.queued
 			sc.inTx = false
 			sc.queued = nil
-			if sc.s.handler != nil {
-				if r := sc.s.handler(slices.Clone(cmd)); r.kind != replyDefault {
-					return sc.writeReply(r) == nil
-				}
+			if r := sc.handlerReply(cmd); r.kind != replyDefault {
+				return sc.writeReply(r) == nil
 			}
 			results := make([]Reply, len(queued))
 			for i, qcmd := range queued {
-				r := sc.evalCommand(qcmd)
+				r := sc.handlerReply(qcmd)
+				if r.kind == replyDefault {
+					r = sc.defaultReply(qcmd)
+				}
 				if r.kind == replyClose {
 					sc.nc.Close()
 					return false
@@ -412,17 +389,13 @@ func (sc *serverConn) handle(cmd []string) bool {
 		case "DISCARD":
 			sc.inTx = false
 			sc.queued = nil
-			if sc.s.handler != nil {
-				if r := sc.s.handler(slices.Clone(cmd)); r.kind != replyDefault {
-					return sc.writeReply(r) == nil
-				}
+			if r := sc.handlerReply(cmd); r.kind != replyDefault {
+				return sc.writeReply(r) == nil
 			}
 			return sc.writeReply(OK) == nil
 		case "MULTI":
-			if sc.s.handler != nil {
-				if r := sc.s.handler(slices.Clone(cmd)); r.kind != replyDefault {
-					return sc.writeReply(r) == nil
-				}
+			if r := sc.handlerReply(cmd); r.kind != replyDefault {
+				return sc.writeReply(r) == nil
 			}
 			return sc.writeReply(Err("ERR MULTI calls can not be nested")) == nil
 		default:
@@ -431,28 +404,11 @@ func (sc *serverConn) handle(cmd []string) bool {
 		}
 	}
 
-	if sc.s.handler != nil {
-		if r := sc.s.handler(slices.Clone(cmd)); r.kind != replyDefault {
-			return sc.writeReply(r) == nil
-		}
+	if r := sc.handlerReply(cmd); r.kind != replyDefault {
+		return sc.writeReply(r) == nil
 	}
 
 	switch upper {
-	case "PING":
-		if len(cmd) > 1 {
-			return sc.writeReply(Bulk(cmd[1])) == nil
-		}
-		return sc.writeReply(Status("PONG")) == nil
-	case "AUTH", "SELECT", "WATCH", "UNWATCH":
-		return sc.writeReply(OK) == nil
-	case "CLIENT":
-		if len(cmd) >= 2 && strings.EqualFold(cmd[1], "SETNAME") {
-			return sc.writeReply(OK) == nil
-		}
-		if sc.s.handler == nil {
-			return sc.writeReply(OK) == nil
-		}
-		return sc.writeReply(errUnhandled) == nil
 	case "MULTI":
 		sc.inTx = true
 		sc.queued = nil
@@ -467,30 +423,26 @@ func (sc *serverConn) handle(cmd []string) bool {
 		ok := sc.writeReply(OK) == nil
 		sc.s.mu.Unlock()
 		return ok
-	case "SUBSCRIBE":
-		return sc.handleSub(cmd[1:], false, true)
-	case "PSUBSCRIBE":
-		return sc.handleSub(cmd[1:], true, true)
-	case "UNSUBSCRIBE":
-		return sc.handleSub(cmd[1:], false, false)
-	case "PUNSUBSCRIBE":
-		return sc.handleSub(cmd[1:], true, false)
+	case "SUBSCRIBE", "PSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE":
+		return sc.handleSub(upper, cmd[1:])
 	default:
-		if sc.s.handler == nil {
-			return sc.writeReply(OK) == nil
-		}
-		return sc.writeReply(errUnhandled) == nil
+		return sc.writeReply(sc.defaultReply(cmd)) == nil
 	}
 }
 
-func (sc *serverConn) evalCommand(cmd []string) Reply {
-	if sc.s.handler != nil {
-		if r := sc.s.handler(slices.Clone(cmd)); r.kind != replyDefault {
-			return r
-		}
+// handlerReply returns the handler's reply to cmd, or the zero Reply{} if
+// there is no handler. The handler gets its own copy of cmd.
+func (sc *serverConn) handlerReply(cmd []string) Reply {
+	if sc.s.handler == nil {
+		return Reply{}
 	}
-	upper := strings.ToUpper(cmd[0])
-	switch upper {
+	return sc.s.handler(slices.Clone(cmd))
+}
+
+// defaultReply returns the server's own reply to a cmd that needs no
+// connection state and that the handler, if any, left to the server.
+func (sc *serverConn) defaultReply(cmd []string) Reply {
+	switch strings.ToUpper(cmd[0]) {
 	case "PING":
 		if len(cmd) > 1 {
 			return Bulk(cmd[1])
@@ -509,15 +461,10 @@ func (sc *serverConn) evalCommand(cmd []string) Reply {
 	return errUnhandled
 }
 
-func (sc *serverConn) handleSub(names []string, pattern, add bool) bool {
-	kind := "subscribe"
-	if pattern && add {
-		kind = "psubscribe"
-	} else if !pattern && !add {
-		kind = "unsubscribe"
-	} else if pattern && !add {
-		kind = "punsubscribe"
-	}
+func (sc *serverConn) handleSub(upper string, names []string) bool {
+	kind := strings.ToLower(upper) // of the push that confirms each name
+	pattern := upper[0] == 'P'
+	add := !strings.HasSuffix(upper, "UNSUBSCRIBE")
 
 	sc.s.mu.Lock()
 	set := sc.chans
@@ -525,32 +472,21 @@ func (sc *serverConn) handleSub(names []string, pattern, add bool) bool {
 		set = sc.pats
 	}
 	var frames []byte
-	if !add && len(names) == 0 {
-		if len(set) == 0 {
+	if !add && len(names) == 0 { // every name of the set, in a stable order
+		names = slices.Sorted(maps.Keys(set))
+		if len(names) == 0 {
 			total := int64(len(sc.chans) + len(sc.pats))
 			frames = encodeReply(frames, Array(Bulk(kind), Nil, Int(total)))
+		}
+	}
+	for _, name := range names {
+		if add {
+			set[name] = struct{}{}
 		} else {
-			keys := make([]string, 0, len(set))
-			for k := range set {
-				keys = append(keys, k)
-			}
-			slices.Sort(keys)
-			for _, k := range keys {
-				delete(set, k)
-				total := int64(len(sc.chans) + len(sc.pats))
-				frames = encodeReply(frames, Array(Bulk(kind), Bulk(k), Int(total)))
-			}
+			delete(set, name)
 		}
-	} else {
-		for _, name := range names {
-			if add {
-				set[name] = struct{}{}
-			} else {
-				delete(set, name)
-			}
-			total := int64(len(sc.chans) + len(sc.pats))
-			frames = encodeReply(frames, Array(Bulk(kind), Bulk(name), Int(total)))
-		}
+		total := int64(len(sc.chans) + len(sc.pats))
+		frames = encodeReply(frames, Array(Bulk(kind), Bulk(name), Int(total)))
 	}
 	ok := sc.writeRaw(frames) == nil
 	sc.s.mu.Unlock()
