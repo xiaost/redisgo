@@ -13,36 +13,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
-
-type onceConn struct {
-	FakeConn
-	writes   *atomic.Int32
-	writeErr error
-	readEOF  bool
-	out      []byte
-}
-
-func (c *onceConn) Write(p []byte) (int, error) {
-	c.writes.Add(1)
-	if c.writeErr != nil {
-		return 0, c.writeErr
-	}
-	c.out = append(c.out, "+OK\r\n"...)
-	return len(p), nil
-}
-
-func (c *onceConn) Read(p []byte) (int, error) {
-	if c.readEOF || len(c.out) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(p, c.out)
-	c.out = c.out[n:]
-	return n, nil
-}
 
 func rangeBodies[T any](seq iter.Seq2[T, error]) (n int, first error) {
 	for _, err := range seq {
@@ -116,19 +90,21 @@ func TestConnCloseAndFatalError(t *testing.T) {
 		t.Fatalf("Discard: %v", discard)
 	}
 
-	cp, _ := NewConn(discardPipe(t))
-	defer cp.Close()
-	dctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
-	defer cancel()
-	if err := cp.Exec(dctx, Cmd("PING")); err != context.DeadlineExceeded || cp.Err() != context.DeadlineExceeded {
-		t.Fatalf("timeout: err=%v cerr=%v", err, cp.Err())
-	}
-	for range 2 {
-		if err := cp.Exec(ctx, Cmd("PING")); !errors.Is(err, ErrClosed) || errors.Is(err, context.DeadlineExceeded) ||
-			err.Error() != "redisgo: closed by an earlier error: context deadline exceeded" {
-			t.Fatalf("after timeout: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		cp, _ := NewConn(discardPipe(t))
+		defer cp.Close()
+		dctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer cancel()
+		if err := cp.Exec(dctx, Cmd("PING")); err != context.DeadlineExceeded || cp.Err() != context.DeadlineExceeded {
+			t.Fatalf("timeout: err=%v cerr=%v", err, cp.Err())
 		}
-	}
+		for range 2 {
+			if err := cp.Exec(ctx, Cmd("PING")); !errors.Is(err, ErrClosed) || errors.Is(err, context.DeadlineExceeded) ||
+				err.Error() != "redisgo: closed by an earlier error: context deadline exceeded" {
+				t.Fatalf("after timeout: %v", err)
+			}
+		}
+	})
 
 	sink, fc := new(bytes.Buffer), &FakeConn{reply: []byte("+OK\r\n")}
 	c2, _ := NewConn(fc, WithReadTimeout(0), WithWriteTimeout(0))
@@ -161,27 +137,20 @@ func TestConnCloseAndFatalError(t *testing.T) {
 
 func TestCommandSentOnce(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		fail func(*onceConn)
+		name     string
+		writeErr error
 	}{
-		{"write", func(c *onceConn) { c.writeErr = errors.New("broken pipe") }},
-		{"read", func(c *onceConn) { c.readEOF = true }},
+		{"write", errors.New("broken pipe")},
+		{"read", nil}, // the wire has no second reply: the read ends in io.EOF
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var dials, writes atomic.Int32
-			var conns []*onceConn
-			cli, _ := Open("", WithDialer(func(context.Context) (*Conn, error) {
-				dials.Add(1)
-				c := &onceConn{writes: &writes}
-				conns = append(conns, c)
-				return NewConn(c, WithReadTimeout(0), WithWriteTimeout(0))
-			}))
-			defer cli.Close()
+			cli, wire := scriptedClient(t, "+OK\r\n", WithMaxActive(2)) // a retry on a new connection dials at once
 			ctx := context.Background()
 			mustNoErr(t, cli.Exec(ctx, Cmd("SET", "k", "v")))
-			tc.fail(conns[0])
-			if cli.Exec(ctx, Cmd("SET", "k", "v")) == nil || dials.Load() != 1 || writes.Load() != 2 {
-				t.Fatalf("dials=%d writes=%d, want 1 and 2", dials.Load(), writes.Load())
+			wire.writeErr = tc.writeErr
+			err := cli.Exec(ctx, Cmd("SET", "k", "v"))
+			if dials := cli.Stats().Dials; err == nil || dials != 1 || wire.writes != 2 {
+				t.Fatalf("err=%v dials=%d writes=%d, want 1 and 2", err, dials, wire.writes)
 			}
 		})
 	}
@@ -213,9 +182,7 @@ func TestConnPendingAndCallbacks(t *testing.T) {
 		checkConnPending("Pipeline", c, "Exec", "String", "Tx", "Watch")
 		return p.RecvReply(func(*Reply) error { return nil })
 	}))
-	if s, err := c.String(ctx, Cmd("PING")); err != nil || s != "PONG" {
-		t.Fatalf("after pipeline: %q %v", s, err)
-	}
+	mustPing(t, c)
 
 	c2, _ := NewConn(&FakeConn{reply: []byte("$1\r\na\r\n")}, WithReadTimeout(0), WithWriteTimeout(0))
 	defer c2.Close()
@@ -389,9 +356,7 @@ func TestLargeReplies(t *testing.T) {
 	if dst, err := c.AppendBytes(ctx, dst, Cmd("GET", "b3")); err != nil || string(dst) != "pre:"+payload {
 		t.Fatalf("AppendBytes large: %d %v", len(dst), err)
 	}
-	if pong, err := c.String(ctx, Cmd("PING")); err != nil || pong != "PONG" {
-		t.Fatalf("trailing PING: %q %v", pong, err)
-	}
+	mustPing(t, c)
 
 	cPipe := newTestConn(bulk+bulk+bulk+"+OK\r\n", 509)
 	defer cPipe.Close()
@@ -476,9 +441,7 @@ func TestLargeReplies(t *testing.T) {
 func TestConnScanIterators(t *testing.T) {
 	ctx := context.Background()
 
-	sc := &scriptedConn{data: []byte(tcmd(tstr("10"), tcmd(tstr("k1"), tstr("k2"))) + tcmd(tstr("0"), tcmd(tstr("k3"))))}
-	c, _ := NewConn(sc, WithReadTimeout(0), WithWriteTimeout(0))
-	defer c.Close()
+	c, sc := scriptedWire(t, tcmd(tstr("10"), tcmd(tstr("k1"), tstr("k2")))+tcmd(tstr("0"), tcmd(tstr("k3"))))
 	if keys := collectSeq(t, c.ScanKeys(ctx, WithMatch("k*"), WithCount(50), WithType("string"))); len(keys) != 3 || keys[0] != "k1" || keys[2] != "k3" ||
 		!strings.Contains(sc.written.String(), tstr("TYPE")+tstr("string")) {
 		t.Fatalf("ScanKeys: %v sent=%q", keys, sc.written.String())
@@ -759,9 +722,7 @@ func TestBlockingCommandReadDeadline(t *testing.T) {
 		t.Fatalf("non-blocking allocs=%v", allocs)
 	}
 
-	dc0 := &scriptedConn{data: []byte("+OK\r\n"), loop: true}
-	c0, _ := NewConn(dc0, WithReadTimeout(0), WithWriteTimeout(0))
-	defer c0.Close()
+	c0, dc0 := scriptedWire(t, "+OK\r\n")
 	if err := c0.Exec(bg, Cmd("BLPOP", "q", 5)); err != nil || len(dc0.rd) != 0 {
 		t.Fatalf("readTimeout=0 rd=%v err=%v", dc0.rd, err)
 	}
@@ -903,13 +864,12 @@ func TestOwnCommandsRequireTheirReply(t *testing.T) {
 	for _, reply := range append(unawaited, "+OK\r\n") {
 		var now time.Duration
 		dials := 0
-		cli, _ := Open("", WithHealthCheck(time.Second), WithDialer(func(context.Context) (*Conn, error) {
+		cli := openClockClient(t, &now, func(context.Context) (*Conn, error) {
 			if dials++; dials == 1 {
 				return newTestConn("+OK\r\n"+reply, 0), nil
 			}
 			return newTestConn("+OK\r\n", 0), nil
-		}))
-		cli.clock = func() time.Duration { return now }
+		}, WithHealthCheck(time.Second))
 		mustNoErr(t, cli.Exec(ctx, Cmd("SET", "k", "v")))
 		now += 2 * time.Second
 		if err := cli.Exec(ctx, Cmd("SET", "k", "v")); err != nil || dials != 2 {

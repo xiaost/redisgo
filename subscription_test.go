@@ -25,7 +25,7 @@ func subServer(t *testing.T, timeout time.Duration, handle func(args []string) s
 	pushc := make(chan string)
 	done := make(chan struct{})
 	t.Cleanup(func() { close(done) })
-	cli, err := Open("", WithDialer(func(context.Context) (*Conn, error) {
+	cli = openDialClient(t, func(context.Context) (*Conn, error) {
 		client, server := net.Pipe()
 		var mu sync.Mutex
 		write := func(s string) error {
@@ -62,11 +62,7 @@ func subServer(t *testing.T, timeout time.Duration, handle func(args []string) s
 			}
 		}()
 		return NewConn(client, WithReadTimeout(timeout), WithWriteTimeout(timeout))
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cli.Close() })
+	})
 	return cli, cmdc, pushc
 }
 
@@ -166,17 +162,15 @@ func TestSubscriptionChangeErrors(t *testing.T) {
 		}
 		return tack(strings.ToLower(args[0]), args[1], 1)
 	})
-	subscribe := func(c *Client, ch <-chan []string) *Subscription {
+	subscribe := func(t *testing.T, c *Client, ch <-chan []string) *Subscription {
 		t.Helper()
 		sub, err := c.Subscribe(ctx, "a")
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, err)
 		<-ch
 		return sub
 	}
 
-	sub := subscribe(cli, cmds)
+	sub := subscribe(t, cli, cmds)
 	defer sub.Close()
 	for name, err := range map[string]error{
 		"Subscribe":    sub.Subscribe(ctx),
@@ -204,42 +198,44 @@ func TestSubscriptionChangeErrors(t *testing.T) {
 	}
 
 	for _, end := range []string{"cancel", "deadline", "read timeout", "close"} {
-		timeout := time.Second
-		if end == "read timeout" {
-			timeout = 30 * time.Millisecond
-		}
-		sc, scmds, _ := subServer(t, timeout, func(args []string) string {
-			if args[1] == "slow" {
-				return ""
+		synctest.Test(t, func(t *testing.T) {
+			timeout := time.Second
+			if end == "read timeout" {
+				timeout = 30 * time.Millisecond
 			}
-			return tack("subscribe", args[1], 1)
-		})
-		sub := subscribe(sc, scmds)
-		cctx, cancel := context.WithCancel(ctx)
-		if end == "deadline" {
-			cctx, cancel = context.WithTimeout(ctx, 30*time.Millisecond)
-		}
-		errc := make(chan error, 1)
-		go func() { errc <- sub.PSubscribe(cctx, "slow") }()
-		<-scmds
-		want := error(context.Canceled)
-		switch end {
-		case "cancel":
+			sc, scmds, _ := subServer(t, timeout, func(args []string) string {
+				if args[1] == "slow" {
+					return ""
+				}
+				return tack("subscribe", args[1], 1)
+			})
+			sub := subscribe(t, sc, scmds)
+			cctx, cancel := context.WithCancel(ctx)
+			if end == "deadline" {
+				cctx, cancel = context.WithTimeout(ctx, 30*time.Millisecond)
+			}
+			errc := make(chan error, 1)
+			go func() { errc <- sub.PSubscribe(cctx, "slow") }()
+			<-scmds
+			want := error(context.Canceled)
+			switch end {
+			case "cancel":
+				cancel()
+			case "deadline":
+				want = context.DeadlineExceeded
+			case "read timeout":
+				want = os.ErrDeadlineExceeded
+			case "close":
+				want = ErrClosed
+				sub.Close()
+			}
+			awaitRecvErr(t, errc, want)
 			cancel()
-		case "deadline":
-			want = context.DeadlineExceeded
-		case "read timeout":
-			want = os.ErrDeadlineExceeded
-		case "close":
-			want = ErrClosed
+			if _, err := sub.Receive(ctx); !errors.Is(err, ErrClosed) {
+				t.Fatalf("%s: expect closed, got %v", end, err)
+			}
 			sub.Close()
-		}
-		awaitRecvErr(t, errc, want)
-		cancel()
-		if _, err := sub.Receive(ctx); !errors.Is(err, ErrClosed) {
-			t.Fatalf("%s: expect closed, got %v", end, err)
-		}
-		sub.Close()
+		})
 	}
 
 	for _, tc := range []struct {
@@ -493,9 +489,7 @@ func TestRedisMonitor(t *testing.T) {
 	peer, key := liveRedis(t, "6.2")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	cli, err := Open(liveAddr)
-	mustNoErr(t, err)
-	defer cli.Close()
+	cli := openLive(t)
 	marker := key("echo")
 	seen, echoed := make(chan struct{}), make(chan error, 1)
 	go func() {

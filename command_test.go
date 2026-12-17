@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -604,107 +605,93 @@ func TestBlockingCommandAndReadTimeoutHint(t *testing.T) {
 		c.Close()
 	}
 
-	// Non-blocking WithReadTimeout wraps os.ErrDeadlineExceeded with conditional Command.Blocking hint
-	// and does NOT match ErrInvalidArgument.
-	clientSide, serverSide := net.Pipe()
-	defer serverSide.Close()
-	go func() {
-		buf := make([]byte, 256)
-		_, _ = serverSide.Read(buf)
-	}()
-	c, err := NewConn(clientSide, WithReadTimeout(20*time.Millisecond), WithWriteTimeout(time.Second))
-	mustNoErr(t, err)
-	defer c.Close()
-	err = c.Exec(t.Context(), Cmd("BLPOP", "q", 0))
-	ne, isNetErr := err.(net.Error)
-	if !errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, ErrInvalidArgument) || !isNetErr || !ne.Timeout() || !strings.Contains(err.Error(), "Command.Blocking") {
-		t.Fatalf("non-blocking ReadTimeout: got %v (net.Error=%v)", err, isNetErr)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// Non-blocking WithReadTimeout wraps os.ErrDeadlineExceeded with conditional Command.Blocking hint
+		// and does NOT match ErrInvalidArgument.
+		c, err := NewConn(discardPipe(t), WithReadTimeout(20*time.Millisecond), WithWriteTimeout(time.Second))
+		mustNoErr(t, err)
+		defer c.Close()
+		err = c.Exec(t.Context(), Cmd("BLPOP", "q", 0))
+		ne, isNetErr := err.(net.Error)
+		if !errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, ErrInvalidArgument) || !isNetErr || !ne.Timeout() || !strings.Contains(err.Error(), "Command.Blocking") {
+			t.Fatalf("non-blocking ReadTimeout: got %v (net.Error=%v)", err, isNetErr)
+		}
 
-	// ctx deadline timeout does NOT add the ReadTimeout hint.
-	clientSide2, serverSide2 := net.Pipe()
-	defer serverSide2.Close()
-	go func() {
-		buf := make([]byte, 256)
-		_, _ = serverSide2.Read(buf)
-	}()
-	c2, err := NewConn(clientSide2, WithReadTimeout(time.Second), WithWriteTimeout(time.Second))
-	mustNoErr(t, err)
-	defer c2.Close()
-	shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer shortCancel()
-	err = c2.Exec(shortCtx, Cmd("GET", "k"))
-	if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "Command.Blocking") {
-		t.Fatalf("ctx deadline: got %v", err)
-	}
+		// ctx deadline timeout does NOT add the ReadTimeout hint.
+		c2, err := NewConn(discardPipe(t), WithReadTimeout(time.Second), WithWriteTimeout(time.Second))
+		mustNoErr(t, err)
+		defer c2.Close()
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer shortCancel()
+		err = c2.Exec(shortCtx, Cmd("GET", "k"))
+		if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "Command.Blocking") {
+			t.Fatalf("ctx deadline: got %v", err)
+		}
 
-	// Blocking() skips ReadTimeout until the first reply byte, then re-arms ReadTimeout for the rest of the frame.
-	clientSide3, serverSide3 := net.Pipe()
-	defer serverSide3.Close()
-	go func() {
-		buf := make([]byte, 256)
-		_, _ = serverSide3.Read(buf)
-		time.Sleep(60 * time.Millisecond)             // longer than ReadTimeout (25ms)
-		_, _ = serverSide3.Write([]byte("$10\r\nhi")) // partial frame; stalls rest
-	}()
-	c3, err := NewConn(clientSide3, WithReadTimeout(25*time.Millisecond), WithWriteTimeout(time.Second))
-	mustNoErr(t, err)
-	defer c3.Close()
-	bctx, bcancel := context.WithTimeout(context.Background(), time.Second)
-	defer bcancel()
-	start := time.Now()
-	_, err = c3.String(bctx, Cmd("BLPOP", "q", 0).Blocking())
-	if elapsed := time.Since(start); elapsed < 60*time.Millisecond || !errors.Is(err, os.ErrDeadlineExceeded) || strings.Contains(err.Error(), "Command.Blocking") {
-		t.Fatalf("blocking mid-frame timeout: elapsed=%v err=%v", elapsed, err)
-	}
-
-	// Client.Close interrupts Blocking() inside WithConn, but NOT a standalone Conn from Client.Dial.
-	waitCli := openDialClient(t, func(context.Context) (*Conn, error) {
-		cl, sv := net.Pipe()
+		// Blocking() skips ReadTimeout until the first reply byte, then re-arms ReadTimeout for the rest of the frame.
+		clientSide3, serverSide3 := net.Pipe()
+		defer serverSide3.Close()
 		go func() {
-			defer sv.Close()
 			buf := make([]byte, 256)
-			_, _ = sv.Read(buf)
-			<-time.After(2 * time.Second)
+			_, _ = serverSide3.Read(buf)
+			select {
+			case <-time.After(60 * time.Millisecond): // longer than ReadTimeout (25ms)
+				_, _ = serverSide3.Write([]byte("$10\r\nhi")) // partial frame; stalls rest
+			case <-t.Context().Done(): // an assertion failed first
+			}
 		}()
-		return NewConn(cl, WithReadTimeout(20*time.Millisecond), WithWriteTimeout(time.Second))
-	})
-	standalone, err := waitCli.Dial(t.Context())
-	mustNoErr(t, err)
-	defer standalone.Close()
+		c3, err := NewConn(clientSide3, WithReadTimeout(25*time.Millisecond), WithWriteTimeout(time.Second))
+		mustNoErr(t, err)
+		defer c3.Close()
+		bctx, bcancel := context.WithTimeout(context.Background(), time.Second)
+		defer bcancel()
+		start := time.Now()
+		_, err = c3.String(bctx, Cmd("BLPOP", "q", 0).Blocking())
+		if elapsed := time.Since(start); elapsed < 60*time.Millisecond || !errors.Is(err, os.ErrDeadlineExceeded) || strings.Contains(err.Error(), "Command.Blocking") {
+			t.Fatalf("blocking mid-frame timeout: elapsed=%v err=%v", elapsed, err)
+		}
 
-	withConnDone := make(chan error, 1)
-	go func() {
-		withConnDone <- waitCli.WithConn(t.Context(), func(conn *Conn) error {
-			return conn.Exec(t.Context(), Cmd("BLPOP", "q", 0).Blocking())
+		// Client.Close interrupts Blocking() inside WithConn, but NOT a standalone Conn from Client.Dial.
+		waitCli := openDialClient(t, func(context.Context) (*Conn, error) {
+			return NewConn(discardPipe(t), WithReadTimeout(20*time.Millisecond), WithWriteTimeout(time.Second))
 		})
-	}()
-	standaloneCtx, standaloneCancel := context.WithCancel(context.Background())
-	standaloneDone := make(chan error, 1)
-	go func() {
-		standaloneDone <- standalone.Exec(standaloneCtx, Cmd("BLPOP", "q", 0).Blocking())
-	}()
-	time.Sleep(30 * time.Millisecond)
-	mustNoErr(t, waitCli.Close())
+		standalone, err := waitCli.Dial(t.Context())
+		mustNoErr(t, err)
+		defer standalone.Close()
 
-	select {
-	case err := <-withConnDone:
-		mustErrIs(t, err, ErrClosed)
-	case <-time.After(time.Second):
-		t.Fatal("Client.Close did not interrupt WithConn blocking command")
-	}
-	select {
-	case err := <-standaloneDone:
-		t.Fatalf("Client.Close interrupted standalone Client.Dial conn: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
-	standaloneCancel()
-	select {
-	case err := <-standaloneDone:
-		mustErrIs(t, err, context.Canceled)
-	case <-time.After(time.Second):
-		t.Fatal("canceling ctx did not interrupt standalone blocking command")
-	}
+		withConnDone := make(chan error, 1)
+		go func() {
+			withConnDone <- waitCli.WithConn(t.Context(), func(conn *Conn) error {
+				return conn.Exec(t.Context(), Cmd("BLPOP", "q", 0).Blocking())
+			})
+		}()
+		standaloneCtx, standaloneCancel := context.WithCancel(context.Background())
+		standaloneDone := make(chan error, 1)
+		go func() {
+			standaloneDone <- standalone.Exec(standaloneCtx, Cmd("BLPOP", "q", 0).Blocking())
+		}()
+		time.Sleep(30 * time.Millisecond)
+		mustNoErr(t, waitCli.Close())
+
+		select {
+		case err := <-withConnDone:
+			mustErrIs(t, err, ErrClosed)
+		case <-time.After(time.Second):
+			t.Fatal("Client.Close did not interrupt WithConn blocking command")
+		}
+		select {
+		case err := <-standaloneDone:
+			t.Fatalf("Client.Close interrupted standalone Client.Dial conn: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		standaloneCancel()
+		select {
+		case err := <-standaloneDone:
+			mustErrIs(t, err, context.Canceled)
+		case <-time.After(time.Second):
+			t.Fatal("canceling ctx did not interrupt standalone blocking command")
+		}
+	})
 }
 
 func TestFloatArgBound(t *testing.T) {
@@ -891,19 +878,4 @@ func BenchmarkXClaimEncode(b *testing.B) {
 			})
 		}
 	}
-}
-
-func bulks(t *testing.T, b []byte) (out []string) {
-	t.Helper()
-	for len(b) > 0 {
-		if b[0] != '$' {
-			t.Fatalf("no bulk string at %q", b)
-		}
-		i := slices.Index(b, '\r')
-		n, err := strconv.Atoi(string(b[1:i]))
-		mustNoErr(t, err)
-		out = append(out, string(b[i+2:i+2+n]))
-		b = b[i+2+n+2:]
-	}
-	return out
 }

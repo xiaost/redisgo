@@ -18,16 +18,6 @@ func benchConn(reply string) *Conn {
 	return c
 }
 
-func benchClient(reply string) *Client {
-	cli, err := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
-		return benchConn(reply), nil
-	}))
-	if err != nil {
-		panic(err)
-	}
-	return cli
-}
-
 func BenchmarkDoNoReply(b *testing.B) {
 	b.ReportAllocs()
 	c := benchConn("+OK\r\n")
@@ -142,7 +132,7 @@ func BenchmarkRecvArray100(b *testing.B) {
 
 func BenchmarkPoolDoNoReply(b *testing.B) {
 	b.ReportAllocs()
-	cli := benchClient("+OK\r\n")
+	cli := openFakeClient(b, "+OK\r\n")
 	ctx := context.Background()
 	for b.Loop() {
 		if err := cli.Exec(ctx, Cmd("SET", "key", "value")); err != nil {
@@ -219,7 +209,7 @@ func BenchmarkDoStringMap(b *testing.B) {
 
 func BenchmarkPoolWithConn(b *testing.B) {
 	b.ReportAllocs()
-	cli := benchClient("+OK\r\n")
+	cli := openFakeClient(b, "+OK\r\n")
 	ctx := context.Background()
 	for b.Loop() {
 		err := cli.WithConn(ctx, func(c *Conn) error {
@@ -233,7 +223,7 @@ func BenchmarkPoolWithConn(b *testing.B) {
 
 func BenchmarkPoolPipeline(b *testing.B) {
 	b.ReportAllocs()
-	cli := benchClient("+OK\r\n:1\r\n$3\r\n100\r\n")
+	cli := openFakeClient(b, "+OK\r\n:1\r\n$3\r\n100\r\n")
 	ctx := context.Background()
 	for b.Loop() {
 		err := cli.Pipeline(ctx, func(pipe Pipeline) error {
@@ -259,7 +249,7 @@ func BenchmarkPoolPipeline(b *testing.B) {
 
 func BenchmarkClientTx(b *testing.B) {
 	b.ReportAllocs()
-	cli := benchClient("+OK\r\n+QUEUED\r\n+QUEUED\r\n" + tcmd(":950\r\n", ":1050\r\n"))
+	cli := openFakeClient(b, "+OK\r\n+QUEUED\r\n+QUEUED\r\n"+tcmd(":950\r\n", ":1050\r\n"))
 	ctx := context.Background()
 	for b.Loop() {
 		var balA, balB int64
@@ -276,7 +266,7 @@ func BenchmarkClientTx(b *testing.B) {
 
 func BenchmarkScriptDoInt64(b *testing.B) {
 	b.ReportAllocs()
-	cli := benchClient(":42\r\n")
+	cli := openFakeClient(b, ":42\r\n")
 	sc := NewScript("return redis.call('INCR', KEYS[1])")
 	keys := []string{"counter"}
 	ctx := context.Background()
@@ -380,7 +370,7 @@ func BenchmarkPoolScan(b *testing.B) {
 		tcmd(tstr("3003"), tcmd(keys[10:20]...)) +
 		tcmd(tstr("4004"), "*0\r\n") +
 		tcmd(tstr("0"), tcmd(keys[20:30]...))
-	cli := benchClient(scanResp)
+	cli := openFakeClient(b, scanResp)
 	ctx := context.Background()
 	for b.Loop() {
 		for _, err := range cli.ScanKeys(ctx, WithMatch("session:*"), WithCount(10)) {
@@ -393,7 +383,7 @@ func BenchmarkPoolScan(b *testing.B) {
 
 func BenchmarkClientScan(b *testing.B) {
 	b.ReportAllocs()
-	cli := benchClient(tcmd(":42\r\n", tstr("12.5"), ":1\r\n", tstr("token")))
+	cli := openFakeClient(b, tcmd(":42\r\n", tstr("12.5"), ":1\r\n", tstr("token")))
 	ctx := context.Background()
 	raw := make([]byte, 0, 16)
 	for b.Loop() {
@@ -435,7 +425,7 @@ func BenchmarkRecvScanStrings(b *testing.B) {
 
 func BenchmarkPoolPipelineRecvScan(b *testing.B) {
 	b.ReportAllocs()
-	cli := benchClient("+OK\r\n" + tcmd(":42\r\n", tstr("12.5"), ":1\r\n"))
+	cli := openFakeClient(b, "+OK\r\n"+tcmd(":42\r\n", tstr("12.5"), ":1\r\n"))
 	ctx := context.Background()
 	for b.Loop() {
 		var n int64

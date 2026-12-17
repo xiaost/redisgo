@@ -127,9 +127,6 @@ func (t *ioTracker) newCounters() *connCounters {
 }
 
 func (t *ioTracker) reset() {
-	if t == nil {
-		return
-	}
 	t.mu.Lock()
 	for _, c := range t.conns {
 		c.reads.Store(0)
@@ -139,9 +136,6 @@ func (t *ioTracker) reset() {
 }
 
 func (t *ioTracker) totals() (reads, writes int64) {
-	if t == nil {
-		return 0, 0
-	}
 	t.mu.Lock()
 	for _, c := range t.conns {
 		reads += c.reads.Load()
@@ -152,7 +146,7 @@ func (t *ioTracker) totals() (reads, writes int64) {
 }
 
 func (t *ioTracker) report(b *testing.B) {
-	if t == nil || b.N <= 0 {
+	if b.N <= 0 {
 		return
 	}
 	r, w := t.totals()
@@ -272,8 +266,6 @@ func (rp *respParser) selectReply() []byte {
 		return replyHello2
 	case eqASCII(cmd, "CLUSTER"):
 		return replyClusterDisabled
-	case eqASCII(cmd, "CLIENT"), eqASCII(cmd, "AUTH"), eqASCII(cmd, "SELECT"), eqASCII(cmd, "DEL"), eqASCII(cmd, "WATCH"), eqASCII(cmd, "UNWATCH"):
-		return replyOK
 	default:
 		return replyOK
 	}

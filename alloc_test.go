@@ -76,6 +76,13 @@ func TestAllocContract(t *testing.T) {
 	copyString64, copyBytes64 := func() { stringSink = strings.Clone(value64) }, func() { bytesSink = bytes.Clone(value64Bytes) }
 	arr1024 := "*1024\r\n" + strings.Repeat(":1\r\n", 1024)
 	nested4096 := "*4\r\n" + strings.Repeat(arr1024, 4)
+	check := func(name string, copyFn func(), fn func() error) {
+		t.Helper()
+		if err := fn(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		checkContract(t, name, func() { _ = fn() }, copyFn)
+	}
 	// Each call is written out for Client and Conn so Cmd arguments do not escape.
 	for _, tc := range []struct {
 		name, reply string
@@ -160,16 +167,9 @@ func TestAllocContract(t *testing.T) {
 		mustNoErr(t, err)
 		conn, err := NewConn(&FakeConn{reply: []byte(tc.reply)})
 		mustNoErr(t, err)
-		check := func(on string, run func() error) {
-			t.Helper()
-			if err := run(); err != nil {
-				t.Fatalf("%s on %s: %v", tc.name, on, err)
-			}
-			checkContract(t, tc.name+" on "+on, func() { _ = run() }, tc.copy)
-		}
-		check("Client", func() error { return tc.cli(cli) })
+		check(tc.name+" on Client", tc.copy, func() error { return tc.cli(cli) })
 		if tc.conn != nil {
-			check("Conn", func() error { return tc.conn(conn) })
+			check(tc.name+" on Conn", tc.copy, func() error { return tc.conn(conn) })
 		}
 		cli.Close()
 		conn.Close()
@@ -185,15 +185,8 @@ func TestAllocContract(t *testing.T) {
 	read := func(c context.Context) error {
 		return sub.ReceiveReply(c, func(r *Reply) error { _, err := r.Array(); return err })
 	}
-	checkSub := func(name string, copyFn func(), fn func() error) {
-		t.Helper()
-		if err := fn(); err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		checkContract(t, name, func() { _ = fn() }, copyFn)
-	}
-	checkSub("Subscription.ReceiveReply", nil, func() error { return read(ctx) })
-	checkSub("Subscription.Receive", copyString, func() error { _, err := sub.Receive(ctx); return err })
+	check("Subscription.ReceiveReply", nil, func() error { return read(ctx) })
+	check("Subscription.Receive", copyString, func() error { _, err := sub.Receive(ctx); return err })
 
 	cli64, err := Open("", WithDialer(func(context.Context) (*Conn, error) {
 		return NewConn(&FakeConn{reply: []byte(confirm + tpush("message", "ch", value64))})
@@ -203,10 +196,10 @@ func TestAllocContract(t *testing.T) {
 	sub64, err := cli64.Subscribe(ctx, "ch")
 	mustNoErr(t, err)
 	defer sub64.Close()
-	checkSub("Subscription.ReceiveReply 64KB", nil, func() error {
+	check("Subscription.ReceiveReply 64KB", nil, func() error {
 		return sub64.ReceiveReply(ctx, func(r *Reply) error { _, err := r.Array(); return err })
 	})
-	checkSub("Subscription.Receive 64KB", copyString64, func() error { _, err := sub64.Receive(ctx); return err })
+	check("Subscription.Receive 64KB", copyString64, func() error { _, err := sub64.Receive(ctx); return err })
 	other, cancelOther := context.WithTimeout(context.Background(), time.Hour)
 	defer cancelOther()
 	checkContract(t, "Subscription.ReceiveReply same ctx", func() { _ = read(ctx) }, nil)

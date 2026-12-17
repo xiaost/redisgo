@@ -27,7 +27,7 @@ func pubsubClient(t *testing.T, confirm string, timeout time.Duration, wrap ...f
 	pushc := make(chan string)
 	done := make(chan struct{})
 	t.Cleanup(func() { close(done) })
-	cli, err := Open("", WithDialer(func(context.Context) (*Conn, error) {
+	cli = openDialClient(t, func(context.Context) (*Conn, error) {
 		client, server := net.Pipe()
 		for _, w := range wrap {
 			client = w(client)
@@ -63,11 +63,7 @@ func pubsubClient(t *testing.T, confirm string, timeout time.Duration, wrap ...f
 			}
 		}()
 		return NewConn(client, WithReadTimeout(timeout), WithWriteTimeout(timeout))
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cli.Close() })
+	})
 	return cli, gotc, pushc
 }
 
@@ -106,9 +102,7 @@ func subscribeOne(t *testing.T, confirm string, timeout time.Duration, channels 
 	t.Helper()
 	cli, _, pushes := pubsubClient(t, confirm, timeout, wrap...)
 	sub, err := cli.Subscribe(context.Background(), channels...)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	t.Cleanup(func() { sub.Close() })
 	return cli, sub, pushes
 }
@@ -388,8 +382,7 @@ func TestSubscriptionContextsAndStates(t *testing.T) {
 						cancel()
 						synctest.Wait()
 					}
-					msg, done := tpush("message", "ch", "two"), make(chan error, 1)
-					go func() { _, err := sub.Receive(bg); done <- err }()
+					msg, done := tpush("message", "ch", "two"), recvAsync(sub, bg)
 					pushes <- msg[:10]
 					pushes <- ""
 					pushes <- msg[10:]
@@ -406,16 +399,14 @@ func TestSubscriptionContextsAndStates(t *testing.T) {
 			const total = 300
 			_, sub, pushes := subscribeOne(t, tconfirm("subscribe", "ch"), 5*time.Second, []string{"ch"})
 			var wg sync.WaitGroup
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for i := range total {
 					if i%7 == 0 {
 						time.Sleep(time.Millisecond)
 					}
 					pushes <- tpush("message", "ch", strconv.Itoa(i))
 				}
-			}()
+			})
 			timeouts := 0
 			for next, i := 0, 0; next < total; i++ {
 				ctx, cancel := context.WithTimeout(bg, time.Duration(i%5)*200*time.Microsecond)
@@ -743,18 +734,20 @@ func TestSubscribeSetupAndErrors(t *testing.T) {
 			t.Fatalf("duplicate subscribe: %+v %v", msg, err)
 		}
 
-		cli, _, _ = pubsubClient(t, "", 5*time.Second)
-		dctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
-		defer cancel()
-		if _, err := cli.Subscribe(dctx, "ch"); err != context.DeadlineExceeded {
-			t.Fatalf("deadline: got %v", err)
-		}
-		cli, _, _ = pubsubClient(t, "", 30*time.Millisecond)
-		dctx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		if _, err := cli.Subscribe(dctx, "ch"); !errors.Is(err, os.ErrDeadlineExceeded) || err == context.DeadlineExceeded {
-			t.Fatalf("read timeout: got %v", err)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			cli, _, _ := pubsubClient(t, "", 5*time.Second)
+			dctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+			defer cancel()
+			if _, err := cli.Subscribe(dctx, "ch"); err != context.DeadlineExceeded {
+				t.Fatalf("deadline: got %v", err)
+			}
+			cli, _, _ = pubsubClient(t, "", 30*time.Millisecond)
+			dctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if _, err := cli.Subscribe(dctx, "ch"); !errors.Is(err, os.ErrDeadlineExceeded) || err == context.DeadlineExceeded {
+				t.Fatalf("read timeout: got %v", err)
+			}
+		})
 	})
 
 	t.Run("refused Subscribe and Monitor close conn", func(t *testing.T) {
@@ -815,7 +808,7 @@ func TestSubscribeSetupAndErrors(t *testing.T) {
 			}
 			client, server := net.Pipe()
 			t.Cleanup(func() { server.Close(); client.Close() })
-			cli, _ := Open("", WithDialer(func(ctx context.Context) (*Conn, error) {
+			cli := openDialClient(t, func(ctx context.Context) (*Conn, error) {
 				if stage != "dial" {
 					return NewConn(client, WithReadTimeout(0), WithWriteTimeout(0))
 				}
@@ -826,8 +819,7 @@ func TestSubscribeSetupAndErrors(t *testing.T) {
 				case <-release:
 					return nil, io.EOF
 				}
-			}))
-			t.Cleanup(func() { cli.Close() })
+			})
 			if stage != "dial" {
 				go func() {
 					n := 1

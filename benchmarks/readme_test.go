@@ -1,24 +1,20 @@
 package benchmarks
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io"
-	"net"
 	"os"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/xiaost/redisgo/redistest"
 )
 
 func goRedisReadme(ctx context.Context, rdb *redis.Client, err error) {
@@ -117,11 +113,11 @@ func TestGoRedisAsReadmeSays(t *testing.T) {
 		}
 	}
 	t.Run("retries", func(t *testing.T) {
-		cmds := runScripted(t, func(c []string) string {
+		cmds := runScripted(t, func(c []string) redistest.Reply {
 			if strings.EqualFold(c[0], "INCR") {
-				return ""
+				return redistest.CloseConn
 			}
-			return "+OK\r\n"
+			return redistest.OK
 		}, func(rdb *redis.Client) {
 			if rdb.Incr(ctx, "n").Err() == nil {
 				t.Fatal("INCR on closed connection: no error")
@@ -144,11 +140,11 @@ func TestGoRedisAsReadmeSays(t *testing.T) {
 		}
 	})
 	t.Run("Script EVALSHA fallback", func(t *testing.T) {
-		cmds := runScripted(t, func(c []string) string {
+		cmds := runScripted(t, func(c []string) redistest.Reply {
 			if strings.EqualFold(c[0], "EVALSHA") {
-				return "-NOSCRIPT No matching script. Please use EVAL.\r\n"
+				return redistest.Err("NOSCRIPT No matching script. Please use EVAL.")
 			}
-			return "+OK\r\n"
+			return redistest.OK
 		}, func(rdb *redis.Client) {
 			must(redis.NewScript(`return redis.call("SET", KEYS[1], ARGV[1])`).Run(ctx, rdb, []string{"key"}, "arg").Err())
 		})
@@ -158,81 +154,23 @@ func TestGoRedisAsReadmeSays(t *testing.T) {
 	})
 }
 
-func runScripted(t *testing.T, reply func([]string) string, fn func(*redis.Client)) [][]string {
+func runScripted(t *testing.T, reply func([]string) redistest.Reply, fn func(*redis.Client)) [][]string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	handshake := func(cmd []string) bool {
+		return strings.EqualFold(cmd[0], "HELLO") || strings.EqualFold(cmd[0], "CLIENT")
 	}
-	t.Cleanup(func() { ln.Close() })
-	var mu sync.Mutex
-	var cmds [][]string
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer c.Close()
-				for r := bufio.NewReader(c); ; {
-					cmd, err := readCommand(r)
-					if err != nil {
-						return
-					}
-					out := "+OK\r\n"
-					switch strings.ToUpper(cmd[0]) {
-					case "HELLO":
-						out = "-ERR unknown command 'HELLO'\r\n"
-					case "CLIENT":
-					default:
-						mu.Lock()
-						cmds = append(cmds, cmd)
-						mu.Unlock()
-						if reply != nil {
-							if out = reply(cmd); out == "" {
-								return
-							}
-						}
-					}
-					if _, err := io.WriteString(c, out); err != nil {
-						return
-					}
-				}
-			}()
+	srv := redistest.NewServer(func(cmd []string) redistest.Reply {
+		switch {
+		case strings.EqualFold(cmd[0], "HELLO"):
+			return redistest.Err("ERR unknown command 'HELLO'")
+		case reply == nil || handshake(cmd):
+			return redistest.OK
 		}
-	}()
-	rdb := redis.NewClient(&redis.Options{Addr: ln.Addr().String()})
+		return reply(cmd)
+	})
+	defer srv.Close()
+	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", Dialer: srv.Dialer()})
 	defer rdb.Close()
 	fn(rdb)
-	mu.Lock()
-	defer mu.Unlock()
-	return slices.Clone(cmds)
-}
-
-func readCommand(r *bufio.Reader) ([]string, error) {
-	line := func(prefix byte) (int, error) {
-		s, err := r.ReadString('\n')
-		if err != nil || len(s) < 3 || s[0] != prefix {
-			return 0, errors.New("bad RESP")
-		}
-		return strconv.Atoi(s[1 : len(s)-2])
-	}
-	n, err := line('*')
-	if err != nil || n < 1 {
-		return nil, errors.New("no command")
-	}
-	cmd := make([]string, n)
-	for i := range cmd {
-		size, err := line('$')
-		if err != nil {
-			return nil, err
-		}
-		buf := make([]byte, size+2)
-		if _, err := io.ReadFull(r, buf); err != nil {
-			return nil, err
-		}
-		cmd[i] = string(buf[:size])
-	}
-	return cmd, nil
+	return slices.DeleteFunc(srv.Commands(), handshake)
 }

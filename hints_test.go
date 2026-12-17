@@ -173,7 +173,7 @@ func checkHint(t *testing.T, src *source, h hint) {
 				t.Errorf("pass hint %q has no type for v", h.text)
 				return
 			}
-			if err := src.check(h.vType, alt.text); err != nil {
+			if _, err := src.checkExpr(h.vType, alt.text); err != nil {
 				t.Errorf("hint %q: %s with v of type %s: %v", h.text, alt.text, h.vType, err)
 			}
 		case hintUse:
@@ -265,6 +265,36 @@ func parseSource() (*source, error) {
 	return s, err
 }
 
+// typesOf type-checks x := expr with v of vType for each {vType, expr} of
+// items, and returns the type of each x. The caller holds s.mu.
+func (s *source) typesOf(items [][2]string) ([]types.Type, error) {
+	var sb strings.Builder
+	sb.WriteString(`package redisgo
+import ("context"; "crypto/tls"; "encoding/json"; "net"; "strconv"; "strings"; "time")
+var (_ = context.Background; _ tls.Config; _ json.Number; _ net.IP; _ = strconv.Itoa; _ strings.Builder; _ time.Duration)
+`)
+	for _, it := range items {
+		fmt.Fprintf(&sb, "func _() { var v %s; x := %s; _ = v; _ = x }\n", it[0], it[1])
+	}
+	f, err := parser.ParseFile(s.fset, "hint.go", sb.String(), 0)
+	if err != nil {
+		return nil, err
+	}
+	info := &types.Info{Defs: map[*ast.Ident]types.Object{}}
+	var errs []error
+	(&types.Config{Importer: s.imp, Error: func(err error) { errs = append(errs, err) }}).
+		Check("github.com/xiaost/redisgo", s.fset, append(append(slices.Clone(s.files), s.types...), f), info)
+	if len(errs) != 0 {
+		return nil, errors.Join(errs...)
+	}
+	typs := make([]types.Type, len(items))
+	for i, decl := range f.Decls[len(f.Decls)-len(items):] {
+		x := decl.(*ast.FuncDecl).Body.List[1].(*ast.AssignStmt).Lhs[0].(*ast.Ident)
+		typs[i] = info.Defs[x].Type()
+	}
+	return typs, nil
+}
+
 func (s *source) precheck(items [][2]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -280,70 +310,26 @@ func (s *source) precheck(items [][2]string) {
 	if len(todo) == 0 {
 		return
 	}
-	var sb strings.Builder
-	sb.WriteString(`package redisgo
-import ("context"; "crypto/tls"; "encoding/json"; "net"; "strconv"; "strings"; "time")
-var (_ = context.Background; _ tls.Config; _ json.Number; _ net.IP; _ = strconv.Itoa; _ strings.Builder; _ time.Duration)
-`)
-	for i, it := range todo {
-		fmt.Fprintf(&sb, "func _() { var v %s; x%d := %s; _ = v; _ = x%d }\n", it[0], i, it[1], i)
-	}
-	f, err := parser.ParseFile(s.fset, "hintbatch.go", sb.String(), 0)
-	if err != nil {
-		return
-	}
-	info := &types.Info{Defs: map[*ast.Ident]types.Object{}}
-	var errs []error
-	(&types.Config{Importer: s.imp, Error: func(err error) { errs = append(errs, err) }}).
-		Check("github.com/xiaost/redisgo", s.fset, append(append(slices.Clone(s.files), s.types...), f), info)
-	if len(errs) != 0 {
-		return
-	}
-	for id, obj := range info.Defs {
-		if obj == nil || !strings.HasPrefix(id.Name, "x") || s.fset.File(id.Pos()).Name() != "hintbatch.go" {
-			continue
-		}
-		var idx int
-		if _, err := fmt.Sscanf(id.Name, "x%d", &idx); err == nil && idx >= 0 && idx < len(todo) {
-			s.cache[todo[idx]] = obj.Type()
+	if typs, err := s.typesOf(todo); err == nil {
+		for i, typ := range typs {
+			s.cache[todo[i]] = typ
 		}
 	}
 }
 
 func (s *source) checkExpr(vType, expr string) (types.Type, error) {
 	s.mu.Lock()
-	if typ, ok := s.cache[[2]string{vType, expr}]; ok {
-		s.mu.Unlock()
+	defer s.mu.Unlock()
+	key := [2]string{vType, expr}
+	if typ, ok := s.cache[key]; ok {
 		return typ, nil
 	}
-	defer s.mu.Unlock()
-	code := `package redisgo
-import ("context"; "crypto/tls"; "encoding/json"; "net"; "strconv"; "strings"; "time")
-var (_ = context.Background; _ tls.Config; _ json.Number; _ net.IP; _ = strconv.Itoa; _ strings.Builder; _ time.Duration)
-func _() { var v ` + vType + `; x := ` + expr + `; _ = v; _ = x }`
-	f, err := parser.ParseFile(s.fset, "hint.go", code, 0)
+	typs, err := s.typesOf([][2]string{key})
 	if err != nil {
 		return nil, err
 	}
-	info := &types.Info{Defs: map[*ast.Ident]types.Object{}}
-	var errs []error
-	(&types.Config{Importer: s.imp, Error: func(err error) { errs = append(errs, err) }}).
-		Check("github.com/xiaost/redisgo", s.fset, append(append(slices.Clone(s.files), s.types...), f), info)
-	if len(errs) != 0 {
-		return nil, errors.Join(errs...)
-	}
-	for id, obj := range info.Defs {
-		if id.Name == "x" && obj != nil && s.fset.File(id.Pos()).Name() == "hint.go" {
-			s.cache[[2]string{vType, expr}] = obj.Type()
-			return obj.Type(), nil
-		}
-	}
-	return nil, errors.New("no x")
-}
-
-func (s *source) check(vType, expr string) error {
-	_, err := s.checkExpr(vType, expr)
-	return err
+	s.cache[key] = typs[0]
+	return typs[0], nil
 }
 
 func (s *source) resolves(name string) bool {

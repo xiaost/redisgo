@@ -156,27 +156,21 @@ func optionLevels(t *testing.T, name string, fn any) []optionLevel {
 	var levels []optionLevel
 	if o, ok := opt.(ConnOption); ok {
 		b, err := applyConnOptions(defaultConnOptions, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, err)
 		a := b
 		o.applyConn(&a)
 		levels = append(levels, optionLevel{"NewConn", b, a})
 	}
 	if o, ok := opt.(DialOption); ok {
 		b, err := applyDialOptions(defaultDialOptions, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, err)
 		a := b
 		o.applyDial(&a)
 		levels = append(levels, optionLevel{"Dial", b, a})
 	}
 	if o, ok := opt.(Option); ok {
 		b, err := applyClientOptions(defaultClientOptions, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, err)
 		a := b
 		o.applyClient(&a)
 		levels = append(levels, optionLevel{"Open", b, a})
@@ -380,9 +374,7 @@ func TestOptionValidation(t *testing.T) {
 	open := func(ops ...Option) *Client {
 		t.Helper()
 		cli, err := Open("localhost:6379", ops...)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, err)
 		t.Cleanup(func() { cli.Close() })
 		return cli
 	}
@@ -475,9 +467,7 @@ func TestOptionValidation(t *testing.T) {
 		t.Errorf("WithTLSConfig(nil) last: %v", err)
 	}
 	urlCli, err := OpenURL("redis://user:pw@localhost:6379/1", WithDB(2), WithPassword("other"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	defer urlCli.Close()
 	if o := urlCli.dialOpts; o.db != 2 || o.password != "other" || o.username != "user" {
 		t.Errorf("URL override: db=%d user=%q", o.db, o.username)
@@ -485,11 +475,11 @@ func TestOptionValidation(t *testing.T) {
 
 	const wantNilOpt = "redisgo: invalid argument: nil option: leave it out"
 	for name, err := range map[string]error{
-		"NewConn nil":     func() error { _, e := NewConn(&FakeConn{}, WithReadTimeout(time.Second), nil); return e }(),
-		"Dial nil":        func() error { _, e := Dial(ctx, "localhost:6379", WithReadTimeout(time.Second), nil); return e }(),
-		"DialURL nil":     func() error { _, e := DialURL(ctx, "redis://localhost:6379", nil); return e }(),
-		"OpenURL nil":     func() error { _, e := OpenURL("redis://localhost:6379", WithMaxIdle(1), nil); return e }(),
-		"Client.Dial nil": func() error { _, e := zp.Dial(ctx, nil); return e }(),
+		"NewConn nil":     errOf(NewConn(&FakeConn{}, WithReadTimeout(time.Second), nil)),
+		"Dial nil":        errOf(Dial(ctx, "localhost:6379", WithReadTimeout(time.Second), nil)),
+		"DialURL nil":     errOf(DialURL(ctx, "redis://localhost:6379", nil)),
+		"OpenURL nil":     errOf(OpenURL("redis://localhost:6379", WithMaxIdle(1), nil)),
+		"Client.Dial nil": errOf(zp.Dial(ctx, nil)),
 	} {
 		if err == nil || err.Error() != wantNilOpt || !errors.Is(err, ErrInvalidArgument) {
 			t.Errorf("%s: got %v", name, err)
@@ -499,15 +489,15 @@ func TestOptionValidation(t *testing.T) {
 		t.Fatalf("Client.Dial dialed on nil option: %+v", zp.Stats())
 	}
 	for name, err := range map[string]error{
-		"NewConn rbuf":     func() error { _, e := NewConn(&FakeConn{}, WithReadBuffer(math.MaxInt)); return e }(),
-		"NewConn wbuf":     func() error { _, e := NewConn(&FakeConn{}, WithWriteBuffer(0)); return e }(),
-		"Dial wbuf":        func() error { _, e := Dial(ctx, "localhost:6379", WithWriteBuffer(math.MaxInt)); return e }(),
-		"Client.Dial rbuf": func() error { _, e := open().Dial(ctx, WithReadBuffer(math.MaxInt)); return e }(),
-		"OpenURL TLS(nil)": func() error { _, e := OpenURL("rediss://localhost:6379", WithTLSConfig(nil)); return e }(),
-		"Dial TLS(nil)":    func() error { _, e := Dial(ctx, "localhost:6379", WithTLSConfig(nil)); return e }(),
-		"DialURL TLS(nil)": func() error { _, e := DialURL(ctx, "rediss://localhost:6379", WithTLSConfig(nil)); return e }(),
-		"OpenURL net(nil)": func() error { _, e := OpenURL("redis://cache", WithNetDialer(nil)); return e }(),
-		"Dial net(nil)":    func() error { _, e := Dial(ctx, "cache:6379", WithNetDialer(nil)); return e }(),
+		"NewConn rbuf":     errOf(NewConn(&FakeConn{}, WithReadBuffer(math.MaxInt))),
+		"NewConn wbuf":     errOf(NewConn(&FakeConn{}, WithWriteBuffer(0))),
+		"Dial wbuf":        errOf(Dial(ctx, "localhost:6379", WithWriteBuffer(math.MaxInt))),
+		"Client.Dial rbuf": errOf(open().Dial(ctx, WithReadBuffer(math.MaxInt))),
+		"OpenURL TLS(nil)": errOf(OpenURL("rediss://localhost:6379", WithTLSConfig(nil))),
+		"Dial TLS(nil)":    errOf(Dial(ctx, "localhost:6379", WithTLSConfig(nil))),
+		"DialURL TLS(nil)": errOf(DialURL(ctx, "rediss://localhost:6379", WithTLSConfig(nil))),
+		"OpenURL net(nil)": errOf(OpenURL("redis://cache", WithNetDialer(nil))),
+		"Dial net(nil)":    errOf(Dial(ctx, "cache:6379", WithNetDialer(nil))),
 	} {
 		if !errors.Is(err, ErrInvalidArgument) {
 			t.Errorf("%s: got %v", name, err)

@@ -166,15 +166,6 @@ func TestLiveTestNames(t *testing.T) {
 						if dir == "." && x.Name == "liveAddr" {
 							usesAddr[fn] = true
 						}
-					case *ast.SelectorExpr:
-						if id, ok := x.X.(*ast.Ident); ok && id.Name == "livetest" {
-							if x.Sel.Name == "Addr" {
-								usesAddr[fn] = true
-							} else if x.Sel.Name == "Redis" {
-								usesAddr[fn] = true
-								skips[fn] = true
-							}
-						}
 					case *ast.CallExpr:
 						if id, ok := x.Fun.(*ast.Ident); ok {
 							calls[fn] = append(calls[fn], id.Name)
@@ -213,7 +204,7 @@ func TestLiveTestNames(t *testing.T) {
 				t.Errorf("%s/%s: has TestRedis prefix = %v, uses live Redis = %v", dir, name, hasPrefix, usesAddr[name])
 			}
 			if usesAddr[name] && !skips[name] {
-				t.Errorf("%s/%s: uses live Redis without liveRedis or livetest.Redis", dir, name)
+				t.Errorf("%s/%s: uses live Redis without liveRedis", dir, name)
 			}
 		}
 	}
@@ -331,12 +322,7 @@ func TestRedisCore(t *testing.T) {
 		c, key := liveRedis(t, "6.2")
 		ctx := t.Context()
 		mustNoErr(t, c.Exec(ctx, Cmd("MSET", key("scan1"), "1", key("scan2"), "2")))
-		var scanned []string
-		for k, err := range c.ScanKeys(ctx, WithMatch(key("scan*")), WithCount(10)) {
-			mustNoErr(t, err)
-			scanned = append(scanned, k)
-		}
-		if len(scanned) != 2 {
+		if scanned := collectSeq(t, c.ScanKeys(ctx, WithMatch(key("scan*")), WithCount(10))); len(scanned) != 2 {
 			t.Fatalf("expect 2 scanned keys, got %v", scanned)
 		}
 	})

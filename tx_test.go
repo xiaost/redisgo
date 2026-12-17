@@ -951,26 +951,27 @@ func TestTxCancellationAndDeadlines(t *testing.T) {
 	})
 
 	t.Run("nested call retains context", func(t *testing.T) {
-		conn, _ := NewConn(discardPipe(t), WithReadTimeout(time.Second), WithWriteTimeout(time.Second))
-		defer conn.Close()
-		ctx, cancel := context.WithTimeout(bg, 30*time.Millisecond)
-		defer cancel()
-		err := conn.Tx(ctx, func(tx Tx) error {
-			if err := conn.Exec(bg, Cmd("PING")); err != ErrPending {
-				t.Errorf("nested call: %v", err)
+		synctest.Test(t, func(t *testing.T) {
+			conn, _ := NewConn(discardPipe(t), WithReadTimeout(time.Second), WithWriteTimeout(time.Second))
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(bg, 30*time.Millisecond)
+			defer cancel()
+			err := conn.Tx(ctx, func(tx Tx) error {
+				if err := conn.Exec(bg, Cmd("PING")); err != ErrPending {
+					t.Errorf("nested call: %v", err)
+				}
+				tx.Send(Cmd("PING"))
+				return nil
+			})
+			if err != context.DeadlineExceeded || conn.Err() != err {
+				t.Fatalf("deadline lost: err=%v conn=%v", err, conn.Err())
 			}
-			tx.Send(Cmd("PING"))
-			return nil
 		})
-		if err != context.DeadlineExceeded || conn.Err() != err {
-			t.Fatalf("deadline lost: err=%v conn=%v", err, conn.Err())
-		}
 	})
 }
 
 func TestTxNoAlloc(t *testing.T) {
-	cli := benchClient("+OK\r\n+QUEUED\r\n+QUEUED\r\n" + tcmd(":1\r\n", ":2\r\n"))
-	defer cli.Close()
+	cli := openFakeClient(t, "+OK\r\n+QUEUED\r\n+QUEUED\r\n"+tcmd(":1\r\n", ":2\r\n"))
 	ctx := context.Background()
 	if allocs := testing.AllocsPerRun(200, func() {
 		var a, b int64
@@ -1053,10 +1054,7 @@ func TestWatch(t *testing.T) {
 		if e1, e2 := conn.Watch(ctx, nil, func(*Conn) error { return nil }), conn.Watch(ctx, []string{"a"}, nil); e1 != errNoKeys || e2 != errNilFunc {
 			t.Fatalf("validation: %v / %v", e1, e2)
 		}
-		func() {
-			defer func() { _ = recover() }()
-			_ = conn.Watch(ctx, []string{"a"}, func(*Conn) error { panic("boom") })
-		}()
+		catchPanic(func() { _ = conn.Watch(ctx, []string{"a"}, func(*Conn) error { panic("boom") }) })
 		if !errors.Is(conn.Err(), ErrClosed) {
 			t.Fatalf("after panic: %v", conn.Err())
 		}
@@ -1193,125 +1191,59 @@ func TestWatch(t *testing.T) {
 	})
 
 	t.Run("outer Conn.Watch context cancels inner ops and owns deadline", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			cc := newChanConn()
-			conn, err := NewConn(cc, WithReadTimeout(0), WithWriteTimeout(0))
-			mustNoErr(t, err)
-			defer conn.Close()
-
-			outer, cancelOuter := context.WithCancel(ctx)
-			inner, cancelInner := context.WithCancel(ctx)
-			defer cancelInner()
-
-			done := make(chan error, 1)
-			go func() {
-				done <- conn.Watch(outer, []string{"k"}, func(c *Conn) error {
-					_, err := c.Strings(inner, Cmd("BLPOP", "q", 0).Blocking())
-					return err
-				})
-			}()
-			cc.in <- []byte("+OK\r\n")
-			synctest.Wait()
-			cancelOuter()
-			if err := <-done; err != context.Canceled {
-				t.Fatalf("Watch outer cancel BLPOP: %v", err)
-			}
-		})
-
-		// Outer Conn.Watch cancellation stops inner Pipeline and Tx with distinct inner ctx.
-		for _, mode := range []string{"Pipeline", "Tx"} {
-			conn, wire := scriptedWire(t, "+OK\r\n")
-			outer, cancelOuter := context.WithCancel(ctx)
-			inner, cancelInner := context.WithCancel(ctx)
-			defer cancelInner()
-			err := conn.Watch(outer, []string{"k"}, func(c *Conn) error {
-				if mode == "Pipeline" {
-					return c.Pipeline(inner, func(p Pipeline) error {
-						p.Send(Cmd("SET", "k", "v"))
-						cancelOuter()
-						return nil
-					})
+		// Outer Conn.Watch cancellation stops an inner BLPOP, Pipeline, and Tx with a distinct inner ctx;
+		// nested: also when the callback retries Conn.Watch under a distinct cancelable attempt ctx.
+		for _, nested := range []bool{false, true} {
+			watch := func(conn *Conn, outer context.Context, call func(*Conn) error) error {
+				if !nested {
+					return conn.Watch(outer, []string{"k"}, call)
 				}
-				return c.Tx(inner, func(tx Tx) error {
-					tx.Send(Cmd("SET", "k", "v"))
-					cancelOuter()
-					return nil
-				})
-			})
-			if err != context.Canceled || wire.written.String() != tcmd(tstr("WATCH"), tstr("k")) {
-				t.Fatalf("Watch outer cancel %s: err=%v wrote=%q", mode, err, wire.written.String())
-			}
-		}
-
-		// Outer Conn.Watch deadline expiring during an inner call with a cancel-only ctx
-		// returns context.DeadlineExceeded immediately without waiting ctxLag (1s).
-		a, b := net.Pipe()
-		defer a.Close()
-		defer b.Close()
-		go func() {
-			buf := make([]byte, 256)
-			_, _ = b.Read(buf) // WATCH
-			_, _ = b.Write([]byte("+OK\r\n"))
-			_, _ = b.Read(buf) // GET (stall reply)
-		}()
-		conn, err := NewConn(a, WithReadTimeout(0), WithWriteTimeout(0))
-		mustNoErr(t, err)
-		defer conn.Close()
-		outer, cancelOuter := context.WithTimeout(ctx, 20*time.Millisecond)
-		defer cancelOuter()
-		inner, cancelInner := context.WithCancel(ctx)
-		defer cancelInner()
-		start := time.Now()
-		err = conn.Watch(outer, []string{"k"}, func(c *Conn) error {
-			_, err := c.String(inner, Cmd("GET", "k"))
-			return err
-		})
-		if err != context.DeadlineExceeded || time.Since(start) >= 500*time.Millisecond {
-			t.Fatalf("Watch outer deadline: err=%v elapsed=%v", err, time.Since(start))
-		}
-
-		// Nested Conn.Watch retry with a distinct cancelable attemptCtx still propagates outerCtx cancellation.
-		synctest.Test(t, func(t *testing.T) {
-			cc := newChanConn()
-			conn, err := NewConn(cc, WithReadTimeout(0), WithWriteTimeout(0))
-			mustNoErr(t, err)
-			defer conn.Close()
-
-			outer, cancelOuter := context.WithCancel(ctx)
-			attempt, cancelAttempt := context.WithCancel(ctx)
-			defer cancelAttempt()
-			inner, cancelInner := context.WithCancel(ctx)
-			defer cancelInner()
-
-			done := make(chan error, 1)
-			go func() {
-				done <- conn.Watch(outer, []string{"k"}, func(c *Conn) error {
+				attempt, cancelAttempt := context.WithCancel(ctx)
+				defer cancelAttempt()
+				return conn.Watch(outer, []string{"k"}, func(c *Conn) error {
 					_ = c.Tx(attempt, func(tx Tx) error { return tx.Discard() })
-					return c.Watch(attempt, []string{"k"}, func(c *Conn) error {
+					return c.Watch(attempt, []string{"k"}, call)
+				})
+			}
+			synctest.Test(t, func(t *testing.T) {
+				cc := newChanConn()
+				conn, err := NewConn(cc, WithReadTimeout(0), WithWriteTimeout(0))
+				mustNoErr(t, err)
+				defer conn.Close()
+
+				outer, cancelOuter := context.WithCancel(ctx)
+				inner, cancelInner := context.WithCancel(ctx)
+				defer cancelInner()
+
+				done := make(chan error, 1)
+				go func() {
+					done <- watch(conn, outer, func(c *Conn) error {
 						_, err := c.Strings(inner, Cmd("BLPOP", "q", 0).Blocking())
 						return err
 					})
-				})
-			}()
-			cc.in <- []byte("+OK\r\n") // outer WATCH
-			cc.in <- []byte("+OK\r\n") // UNWATCH before retry WATCH
-			cc.in <- []byte("+OK\r\n") // retry WATCH
-			synctest.Wait()
-			cancelOuter()
-			if err := <-done; err != context.Canceled {
-				t.Fatalf("nested Watch retry outer cancel BLPOP: %v", err)
-			}
-		})
-		for _, mode := range []string{"Pipeline", "Tx"} {
-			conn, wire := scriptedWire(t, "+OK\r\n+OK\r\n+OK\r\n")
-			outer, cancelOuter := context.WithCancel(ctx)
-			attempt, cancelAttempt := context.WithCancel(ctx)
-			defer cancelAttempt()
-			inner, cancelInner := context.WithCancel(ctx)
-			defer cancelInner()
-			err := conn.Watch(outer, []string{"k"}, func(c *Conn) error {
-				_ = c.Tx(attempt, func(tx Tx) error { return tx.Discard() })
-				return c.Watch(attempt, []string{"k"}, func(c *Conn) error {
+				}()
+				cc.in <- []byte("+OK\r\n") // outer WATCH
+				if nested {
+					cc.in <- []byte("+OK\r\n") // UNWATCH before retry WATCH
+					cc.in <- []byte("+OK\r\n") // retry WATCH
+				}
+				synctest.Wait()
+				cancelOuter()
+				if err := <-done; err != context.Canceled {
+					t.Fatalf("nested=%v Watch outer cancel BLPOP: %v", nested, err)
+				}
+			})
+
+			for _, mode := range []string{"Pipeline", "Tx"} {
+				replies, wantWire := "+OK\r\n", tcmd(tstr("WATCH"), tstr("k"))
+				if nested {
+					replies, wantWire = "+OK\r\n+OK\r\n+OK\r\n", wantWire+tcmd(tstr("UNWATCH"))+wantWire
+				}
+				conn, wire := scriptedWire(t, replies)
+				outer, cancelOuter := context.WithCancel(ctx)
+				inner, cancelInner := context.WithCancel(ctx)
+				defer cancelInner()
+				err := watch(conn, outer, func(c *Conn) error {
 					if mode == "Pipeline" {
 						return c.Pipeline(inner, func(p Pipeline) error {
 							p.Send(Cmd("SET", "k", "v"))
@@ -1325,12 +1257,40 @@ func TestWatch(t *testing.T) {
 						return nil
 					})
 				})
-			})
-			wantWire := tcmd(tstr("WATCH"), tstr("k")) + tcmd(tstr("UNWATCH")) + tcmd(tstr("WATCH"), tstr("k"))
-			if err != context.Canceled || wire.written.String() != wantWire {
-				t.Fatalf("nested Watch retry outer cancel %s: err=%v wrote=%q", mode, err, wire.written.String())
+				if err != context.Canceled || wire.written.String() != wantWire {
+					t.Fatalf("nested=%v Watch outer cancel %s: err=%v wrote=%q", nested, mode, err, wire.written.String())
+				}
 			}
 		}
+
+		// Outer Conn.Watch deadline expiring during an inner call with a cancel-only ctx
+		// returns context.DeadlineExceeded immediately without waiting ctxLag (1s).
+		synctest.Test(t, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer a.Close()
+			defer b.Close()
+			go func() {
+				buf := make([]byte, 256)
+				_, _ = b.Read(buf) // WATCH
+				_, _ = b.Write([]byte("+OK\r\n"))
+				_, _ = b.Read(buf) // GET (stall reply)
+			}()
+			conn, err := NewConn(a, WithReadTimeout(0), WithWriteTimeout(0))
+			mustNoErr(t, err)
+			defer conn.Close()
+			outer, cancelOuter := context.WithTimeout(ctx, 20*time.Millisecond)
+			defer cancelOuter()
+			inner, cancelInner := context.WithCancel(ctx)
+			defer cancelInner()
+			start := time.Now()
+			err = conn.Watch(outer, []string{"k"}, func(c *Conn) error {
+				_, err := c.String(inner, Cmd("GET", "k"))
+				return err
+			})
+			if err != context.DeadlineExceeded || time.Since(start) >= 500*time.Millisecond {
+				t.Fatalf("Watch outer deadline: err=%v elapsed=%v", err, time.Since(start))
+			}
+		})
 	})
 
 	t.Run("MULTI denied, DISCARD ends watch, canceled before UNWATCH", func(t *testing.T) {

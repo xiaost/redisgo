@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xiaost/redisgo"
@@ -68,7 +69,7 @@ func TestNilHandlerDefaults(t *testing.T) {
 		{"PING"},
 		{"PING", "hi"},
 	}
-	if got := srv.Commands(); !equalCmds(got, want) {
+	if got := srv.Commands(); !slices.EqualFunc(got, want, slices.Equal) {
 		t.Fatalf("Commands = %v, want %v", got, want)
 	}
 	srv.Reset()
@@ -216,128 +217,122 @@ func TestPipelineTxAndWatch(t *testing.T) {
 }
 
 func TestPubSubAndMonitor(t *testing.T) {
-	srv := redistest.NewServer(nil)
-	defer srv.Close()
+	synctest.Test(t, func(t *testing.T) {
+		srv := redistest.NewServer(nil)
+		defer srv.Close()
 
-	c := srv.Client()
-	defer c.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+		c := srv.Client()
+		defer c.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 
-	sub, err := c.Subscribe(ctx, "news")
-	if err != nil {
-		t.Fatalf("Subscribe: %v", err)
-	}
-	defer sub.Close()
-	if err := sub.PSubscribe(ctx, "log.*"); err != nil {
-		t.Fatalf("PSubscribe: %v", err)
-	}
-
-	srv.Message("news", "breaking")
-	srv.PMessage("log.*", "log.err", "boom")
-
-	msg, err := sub.Receive(ctx)
-	if err != nil || msg.Channel != "news" || msg.Payload != "breaking" || msg.Pattern != "" {
-		t.Fatalf("Message: %+v err=%v", msg, err)
-	}
-	pmsg, err := sub.Receive(ctx)
-	if err != nil || pmsg.Pattern != "log.*" || pmsg.Channel != "log.err" || pmsg.Payload != "boom" {
-		t.Fatalf("PMessage: %+v err=%v", pmsg, err)
-	}
-
-	if err := sub.Unsubscribe(ctx, "news"); err != nil {
-		t.Fatalf("Unsubscribe: %v", err)
-	}
-
-	// Monitor stream.
-	monCtx, monCancel := context.WithCancel(ctx)
-	defer monCancel()
-	ready := make(chan struct{})
-	go func() {
-		for {
-			for _, cmd := range srv.Commands() {
-				if len(cmd) > 0 && cmd[0] == "MONITOR" {
-					close(ready)
-					srv.MonitorLine(`1700000000.0 [0 127.0.0.1:1] "GET" "k"`)
-					return
-				}
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}()
-
-	var gotLine string
-	for line, err := range c.Monitor(monCtx) {
+		sub, err := c.Subscribe(ctx, "news")
 		if err != nil {
-			t.Fatalf("Monitor: %v", err)
+			t.Fatalf("Subscribe: %v", err)
 		}
-		gotLine = line
-		break
-	}
-	<-ready
-	if !strings.Contains(gotLine, `"GET" "k"`) {
-		t.Fatalf("Monitor line: %q", gotLine)
-	}
+		defer sub.Close()
+		if err := sub.PSubscribe(ctx, "log.*"); err != nil {
+			t.Fatalf("PSubscribe: %v", err)
+		}
+
+		srv.Message("news", "breaking")
+		srv.PMessage("log.*", "log.err", "boom")
+
+		msg, err := sub.Receive(ctx)
+		if err != nil || msg.Channel != "news" || msg.Payload != "breaking" || msg.Pattern != "" {
+			t.Fatalf("Message: %+v err=%v", msg, err)
+		}
+		pmsg, err := sub.Receive(ctx)
+		if err != nil || pmsg.Pattern != "log.*" || pmsg.Channel != "log.err" || pmsg.Payload != "boom" {
+			t.Fatalf("PMessage: %+v err=%v", pmsg, err)
+		}
+
+		if err := sub.Unsubscribe(ctx, "news"); err != nil {
+			t.Fatalf("Unsubscribe: %v", err)
+		}
+
+		// Monitor stream.
+		monCtx, monCancel := context.WithCancel(ctx)
+		defer monCancel()
+		go func() {
+			synctest.Wait() // Monitor has sent MONITOR, read +OK, and waits for a line
+			srv.MonitorLine(`1700000000.0 [0 127.0.0.1:1] "GET" "k"`)
+		}()
+
+		var gotLine string
+		for line, err := range c.Monitor(monCtx) {
+			if err != nil {
+				t.Fatalf("Monitor: %v", err)
+			}
+			gotLine = line
+			break
+		}
+		if !strings.Contains(gotLine, `"GET" "k"`) {
+			t.Fatalf("Monitor line: %q", gotLine)
+		}
+	})
 }
 
 func TestBlockingCancelReadTimeoutAndCloseConn(t *testing.T) {
-	entered := make(chan struct{}, 2)
-	release := make(chan struct{})
-	srv := redistest.NewServer(func(cmd []string) redistest.Reply {
-		switch cmd[0] {
-		case "BLPOP":
-			entered <- struct{}{}
-			<-release
-			return redistest.Nil
-		case "DROP":
-			return redistest.CloseConn
-		default:
-			return redistest.OK
+	synctest.Test(t, func(t *testing.T) {
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
+		srv := redistest.NewServer(func(cmd []string) redistest.Reply {
+			switch cmd[0] {
+			case "BLPOP":
+				entered <- struct{}{}
+				<-release
+				return redistest.Nil
+			case "DROP":
+				return redistest.CloseConn
+			default:
+				return redistest.OK
+			}
+		})
+		defer func() {
+			close(release)
+			srv.Close()
+		}()
+
+		c := srv.Client(redisgo.WithReadTimeout(30 * time.Millisecond))
+		defer c.Close()
+
+		// 1. Non-blocking BLPOP hits WithReadTimeout with conditional hint.
+		_, err := c.Strings(t.Context(), redisgo.Cmd("BLPOP", "q", 0))
+		if !errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, redisgo.ErrInvalidArgument) || !strings.Contains(err.Error(), "Command.Blocking") {
+			t.Fatalf("non-blocking timeout: %v", err)
+		}
+
+		// 2. Blocking BLPOP skips 30ms ReadTimeout and wakes immediately on cancel().
+		bctx, bcancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.Strings(bctx, redisgo.Cmd("BLPOP", "q", 0).Blocking())
+			done <- err
+		}()
+		<-entered
+		<-entered
+		time.Sleep(60 * time.Millisecond) // past 30ms ReadTimeout
+		bcancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("blocking cancel: %v", err)
+		}
+
+		// 3. CloseConn disconnects without replying.
+		if err := c.Exec(t.Context(), redisgo.Cmd("DROP")); err == nil {
+			t.Fatal("CloseConn: expected error")
+		}
+
+		// 4. Dialer works directly with redisgo.Open and redisgo.Dial.
+		conn, err := redisgo.Dial(t.Context(), "127.0.0.1:6379", redisgo.WithNetDialer(srv.Dialer()))
+		if err != nil {
+			t.Fatalf("Dial with Server.Dialer: %v", err)
+		}
+		defer conn.Close()
+		if err := conn.Exec(t.Context(), redisgo.Cmd("SET", "x", "1")); err != nil {
+			t.Fatalf("Dial conn Exec: %v", err)
 		}
 	})
-	defer func() {
-		close(release)
-		srv.Close()
-	}()
-
-	c := srv.Client(redisgo.WithReadTimeout(30 * time.Millisecond))
-	defer c.Close()
-
-	// 1. Non-blocking BLPOP hits WithReadTimeout with conditional hint.
-	_, err := c.Strings(t.Context(), redisgo.Cmd("BLPOP", "q", 0))
-	if !errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, redisgo.ErrInvalidArgument) || !strings.Contains(err.Error(), "Command.Blocking") {
-		t.Fatalf("non-blocking timeout: %v", err)
-	}
-
-	// 2. Blocking BLPOP skips 30ms ReadTimeout and wakes immediately on cancel().
-	bctx, bcancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() {
-		_, err := c.Strings(bctx, redisgo.Cmd("BLPOP", "q", 0).Blocking())
-		done <- err
-	}()
-	<-entered
-	<-entered
-	time.Sleep(60 * time.Millisecond) // past 30ms ReadTimeout
-	bcancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("blocking cancel: %v", err)
-	}
-
-	// 3. CloseConn disconnects without replying.
-	if err := c.Exec(t.Context(), redisgo.Cmd("DROP")); err == nil {
-		t.Fatal("CloseConn: expected error")
-	}
-
-	// 4. Dialer works directly with redisgo.Open and redisgo.Dial.
-	conn, err := redisgo.Dial(t.Context(), "127.0.0.1:6379", redisgo.WithNetDialer(srv.Dialer()))
-	if err != nil {
-		t.Fatalf("Dial with Server.Dialer: %v", err)
-	}
-	defer conn.Close()
-	if err := conn.Exec(t.Context(), redisgo.Cmd("SET", "x", "1")); err != nil {
-		t.Fatalf("Dial conn Exec: %v", err)
-	}
 }
 
 func TestServerConcurrency(t *testing.T) {
@@ -407,16 +402,4 @@ func TestClientOptionPanics(t *testing.T) {
 			_ = redistest.Array(redistest.OK, bad)
 		})
 	}
-}
-
-func equalCmds(a, b [][]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !slices.Equal(a[i], b[i]) {
-			return false
-		}
-	}
-	return true
 }

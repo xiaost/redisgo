@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -168,11 +169,7 @@ func TestPipelineRecvAndSkip(t *testing.T) {
 		err := c2.Pipeline(dctx, func(pipe2 Pipeline) error {
 			pipe2.Send(Cmd("GET", "k1"))
 			pipe2.Send(Cmd("GET", "k2"))
-			var recovered any
-			func() {
-				defer func() { recovered = recover() }()
-				_ = pipe2.RecvReply(func(*Reply) error { panic("boom-pipe") })
-			}()
+			recovered := catchPanic(func() { _ = pipe2.RecvReply(func(*Reply) error { panic("boom-pipe") }) })
 			if s, err := pipe2.RecvString(); recovered != "boom-pipe" || err != nil || s != "second" {
 				t.Fatalf("after recovery: panic=%v s=%q err=%v", recovered, s, err)
 			}
@@ -216,8 +213,7 @@ func TestPipelineHoldsConn(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("%s: %v", name, err)
 			}
-			if mustPing(t, c); false {
-			}
+			mustPing(t, c)
 		}
 	}
 
@@ -492,10 +488,9 @@ func TestPipelineEndRules(t *testing.T) {
 
 	t.Run("refused send and leftovers", func(t *testing.T) {
 		runWith := func(nc net.Conn, fn func(Pipeline) error) (*Client, error) {
-			cli, _ := Open("", WithDialer(func(context.Context) (*Conn, error) {
+			cli := openDialClient(t, func(context.Context) (*Conn, error) {
 				return NewConn(nc, WithReadTimeout(0), WithWriteTimeout(0), WithWriteBuffer(16))
-			}))
-			t.Cleanup(func() { cli.Close() })
+			})
 			return cli, cli.WithConn(ctx, func(c *Conn) error { return c.Pipeline(ctx, fn) })
 		}
 
@@ -622,25 +617,18 @@ func TestPipelineEndRules(t *testing.T) {
 		}); err != ErrNil || !overWire.closed || overCli.Stats().Open != 0 {
 			t.Fatalf("Client maxAutoDrain: err=%v closed=%v pool=%+v", err, overWire.closed, overCli.Stats())
 		}
-		for name, tc := range map[string]struct {
-			replies string
-			fn      func(Pipeline) error
-		}{
-			"exceeds maxAutoDrain": {strings.Repeat(":1\r\n", maxAutoDrain+2), func(p Pipeline) error {
-				for range maxAutoDrain + 2 {
-					p.Send(Cmd("INCR", "k"))
-				}
-				_, _ = p.RecvInt64()
-				return boom
-			}},
-		} {
-			c := newTestConn(tc.replies, 0)
-			if err := c.Pipeline(ctx, tc.fn); err != boom || c.Err() != errPipelineOpen {
-				t.Errorf("%s: got %v, conn %v", name, err, c.Err())
+		over := newTestConn(strings.Repeat(":1\r\n", maxAutoDrain+2), 0)
+		if err := over.Pipeline(ctx, func(p Pipeline) error {
+			for range maxAutoDrain + 2 {
+				p.Send(Cmd("INCR", "k"))
 			}
-			if err := c.Exec(ctx, Cmd("PING")); !errors.Is(err, ErrClosed) {
-				t.Errorf("%s next: %v", name, err)
-			}
+			_, _ = p.RecvInt64()
+			return boom
+		}); err != boom || over.Err() != errPipelineOpen {
+			t.Errorf("exceeds maxAutoDrain: got %v, conn %v", err, over.Err())
+		}
+		if err := over.Exec(ctx, Cmd("PING")); !errors.Is(err, ErrClosed) {
+			t.Errorf("exceeds maxAutoDrain next: %v", err)
 		}
 		for _, during := range []bool{false, true} {
 			cctx, cancel := context.WithCancel(ctx)
@@ -820,8 +808,7 @@ func TestPipelineCancellationAndTimeouts(t *testing.T) {
 		t.Fatalf("flushed canceled end: %v, conn %v", err, c3.Err())
 	}
 
-	cli := benchClient("+OK\r\n")
-	defer cli.Close()
+	cli := openFakeClient(t, "+OK\r\n")
 	for _, want := range []error{nil, errNoCommand} {
 		rctx, rcancel := context.WithCancel(ctx)
 		err := cli.Pipeline(rctx, func(pipe Pipeline) error {
@@ -860,16 +847,18 @@ func TestPipelineCancellationAndTimeouts(t *testing.T) {
 		t.Fatalf("Pipeline after RecvReply refusal: %v", err)
 	}
 
-	bcli, _, _ := blockingClient(t)
-	tctx, tcancel := context.WithTimeout(ctx, 25*time.Millisecond)
-	defer tcancel()
-	if err := bcli.Pipeline(tctx, func(p Pipeline) error { p.Send(Cmd("BLPOP", "k", 0)); return nil }); err != context.DeadlineExceeded || bcli.Stats().Open != 0 {
-		t.Fatalf("pipeline timeout: err=%v pool=%+v", err, bcli.Stats())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		bcli, _ := blockingClient(t)
+		tctx, tcancel := context.WithTimeout(ctx, 25*time.Millisecond)
+		defer tcancel()
+		if err := bcli.Pipeline(tctx, func(p Pipeline) error { p.Send(Cmd("BLPOP", "k", 0)); return nil }); err != context.DeadlineExceeded || bcli.Stats().Open != 0 {
+			t.Fatalf("pipeline timeout: err=%v pool=%+v", err, bcli.Stats())
+		}
+	})
 
 	// Outer WithConn and Watch ctx cancellation interrupts inner Blocking() commands.
 	for _, kind := range []string{"WithConn", "Watch"} {
-		bcli, blocked, _ := blockingClient(t)
+		bcli, blocked := blockingClient(t)
 		outer, cancel := context.WithCancel(ctx)
 		inner, stop := context.WithCancel(ctx)
 		defer stop()
@@ -932,8 +921,7 @@ func TestPipelineNoAlloc(t *testing.T) {
 		t.Fatalf("Client.Pipeline allocs=%v sameBuf=%v", allocs, &firstConn.br.b[0] == buf)
 	}
 
-	cli2 := benchClient(tcmd(":42\r\n", tstr("1.5"), ":1\r\n", "+OK\r\n", "$1\r\nx\r\n", "$-1\r\n", tstr("token"), "$0\r\n\r\n"))
-	defer cli2.Close()
+	cli2 := openFakeClient(t, tcmd(":42\r\n", tstr("1.5"), ":1\r\n", "+OK\r\n", "$1\r\nx\r\n", "$-1\r\n", tstr("token"), "$0\r\n\r\n"))
 	raw, optEmpty := make([]byte, 0, 16), Optional[[]byte]{Value: make([]byte, 0, 8)}
 	if allocs := testing.AllocsPerRun(200, func() {
 		var (

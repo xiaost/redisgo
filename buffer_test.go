@@ -75,14 +75,10 @@ func TestReaderEdgesAndInFlight(t *testing.T) {
 		}
 	}
 
-	_, e1 := newReader(emptyReader{}, 0).Readline()
-	_, e2 := newReader(emptyReader{}, 0).Read(5)
-	_, e3 := newReader(bytes.NewReader([]byte("abc")), 0).Read(5)
-	_, e4 := newReader(bytes.NewReader([]byte("abc")), 0).Readline()
-	mustErrIs(t, e1, io.ErrNoProgress)
-	mustErrIs(t, e2, io.ErrNoProgress)
-	mustErrIs(t, e3, io.EOF)
-	mustErrIs(t, e4, io.EOF)
+	mustErrIs(t, errOf(newReader(emptyReader{}, 0).Readline()), io.ErrNoProgress)
+	mustErrIs(t, errOf(newReader(emptyReader{}, 0).Read(5)), io.ErrNoProgress)
+	mustErrIs(t, errOf(newReader(bytes.NewReader([]byte("abc")), 0).Read(5)), io.EOF)
+	mustErrIs(t, errOf(newReader(bytes.NewReader([]byte("abc")), 0).Readline()), io.EOF)
 	if b, err := newReader(bytes.NewReader([]byte("abc")), 0).Read(3); err != nil || string(b) != "abc" {
 		t.Fatal(b, err)
 	}

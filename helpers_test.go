@@ -67,7 +67,6 @@ type scriptedConn struct {
 	enforceDeadline bool
 	shortWrite      bool
 	writeErr        error
-	readErr         error
 	onRead          func([]byte)
 	onWrite         func([]byte)
 	onWD            func(time.Time) error
@@ -92,19 +91,13 @@ func (c *scriptedConn) Read(b []byte) (int, error) {
 		return n, nil
 	}
 	if len(c.data) == 0 {
-		if c.readErr != nil {
-			return 0, c.readErr
-		}
 		return 0, io.EOF
 	}
 	if c.off >= len(c.data) {
-		if c.loop {
-			c.off = 0
-		} else if c.readErr != nil {
-			return 0, c.readErr
-		} else {
+		if !c.loop {
 			return 0, io.EOF
 		}
+		c.off = 0
 	}
 	if c.chunk > 0 && len(b) > c.chunk {
 		b = b[:c.chunk]
@@ -247,12 +240,7 @@ type fakeCtx struct {
 
 func newEndingCtx() *fakeCtx { return &fakeCtx{done: make(chan struct{})} }
 
-func (c *fakeCtx) Done() <-chan struct{} {
-	if c.done == nil {
-		return nil
-	}
-	return c.done
-}
+func (c *fakeCtx) Done() <-chan struct{} { return c.done }
 
 func (c *fakeCtx) Deadline() (time.Time, bool) {
 	return c.deadline, !c.deadline.IsZero()
@@ -356,7 +344,7 @@ func scriptedWire(t *testing.T, replies string, opts ...ConnOption) (*Conn, *scr
 	return conn, wire
 }
 
-func openDialClient(t *testing.T, dial DialFunc, ops ...Option) *Client {
+func openDialClient(t testing.TB, dial DialFunc, ops ...Option) *Client {
 	t.Helper()
 	if dial != nil {
 		ops = append([]Option{WithDialer(dial)}, ops...)
@@ -367,7 +355,7 @@ func openDialClient(t *testing.T, dial DialFunc, ops ...Option) *Client {
 	return cli
 }
 
-func openFakeClient(t *testing.T, reply string, ops ...Option) *Client {
+func openFakeClient(t testing.TB, reply string, ops ...Option) *Client {
 	t.Helper()
 	return openDialClient(t, func(context.Context) (*Conn, error) {
 		return NewConn(&FakeConn{reply: []byte(reply)}, WithReadTimeout(0), WithWriteTimeout(0))
@@ -469,7 +457,7 @@ func commanderCalls(ctx context.Context, cmd func() Command, onWithReply func())
 	}
 }
 
-func mustNoErr(t *testing.T, err error) {
+func mustNoErr(t testing.TB, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)

@@ -56,12 +56,10 @@ func hangAfterFirst(firstReply string) net.Conn {
 
 // blockingClient returns a Client of a server that replies to GET and WATCH, and
 // sends on blocked for each write of the Client that has a blocking command.
-func blockingClient(t *testing.T) (cli *Client, blocked <-chan struct{}, dials *atomic.Int32) {
+func blockingClient(t *testing.T) (cli *Client, blocked <-chan struct{}) {
 	t.Helper()
 	blockedc := make(chan struct{}, 16)
-	dials = new(atomic.Int32)
 	cli = openDialClient(t, func(context.Context) (*Conn, error) {
-		dials.Add(1)
 		client, server := net.Pipe()
 		go func() {
 			defer server.Close()
@@ -83,51 +81,55 @@ func blockingClient(t *testing.T) (cli *Client, blocked <-chan struct{}, dials *
 		}()
 		return NewConn(client, WithReadTimeout(5*time.Second), WithWriteTimeout(5*time.Second))
 	})
-	return cli, blockedc, dials
+	return cli, blockedc
 }
 
 func TestClientPoolLifecycleAndStats(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("MaxActive, Stats, and dedicated Dial", func(t *testing.T) {
-		cli := openFakeClient(t, "+OK\r\n", WithMaxIdle(1), WithMaxActive(2))
-		ready, release := make(chan struct{}, 2), make(chan struct{})
-		var wg sync.WaitGroup
-		for range 2 {
-			wg.Go(func() {
-				if err := cli.WithConn(ctx, func(*Conn) error { ready <- struct{}{}; <-release; return nil }); err != nil {
-					t.Error(err)
-				}
-			})
-		}
-		<-ready
-		<-ready
-		if st := cli.Stats(); st.Open != 2 || st.InUse != 2 || st.Idle != 0 {
-			t.Fatalf("active stats: %+v", st)
-		}
-		tctx, cancel := context.WithTimeout(ctx, 15*time.Millisecond)
-		err := cli.Exec(tctx, Cmd("PING"))
-		cancel()
-		if err != context.DeadlineExceeded {
-			t.Fatalf("waiting for slot: %v", err)
-		}
-		dedicated, err := cli.Dial(ctx, WithReadTimeout(0))
-		if err != nil {
-			t.Fatalf("Client.Dial blocked: %v", err)
-		}
-		dedicated.Close()
-		close(release)
-		wg.Wait()
-		if st := cli.Stats(); st.Open != 1 || st.InUse != 0 || st.Idle != 1 ||
-			st.Dials != 2 || st.WaitCount != 1 || st.WaitDuration <= 0 || st.MaxIdleClosed != 1 {
-			t.Fatalf("after release: %+v", st)
-		}
-		cli.active.Add(-1)
-		st := cli.Stats()
-		cli.active.Add(1)
-		if st != (PoolStats{Dials: 2, WaitCount: 1, WaitDuration: st.WaitDuration, MaxIdleClosed: 1}) {
-			t.Fatalf("clamped Idle: %+v", st)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			cli := openFakeClient(t, "+OK\r\n", WithMaxIdle(1), WithMaxActive(2))
+			ready := make(chan struct{}, 2)
+			held, release := context.WithCancel(ctx)
+			defer release() // also when an assertion fails with both connections held
+			var wg sync.WaitGroup
+			for range 2 {
+				wg.Go(func() {
+					if err := cli.WithConn(ctx, func(*Conn) error { ready <- struct{}{}; <-held.Done(); return nil }); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			<-ready
+			<-ready
+			if st := cli.Stats(); st.Open != 2 || st.InUse != 2 || st.Idle != 0 {
+				t.Fatalf("active stats: %+v", st)
+			}
+			tctx, cancel := context.WithTimeout(ctx, 15*time.Millisecond)
+			err := cli.Exec(tctx, Cmd("PING"))
+			cancel()
+			if err != context.DeadlineExceeded {
+				t.Fatalf("waiting for slot: %v", err)
+			}
+			dedicated, err := cli.Dial(ctx, WithReadTimeout(0))
+			if err != nil {
+				t.Fatalf("Client.Dial blocked: %v", err)
+			}
+			dedicated.Close()
+			release()
+			wg.Wait()
+			if st := cli.Stats(); st.Open != 1 || st.InUse != 0 || st.Idle != 1 ||
+				st.Dials != 2 || st.WaitCount != 1 || st.WaitDuration <= 0 || st.MaxIdleClosed != 1 {
+				t.Fatalf("after release: %+v", st)
+			}
+			cli.active.Add(-1)
+			st := cli.Stats()
+			cli.active.Add(1)
+			if st != (PoolStats{Dials: 2, WaitCount: 1, WaitDuration: st.WaitDuration, MaxIdleClosed: 1}) {
+				t.Fatalf("clamped Idle: %+v", st)
+			}
+		})
 	})
 
 	t.Run("WaitStats", func(t *testing.T) {
@@ -170,18 +172,6 @@ func TestClientPoolLifecycleAndStats(t *testing.T) {
 		c1 = openDialClient(t, func(context.Context) (*Conn, error) { c1.Close(); return NewConn(wire1) })
 		if err := c1.Exec(ctx, Cmd("PING")); err != ErrClosed || wire1.written.Len() != 0 || !wire1.closed || c1.Stats().Open != 0 {
 			t.Fatalf("closed while dialing: err=%v closed=%v %+v", err, wire1.closed, c1.Stats())
-		}
-
-		c2 := openDialClient(t, func(ctx context.Context) (*Conn, error) {
-			conn, _ := NewConn(&scriptedConn{data: []byte(":1\r\n+PONG\r\n")})
-			if err := conn.Exec(ctx, Cmd("CLIENT", "KILL", "ID", 7)); err != nil {
-				conn.Close()
-				return nil, err
-			}
-			return conn, nil
-		})
-		if s, err := c2.String(ctx, Cmd("PING")); err != nil || s != "PONG" || c2.Stats().Dials != 1 || c2.Stats().Open != 0 {
-			t.Fatalf("dialer state: s=%q err=%v %+v", s, err, c2.Stats())
 		}
 
 		synctest.Test(t, func(t *testing.T) {
@@ -290,7 +280,7 @@ func TestClientPoolLifecycleAndStats(t *testing.T) {
 			}
 			return NewConn(&FakeConn{reply: []byte("+OK\r\n")})
 		}, WithMaxActive(1))
-		func() { defer func() { _ = recover() }(); _ = c8.Exec(ctx, Cmd("PING")) }()
+		catchPanic(func() { _ = c8.Exec(ctx, Cmd("PING")) })
 		if c8.Stats() != (PoolStats{}) {
 			t.Fatalf("after panic: %+v", c8.Stats())
 		}
@@ -697,7 +687,7 @@ func TestClientBlockingCommands(t *testing.T) {
 		} {
 			for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
 				synctest.Test(t, func(t *testing.T) {
-					cli, blocked, _ := blockingClient(t)
+					cli, blocked := blockingClient(t)
 					defer cli.Close()
 					ctx, cancel := context.WithCancel(bg)
 					if want == context.DeadlineExceeded {
@@ -716,8 +706,7 @@ func TestClientBlockingCommands(t *testing.T) {
 			}
 		}
 
-		cli, _, dials := blockingClient(t)
-		dials.Store(0)
+		cli, _ := blockingClient(t)
 		ctx, cancel := context.WithCancel(bg)
 		var conn *Conn
 		if err := cli.WithConn(ctx, func(c *Conn) error {
@@ -733,8 +722,8 @@ func TestClientBlockingCommands(t *testing.T) {
 		}
 		cancel()
 		mustExec(t, cli, bg, Cmd("GET", "k"))
-		if dials.Load() != 1 {
-			t.Fatalf("dials=%d", dials.Load())
+		if cli.Stats().Dials != 1 {
+			t.Fatalf("dials=%d", cli.Stats().Dials)
 		}
 	})
 
@@ -748,7 +737,7 @@ func TestClientBlockingCommands(t *testing.T) {
 				return c.WithConn(bg, func(cn *Conn) error { return cn.Exec(ctx, Cmd("BLPOP", "q", 0).Blocking()) })
 			},
 		} {
-			cli, blocked, _ := blockingClient(t)
+			cli, blocked := blockingClient(t)
 			ctx, cancel := context.WithCancel(bg)
 			defer cancel()
 			errc := make(chan error, 1)
@@ -762,7 +751,7 @@ func TestClientBlockingCommands(t *testing.T) {
 		}
 
 		synctest.Test(t, func(t *testing.T) {
-			cli, blocked, _ := blockingClient(t)
+			cli, blocked := blockingClient(t)
 			bctx, bcancel := context.WithCancel(bg)
 			defer bcancel()
 			errc := make(chan error, 1)
@@ -950,7 +939,7 @@ func TestClientCloseAndNilSafety(t *testing.T) {
 				result := make(chan error, 1)
 				go func() { result <- tc.call(client) }()
 				frame := tcmd(tstr("AUTH"), tstr("pw"))
-				if buf := make([]byte, len(frame)); func() error { _, e := io.ReadFull(peer, buf); return e }() != nil {
+				if errOf(io.ReadFull(peer, make([]byte, len(frame)))) != nil {
 					t.Fatalf("%s AUTH read failed", tc.name)
 				}
 				client.Close()
@@ -1017,9 +1006,7 @@ func TestClientDialCustomOverrides(t *testing.T) {
 	// Unusable *Conn from WithDialer (closed, pooled, or callback-active) is refused with ErrInvalidArgument.
 	checkBadDialer := func(name string, df DialFunc, want error) {
 		t.Helper()
-		bad, err := Open("", WithDialer(df))
-		mustNoErr(t, err)
-		defer bad.Close()
+		bad := openDialClient(t, df)
 		if c, derr := bad.Dial(ctx); c != nil || derr != want {
 			t.Fatalf("%s Dial: conn=%v err=%v, want %v", name, c, derr, want)
 		}
@@ -1259,9 +1246,9 @@ func TestClientCallbacksAndSessionIsolation(t *testing.T) {
 		}
 
 		// WithDialer that ran CLIENT KILL keeps stateKill (not pooled) while still refusing SELECT on Client.Exec.
-		killCli := openDialClient(t, func(context.Context) (*Conn, error) {
-			c := newTestConn("+OK\r\n+PONG\r\n", 0)
-			if err := c.Exec(ctx, Cmd("CLIENT", "KILL", "ID", 7)); err != nil {
+		killCli := openDialClient(t, func(dctx context.Context) (*Conn, error) {
+			c := newTestConn(":1\r\n+PONG\r\n", 0)
+			if err := c.Exec(dctx, Cmd("CLIENT", "KILL", "ID", 7)); err != nil {
 				return nil, err
 			}
 			return c, nil
@@ -1269,9 +1256,8 @@ func TestClientCallbacksAndSessionIsolation(t *testing.T) {
 		if err := killCli.Exec(ctx, Cmd("SELECT", 1)); !errors.Is(err, ErrInvalidArgument) {
 			t.Fatalf("CLIENT KILL dialer SELECT: %v", err)
 		}
-		mustExec(t, killCli, ctx, Cmd("PING"))
-		if killCli.Stats().Open != 0 {
-			t.Fatalf("CLIENT KILL dialer pooled: %+v", killCli.Stats())
+		if s, err := killCli.String(ctx, Cmd("PING")); err != nil || s != "PONG" || killCli.Stats().Dials != 1 || killCli.Stats().Open != 0 {
+			t.Fatalf("CLIENT KILL dialer pooled: s=%q err=%v %+v", s, err, killCli.Stats())
 		}
 	})
 

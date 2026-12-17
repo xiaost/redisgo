@@ -290,23 +290,25 @@ func TestWithConnDeadlineAttribution(t *testing.T) {
 	})
 
 	t.Run("borrowed outer deadline at source", func(t *testing.T) {
-		local := discardPipe(t)
-		cli := openDialClient(t, func(context.Context) (*Conn, error) {
-			return NewConn(local, WithReadTimeout(time.Second), WithWriteTimeout(time.Second))
-		})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
-		defer cancel()
-		var wrapped error
-		err := cli.WithConn(ctx, func(conn *Conn) error {
-			err := conn.Exec(context.Background(), Cmd("PING"))
-			if err != context.DeadlineExceeded || conn.Err() != err {
-				t.Fatalf("err=%v conn.Err()=%v", err, conn.Err())
+		synctest.Test(t, func(t *testing.T) {
+			local := discardPipe(t)
+			cli := openDialClient(t, func(context.Context) (*Conn, error) {
+				return NewConn(local, WithReadTimeout(time.Second), WithWriteTimeout(time.Second))
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+			defer cancel()
+			var wrapped error
+			err := cli.WithConn(ctx, func(conn *Conn) error {
+				err := conn.Exec(context.Background(), Cmd("PING"))
+				if err != context.DeadlineExceeded || conn.Err() != err {
+					t.Fatalf("err=%v conn.Err()=%v", err, conn.Err())
+				}
+				wrapped = fmt.Errorf("waiting for PONG: %w", err)
+				return wrapped
+			})
+			if err != wrapped || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("WithConn did not preserve callback error: %v", err)
 			}
-			wrapped = fmt.Errorf("waiting for PONG: %w", err)
-			return wrapped
 		})
-		if err != wrapped || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("WithConn did not preserve callback error: %v", err)
-		}
 	})
 }

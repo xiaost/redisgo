@@ -32,7 +32,6 @@ func mockTCPEnabled() bool {
 
 type dialSetup struct {
 	addr     string
-	realTCP  bool
 	liveMode bool // true only when REDIS_ADDR is set (keeps client default timeouts)
 	tracker  *ioTracker
 	dialNet  func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -41,22 +40,17 @@ type dialSetup struct {
 func newDialSetup(tb testing.TB) *dialSetup {
 	tb.Helper()
 	tracker := &ioTracker{}
-	if addr := redisAddr(); addr != "" {
-		ensureSeeded(tb)
-		var nd net.Dialer
-		return &dialSetup{
-			addr:     addr,
-			realTCP:  true,
-			liveMode: true,
-			tracker:  tracker,
-			dialNet: func(ctx context.Context, network, a string) (net.Conn, error) {
-				nc, err := nd.DialContext(ctx, network, a)
-				if err != nil {
-					return nil, err
-				}
-				return &countingConn{Conn: nc, cnt: tracker.newCounters()}, nil
-			},
+	var nd net.Dialer
+	dialTCP := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		nc, err := nd.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
 		}
+		return &countingConn{Conn: nc, cnt: tracker.newCounters()}, nil
+	}
+	if addr := redisAddr(); addr != "" {
+		ensureSeeded(tb, addr)
+		return &dialSetup{addr: addr, liveMode: true, tracker: tracker, dialNet: dialTCP}
 	}
 	if mockTCPEnabled() {
 		srv, err := startMockTCPServer()
@@ -64,20 +58,7 @@ func newDialSetup(tb testing.TB) *dialSetup {
 			tb.Fatalf("start mock TCP server: %v", err)
 		}
 		tb.Cleanup(srv.close)
-		addr := srv.addr()
-		var nd net.Dialer
-		return &dialSetup{
-			addr:    addr,
-			realTCP: true,
-			tracker: tracker,
-			dialNet: func(ctx context.Context, network, a string) (net.Conn, error) {
-				nc, err := nd.DialContext(ctx, "tcp", addr)
-				if err != nil {
-					return nil, err
-				}
-				return &countingConn{Conn: nc, cnt: tracker.newCounters()}, nil
-			},
-		}
+		return &dialSetup{addr: srv.addr(), tracker: tracker, dialNet: dialTCP}
 	}
 	return &dialSetup{
 		addr:    "127.0.0.1:6379",
@@ -88,12 +69,8 @@ func newDialSetup(tb testing.TB) *dialSetup {
 	}
 }
 
-func ensureSeeded(tb testing.TB) {
+func ensureSeeded(tb testing.TB, addr string) {
 	tb.Helper()
-	addr := redisAddr()
-	if addr == "" {
-		return
-	}
 	seedOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -59,9 +60,7 @@ func TestScriptExecAndPipeline(t *testing.T) {
 	mustNoErr(t, cZero.Exec(ctx, empty.Cmd(nil)))
 
 	sc2 := NewScript("return {KEYS[1], KEYS[2], ARGV[1]}")
-	w2 := &scriptedConn{data: []byte(tcmd(tstr("k1"), tstr("k2"), tstr("a1")) + ":1\r\n:2\r\n:3\r\n")}
-	c, _ := NewConn(w2, WithReadTimeout(0), WithWriteTimeout(0))
-	defer c.Close()
+	c, w2 := scriptedWire(t, tcmd(tstr("k1"), tstr("k2"), tstr("a1"))+":1\r\n:2\r\n:3\r\n")
 	var out []string
 	mustNoErr(t, c.Scan(ctx, sc2.Cmd([]string{"k1", "k2"}, "a1"), &out))
 	if len(out) != 3 || out[0] != "k1" || out[1] != "k2" || out[2] != "a1" {
@@ -157,12 +156,14 @@ func TestScriptNoAllocAndCancellation(t *testing.T) {
 		t.Fatalf("depth %d: n=%d", maxArgDepth-1, n)
 	}
 
-	pipeCli := openDialClient(t, func(context.Context) (*Conn, error) {
-		return NewConn(discardPipe(t))
+	synctest.Test(t, func(t *testing.T) {
+		pipeCli := openDialClient(t, func(context.Context) (*Conn, error) {
+			return NewConn(discardPipe(t))
+		})
+		dctx, dcancel := context.WithTimeout(ctx, 25*time.Millisecond)
+		defer dcancel()
+		mustErrIs(t, pipeCli.Scan(dctx, sc.Cmd([]string{"k"}), &n), context.DeadlineExceeded)
 	})
-	dctx, dcancel := context.WithTimeout(ctx, 25*time.Millisecond)
-	defer dcancel()
-	mustErrIs(t, pipeCli.Scan(dctx, sc.Cmd([]string{"k"}), &n), context.DeadlineExceeded)
 
 	cmd := sc.CmdSHA([]string{"counter"})
 	want := tcmd(tstr("EVALSHA"), tstr(sc.Hash()), tstr("1"), tstr("counter"))

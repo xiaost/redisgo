@@ -137,7 +137,7 @@ func TestURLErrorHidesPassword(t *testing.T) {
 		"redis://" + user + ":" + password + "@localhost:99999",
 		"redis://" + user + ":" + password + "@localhost:" + password, "redis://[::" + password + "]:6379",
 	} {
-		for _, err := range []error{func() error { _, e := OpenURL(raw); return e }(), func() error { _, e := DialURL(ctx, raw); return e }()} {
+		for _, err := range []error{errOf(OpenURL(raw)), errOf(DialURL(ctx, raw))} {
 			if !errors.Is(err, ErrInvalidArgument) || strings.Contains(err.Error(), user) || strings.Contains(err.Error(), password) {
 				t.Errorf("%q leaked or wrong err: %v", raw, err)
 			}
@@ -249,7 +249,7 @@ func TestAddressChecked(t *testing.T) {
 		}
 	}
 	for _, raw := range []string{"", "redis://private-user:private-pass", "localhost:6379#password=private-pass"} {
-		for _, err := range []error{func() error { _, e := Open(raw); return e }(), func() error { _, e := Dial(ctx, raw); return e }()} {
+		for _, err := range []error{errOf(Open(raw)), errOf(Dial(ctx, raw))} {
 			if !errors.Is(err, ErrInvalidArgument) || strings.Contains(err.Error(), "private-user") || strings.Contains(err.Error(), "private-pass") {
 				t.Errorf("%q: %v", raw, err)
 			}
@@ -410,18 +410,24 @@ func TestDialTLS(t *testing.T) {
 		t.Fatalf("rediss: err=%v bytes=%d", err, cw.written.Len())
 	}
 
-	client, server := net.Pipe()
-	defer server.Close()
-	name := make(chan string, 1)
-	go func() {
-		defer server.Close()
-		var observed string
-		_ = tls.Server(server, &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			observed = hello.ServerName
-			return nil, errors.New("stop")
-		}}).HandshakeContext(t.Context())
-		name <- observed
-	}()
+	// sniPipe returns the client end of a pipe, and a channel that gets the
+	// ServerName of the TLS handshake that its server end sees and refuses.
+	sniPipe := func() (net.Conn, <-chan string) {
+		client, server := net.Pipe()
+		t.Cleanup(func() { server.Close() })
+		name := make(chan string, 1)
+		go func() {
+			defer server.Close()
+			var observed string
+			_ = tls.Server(server, &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				observed = hello.ServerName
+				return nil, errors.New("stop")
+			}}).HandshakeContext(t.Context())
+			name <- observed
+		}()
+		return client, name
+	}
+	client, name := sniPipe()
 	const host = "cache.example"
 	cfg := &tls.Config{InsecureSkipVerify: true, VerifyConnection: func(tls.ConnectionState) error { return errors.New("untrusted") }}
 	if _, err := DialURL(t.Context(), "rediss://"+host, WithTLSConfig(cfg), netDialConn(client)); err == nil {
@@ -442,18 +448,7 @@ func TestDialTLS(t *testing.T) {
 	}
 
 	// Portless logical address with WithNetDialer infers ServerName from addr.
-	c2, s2 := net.Pipe()
-	defer s2.Close()
-	name2 := make(chan string, 1)
-	go func() {
-		defer s2.Close()
-		var observed string
-		_ = tls.Server(s2, &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			observed = hello.ServerName
-			return nil, errors.New("stop")
-		}}).HandshakeContext(t.Context())
-		name2 <- observed
-	}()
+	c2, name2 := sniPipe()
 	if _, err := Dial(t.Context(), host, WithTLSConfig(cfg), netDialConn(c2)); err == nil {
 		t.Fatal("expected TLS handshake failure on portless addr")
 	}
@@ -539,14 +534,9 @@ func TestDialTLS(t *testing.T) {
 					conn, err := Dial(t.Context(), "cache:6379", WithTLSConfig(tlsCfg), netDialConn(local))
 					mustNoErr(t, err)
 					started = time.Now()
-					func() {
-						defer func() {
-							if r := recover(); r != "boom" {
-								t.Fatalf("panic=%v, want boom", r)
-							}
-						}()
-						_ = conn.Pipeline(t.Context(), func(Pipeline) error { panic("boom") })
-					}()
+					if r := catchPanic(func() { _ = conn.Pipeline(t.Context(), func(Pipeline) error { panic("boom") }) }); r != "boom" {
+						t.Fatalf("panic=%v, want boom", r)
+					}
 					if conn.Err() != ErrClosed {
 						t.Fatalf("conn.Err after panic: %v", conn.Err())
 					}
