@@ -529,7 +529,7 @@ func checkDialedConn(conn *Conn) error {
 		return errNilConn
 	case conn.conn == nil:
 		return errZeroConn
-	case conn.closed || conn.err != nil:
+	case conn.err != nil:
 		return errClosedDialConn
 	case conn.owner != nil || conn.hold != 0 || conn.inWatch:
 		return errInUseDialConn

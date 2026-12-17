@@ -80,7 +80,8 @@ func (c *Conn) runPipeline(fn func(p Pipeline) error) error {
 	}
 	if err != nil && p.n > 0 && c.err == nil {
 		if c.writes == writes {
-			p.unsend(state)
+			c.unsend(state)
+			p.n = 0
 		} else if fnErr != nil && c.bw.Buffered() == 0 && p.n <= maxAutoDrain { // Drain reads nothing once ctx ended
 			_ = p.drain()
 		}
@@ -92,12 +93,11 @@ func (c *Conn) runPipeline(fn func(p Pipeline) error) error {
 	return err
 }
 
-// unsend drops the commands of p, none of which was written yet, and undoes
-// what sending them changed on its Conn, which had none pending before.
-func (p *pipeline) unsend(state uint8) {
-	c := p.c
+// unsend drops the commands buffered on c, none of which was written yet, and
+// undoes what sending them changed on c, which had none pending before.
+func (c *Conn) unsend(state uint8) {
 	c.bw.Reset(c.wr)
-	c.pd, p.n = 0, 0
+	c.pd = 0
 	c.state = state
 }
 
@@ -122,18 +122,7 @@ func (p *pipeline) ctxErr() error {
 	if !p.cancelable {
 		return nil
 	}
-	if ctx := p.c.ctx; ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
-	if err := p.c.wctxErr(); err != nil {
-		return err
-	}
-	if ctx := p.c.cctx; ctx != nil {
-		return ctx.Err()
-	}
-	return nil
+	return p.c.ctxErr(p.c.ctx)
 }
 
 // Send buffers cmd. Commands marked with [Command.Blocking] are refused.

@@ -56,8 +56,20 @@ func isSpecialCmd(name string) bool {
 		specialLengths[specialHash(name[0], name[1])]&(1<<uint(len(name)-4)) != 0
 }
 
+// trackControl returns the session state that cmd sets on its connection, or
+// the refusal of cmd at the call site that flags describe: in a Client method
+// that runs one command, any state change is one, see sessionError.
+//
 //go:noinline
-func trackControl(cmd string, n int, args []any, flags uint8) (uint8, error) {
+func trackControl(cmd string, args []any, flags uint8) (uint8, error) {
+	state, err := controlState(cmd, args, flags)
+	if state != 0 && flags&checkSingleClient != 0 {
+		return 0, sessionError(cmd, args)
+	}
+	return state, err
+}
+
+func controlState(cmd string, args []any, flags uint8) (uint8, error) {
 	switch cmd[0] | 0x20 { // lower case
 	case 'a':
 		if isAny(cmd, "AUTH", "ASKING") {
@@ -65,11 +77,11 @@ func trackControl(cmd string, n int, args []any, flags uint8) (uint8, error) {
 		}
 	case 'c':
 		if is(cmd, "CLIENT") {
-			return trackClient(n, args)
+			return trackClient(args)
 		}
 	case 'h':
 		if is(cmd, "HELLO") {
-			return trackHello(n, args)
+			return trackHello(args)
 		}
 	case 'q':
 		if is(cmd, "QUIT") {
@@ -89,7 +101,7 @@ func trackControl(cmd string, n int, args []any, flags uint8) (uint8, error) {
 		if is(cmd, "SELECT") {
 			return stateChanged, nil
 		}
-		if is(cmd, "SCRIPT") && n > 0 {
+		if is(cmd, "SCRIPT") {
 			var tmp [maxNumLen]byte
 			if sub, ok := nthWireArg(args, 0, tmp[:0]); ok && is(trimNUL(sub), "DEBUG") {
 				return stateChanged, nil
@@ -103,10 +115,7 @@ func trackControl(cmd string, n int, args []any, flags uint8) (uint8, error) {
 	return 0, nil
 }
 
-func trackHello(n int, args []any) (uint8, error) {
-	if n == 0 {
-		return 0, nil
-	}
+func trackHello(args []any) (uint8, error) {
 	var tmp [maxNumLen]byte
 	arg0, ok := nthWireArg(args, 0, tmp[:0])
 	if !ok {
@@ -115,18 +124,13 @@ func trackHello(n int, args []any) (uint8, error) {
 	if ver, ok := parseDecimal(sb(arg0)); ok && ver != 2 {
 		return 0, errRESP3
 	}
-	if n > 1 {
-		if arg1, ok := nthWireArg(args, 1, tmp[:0]); ok && isAny(trimNUL(arg1), "AUTH", "SETNAME") {
-			return stateChanged, nil
-		}
+	if arg1, ok := nthWireArg(args, 1, tmp[:0]); ok && isAny(trimNUL(arg1), "AUTH", "SETNAME") {
+		return stateChanged, nil
 	}
 	return 0, nil
 }
 
-func trackClient(n int, args []any) (uint8, error) {
-	if n == 0 {
-		return 0, nil
-	}
+func trackClient(args []any) (uint8, error) {
 	var tmp [maxNumLen]byte
 	sub, ok := nthWireArg(args, 0, tmp[:0])
 	if !ok {
@@ -139,10 +143,8 @@ func trackClient(n int, args []any) (uint8, error) {
 	case is(sub, "KILL"):
 		return stateChanged | stateKill, nil
 	case is(sub, "REPLY"):
-		if n > 1 {
-			if mode, ok := nthWireArg(args, 1, tmp[:0]); ok && isAny(trimNUL(mode), "OFF", "SKIP") {
-				return 0, errClientReply
-			}
+		if mode, ok := nthWireArg(args, 1, tmp[:0]); ok && isAny(trimNUL(mode), "OFF", "SKIP") {
+			return 0, errClientReply
 		}
 	}
 	return 0, nil

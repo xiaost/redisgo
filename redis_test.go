@@ -68,10 +68,11 @@ func TestConnCloseAndFatalError(t *testing.T) {
 	const wantWriteClosed = "redisgo: closed by an earlier error: write failed"
 	writeFail := func() *scriptedConn { return &scriptedConn{writeErr: errors.New("write failed")} }
 
-	c, _ := NewConn(writeFail(), WithReadTimeout(0), WithWriteTimeout(0))
+	wire := writeFail()
+	c, _ := NewConn(wire, WithReadTimeout(0), WithWriteTimeout(0))
 	if err := c.Pipeline(ctx, func(p Pipeline) error { p.Send(Cmd("PING")); return nil }); err == nil ||
-		err.Error() != "write failed" || c.Err() != err || !c.closed {
-		t.Fatalf("Pipeline write error: err=%v cerr=%v closed=%v", err, c.Err(), c.closed)
+		err.Error() != "write failed" || c.Err() != err || !wire.closed {
+		t.Fatalf("Pipeline write error: err=%v cerr=%v closed=%v", err, c.Err(), wire.closed)
 	}
 	for name, err := range map[string]error{
 		"Exec":     c.Exec(ctx, Cmd("PING")),

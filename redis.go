@@ -35,8 +35,7 @@ type Conn struct {
 	pipe  pipeline    // scratch for Client.Pipeline and Conn.Pipeline
 	tx    transaction // scratch for Client.Tx and Conn.Tx
 
-	err        error // what a call gets: *closedError after a fatal error, ErrClosed after Close, errReturned in the pool
-	closed     bool
+	err        error  // what a call gets: *closedError after a fatal error, ErrClosed after Close, errReturned in the pool
 	hold       uint8  // who keeps other callers off the conn, see holdReply
 	pd         int    // commands sent whose complete reply is not read yet
 	writes     uint64 // incremented whenever bytes are written to conn
@@ -145,13 +144,10 @@ func (c *Conn) NetConn() net.Conn {
 // commands. Calling Close on a nil, zero, returned, or already closed Conn is
 // a no-op and returns nil.
 func (c *Conn) Close() error {
-	if c == nil || c.conn == nil || c.closed || c.err == errReturned {
+	if c == nil || c.conn == nil || c.err != nil {
 		return nil
 	}
-	if c.err == nil {
-		c.err = ErrClosed
-	}
-	c.closed = true
+	c.err = ErrClosed
 	return transportConn(c.conn).Close()
 }
 
@@ -209,10 +205,7 @@ func (c *Conn) fail(err error) error {
 	if c.err = err; err != ErrClosed {
 		c.err = &closedError{reason: err}
 	}
-	if !c.closed {
-		c.closed = true
-		transportConn(c.conn).Close()
-	}
+	transportConn(c.conn).Close()
 	return err
 }
 
@@ -306,18 +299,7 @@ func (c *Conn) enterCmdSlow(ctx context.Context, cmd *Command) (ctxScope, error)
 			return ctxScope{}, c.refusalOr(cmd, err)
 		}
 	}
-	if ctx.Done() == nil {
-		if cmd.blocking {
-			if d, ok := ctx.Deadline(); ok {
-				scope := ctxScope{prevCtx: c.ctx, applied: true}
-				c.ctx = ctx
-				if !c.br.hasLimit || d.Before(c.br.limit) {
-					scope.prevLimit, scope.prevOwner, scope.limited = c.br.limit, c.limitOwner, true
-					c.setLimit(d, ctx)
-				}
-				return scope, nil
-			}
-		}
+	if ctx.Done() == nil && !cmd.blocking { // a blocking cmd has a deadline here, see errBlockingCtx above
 		return ctxScope{}, nil
 	}
 	scope := ctxScope{prevCtx: c.ctx, applied: true}
@@ -564,7 +546,7 @@ func (c *Conn) watchKeys(keys []string, fn func(conn *Conn) error) error {
 	err := fn(c)
 	c.inWatch, c.watchEnded = outer, outerEnded
 	if c.state&stateWatch != 0 && c.err == nil {
-		if c.pd == 0 && c.hold == 0 && !c.ended() && c.call("OK", "UNWATCH") == nil {
+		if c.pd == 0 && c.hold == 0 && c.ctxErr(c.ctx) == nil && c.call("OK", "UNWATCH") == nil {
 			c.state &^= stateWatch
 		} else {
 			c.seterr(errWatchOpen)
@@ -610,12 +592,22 @@ func (c *Conn) hasWctxErr(err error) bool {
 	return false
 }
 
-// ended reports whether the context of the call on c, of an enclosing
-// Conn.Watch, or of the Client call that lent c, ended.
-func (c *Conn) ended() bool {
-	return c.ctx != nil && c.ctx.Err() != nil ||
-		c.wctxErr() != nil ||
-		c.cctx != nil && c.cctx.Err() != nil
+// ctxErr returns the error of the first context that ended: ctx, that of the
+// call on c or nil, then those of the enclosing Conn.Watch calls, then that
+// of the Client call that lent c.
+func (c *Conn) ctxErr(ctx context.Context) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if err := c.wctxErr(); err != nil {
+		return err
+	}
+	if c.cctx != nil {
+		return c.cctx.Err()
+	}
+	return nil
 }
 
 // How send is called: sendIdle for a single command whose reply is read next,
@@ -671,12 +663,8 @@ func prepareClientCmd(ctx context.Context, cmd *Command) (int, int, error) {
 		return 0, 0, err
 	}
 	if special {
-		added, err := trackControl(name, n, args, checkSingleClient)
-		if err != nil {
+		if _, err := trackControl(name, args, checkSingleClient); err != nil {
 			return 0, 0, err
-		}
-		if added != 0 {
-			return 0, 0, sessionError(name, args)
 		}
 	}
 	if cmd.blocking && unboundedCtx(ctx) {
@@ -687,50 +675,45 @@ func prepareClientCmd(ctx context.Context, cmd *Command) (int, int, error) {
 
 // validateCmd checks cmd framing, closed argument types, RESP2 bounds, and
 // protocol-control command lists without allocating or constructing a Conn.
-func validateCmd(cmd *Command, flags uint8) (int, int, error) {
+func validateCmd(cmd *Command, flags uint8) error {
 	name, args := cmd.name, cmd.args
 	if cmd.script != nil {
 		if cmd.script.hash == "" {
-			return 0, 0, errNilScript
+			return errNilScript
 		}
 		args = []any{cmd.scriptText(), len(cmd.keys), cmd.keys, flatArgs(cmd.args)}
 	} else if name == "" {
 		if args != nil {
-			return 0, 0, errEmptyCommand
+			return errEmptyCommand
 		}
-		return 0, 0, errNoCommand
+		return errNoCommand
 	} else if invalidCmdName(name) {
-		return 0, 0, errCmdNameSpace
+		return errCmdNameSpace
 	}
 	special := isSpecialCmd(name)
 	if special {
 		if err := refusedOwn(name); err != nil {
-			return 0, 0, err
+			return err
 		}
 	}
 	if len(name) > maxCmdLen {
-		return 0, 0, errNameTooLarge
+		return errNameTooLarge
 	}
 	if cmd.blocking && flags&checkQueued != 0 {
 		if flags&checkInTx != 0 {
-			return 0, 0, errBlockingInTx
+			return errBlockingInTx
 		}
-		return 0, 0, errBlockingInPipe
+		return errBlockingInPipe
 	}
-	n, size, err := argsInfo(args)
-	if err != nil {
-		return 0, 0, err
+	if _, _, err := argsInfo(args); err != nil {
+		return err
 	}
 	if special {
-		added, err := trackControl(name, n, args, flags)
-		if err != nil {
-			return 0, 0, err
-		}
-		if added != 0 && flags&checkSingleClient != 0 {
-			return 0, 0, sessionError(name, args)
+		if _, err := trackControl(name, args, flags); err != nil {
+			return err
 		}
 	}
-	return n, size, nil
+	return nil
 }
 
 // enqueue validates and buffers cmd on c.
@@ -764,38 +747,24 @@ func (c *Conn) enqueue(cmd *Command, mode sendMode) error {
 		}
 		return errBlockingInPipe
 	}
-	if err := c.dead(); err != nil {
-		if mode == sendQueued {
-			return c.queuedRefusalOr(cmd, err)
-		}
-		return c.refusalOr(cmd, err)
-	}
-	if mode != sendQueued && (c.pd > 0 || c.hold != 0) {
-		return c.refusalOr(cmd, ErrPending)
-	}
 	n, size, err := argsInfo(args)
 	if err != nil {
 		return err
 	}
+	var added uint8
 	if special {
-		var flags uint8
-		if c.cctx != nil && !c.scoped {
-			flags |= checkSingleClient
-		}
-		if c.inWatch {
-			flags |= checkInWatch
-		}
-		added, err := trackControl(name, n, args, flags)
-		if err != nil {
+		if added, err = trackControl(name, args, c.checkFlags(mode == sendQueued)); err != nil {
 			return err
 		}
-		if added != 0 {
-			if flags&checkSingleClient != 0 {
-				return sessionError(name, args)
-			}
-			c.state |= added
-		}
 	}
+	// A refusal comes before the error of c, so c is checked only now.
+	if err := c.dead(); err != nil {
+		return err
+	}
+	if mode != sendQueued && (c.pd > 0 || c.hold != 0) {
+		return ErrPending
+	}
+	c.state |= added
 	if cmd.blocking {
 		if c.owner != nil && c.owner.Err() != nil {
 			return ErrClosed
@@ -830,7 +799,7 @@ func (c *Conn) checkFlags(queued bool) uint8 {
 //
 //go:noinline
 func (c *Conn) refusalOr(cmd *Command, err error) error {
-	if _, _, usage := validateCmd(cmd, c.checkFlags(false)); usage != nil {
+	if usage := validateCmd(cmd, c.checkFlags(false)); usage != nil {
 		return usage
 	}
 	return err
@@ -840,20 +809,10 @@ func (c *Conn) refusalOr(cmd *Command, err error) error {
 //
 //go:noinline
 func (c *Conn) queuedRefusalOr(cmd *Command, err error) error {
-	if _, _, usage := validateCmd(cmd, c.checkFlags(true)); usage != nil {
+	if usage := validateCmd(cmd, c.checkFlags(true)); usage != nil {
 		return usage
 	}
 	return err
-}
-
-// scanRefusalOr is refusalOr for Scan, which checks dest first.
-//
-//go:noinline
-func (c *Conn) scanRefusalOr(cmd *Command, dest []any, err error) error {
-	if usage := checkScanDest(dest); usage != nil {
-		return usage
-	}
-	return c.refusalOr(cmd, err)
 }
 
 // sendOwn buffers cmd, which an API of this package sends for its caller, such

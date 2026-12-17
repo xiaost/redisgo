@@ -169,20 +169,7 @@ func (c *Client) listen(ctx context.Context, start func(s *Subscription) error) 
 
 func (s *Subscription) startMonitor() error {
 	s.lines = true
-	if err := s.c.sendOwn("MONITOR"); err != nil {
-		return err
-	}
-	r, err := s.c.recvScratch()
-	if err != nil {
-		return err
-	}
-	if !r.IsOK() {
-		if err = r.Err(); err == nil {
-			err = ErrProtocol
-		}
-	}
-	s.c.releaseReply()
-	return err
+	return s.c.call("OK", "MONITOR")
 }
 
 // Subscribe subscribes s to channels as well. channels may not be empty. It
@@ -224,9 +211,6 @@ func (s *Subscription) update(ctx context.Context, cmd string, names []string) e
 	}
 	if err := checkStrings(names); err != nil {
 		return err
-	}
-	if ctx == nil {
-		return errNilCtx
 	}
 	if err := s.begin(ctx); err != nil {
 		return err
@@ -343,9 +327,6 @@ func (r *Reply) clone() Reply {
 // subscription changes and client-tracking invalidations are skipped. A nil
 // ctx fails with ErrInvalidArgument.
 func (s *Subscription) Receive(ctx context.Context) (Message, error) {
-	if ctx == nil {
-		return Message{}, errNilCtx
-	}
 	if err := s.begin(ctx); err != nil {
 		return Message{}, err
 	}
@@ -377,9 +358,6 @@ func (s *Subscription) ReceiveReply(ctx context.Context, fn func(r *Reply) error
 	if fn == nil {
 		return errNilFunc
 	}
-	if ctx == nil {
-		return errNilCtx
-	}
 	if err := s.begin(ctx); err != nil {
 		return err
 	}
@@ -395,9 +373,6 @@ func (s *Subscription) ReceiveReply(ctx context.Context, fn func(r *Reply) error
 
 // line returns the next line of a MONITOR stream.
 func (s *Subscription) line(ctx context.Context) (string, error) {
-	if ctx == nil {
-		return "", errNilCtx
-	}
 	if err := s.begin(ctx); err != nil {
 		return "", err
 	}
@@ -411,8 +386,11 @@ func (s *Subscription) line(ctx context.Context) (string, error) {
 	return line, nil
 }
 
-// begin starts a call of s under ctx, not nil, until end.
+// begin starts a call of s under ctx, until end. A nil ctx is refused first.
 func (s *Subscription) begin(ctx context.Context) error {
+	if ctx == nil {
+		return errNilCtx
+	}
 	if s == nil || s.c == nil || s.closed.Load() {
 		return ErrClosed
 	}
@@ -438,9 +416,6 @@ func (s *Subscription) begin(ctx context.Context) error {
 // next returns the next message for s, or line if s is a MONITOR stream, read
 // in place until release.
 func (s *Subscription) next(ctx context.Context) (*Reply, error) {
-	if s.held.t != typeUnset {
-		s.held = Reply{} // released
-	}
 	for {
 		if s.closed.Load() {
 			return nil, ErrClosed

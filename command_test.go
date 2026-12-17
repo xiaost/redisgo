@@ -379,9 +379,10 @@ func TestSendAndStreamLargeCommands(t *testing.T) {
 		t.Fatalf("200-cmd pipe allocs=%v cap=%d", allocs, cap(cBig.cmd))
 	}
 
-	cf, _ := NewConn(&scriptedConn{writeErr: errors.New("write failed")}, WithReadTimeout(0), WithWriteTimeout(0))
-	if err := sendRaw(cf, "SET", "k", big128); err == nil || cf.Err() != err || !cf.closed {
-		t.Fatalf("streaming fail: err=%v cerr=%v closed=%v", err, cf.Err(), cf.closed)
+	wf := &scriptedConn{writeErr: errors.New("write failed")}
+	cf, _ := NewConn(wf, WithReadTimeout(0), WithWriteTimeout(0))
+	if err := sendRaw(cf, "SET", "k", big128); err == nil || cf.Err() != err || !wf.closed {
+		t.Fatalf("streaming fail: err=%v cerr=%v closed=%v", err, cf.Err(), wf.closed)
 	}
 
 	ints4000 := make([]int, 4000)

@@ -115,22 +115,7 @@ func (tx *transaction) contextErr() error {
 	if !tx.cancelable {
 		return nil
 	}
-	return tx.checkContexts()
-}
-
-func (tx *transaction) checkContexts() error {
-	if tx.inner != nil {
-		if err := tx.inner.Err(); err != nil {
-			return err
-		}
-	}
-	if err := tx.c.wctxErr(); err != nil {
-		return err
-	}
-	if outer := tx.c.cctx; outer != nil {
-		return outer.Err()
-	}
-	return nil
+	return tx.c.ctxErr(tx.inner)
 }
 
 // Send queues cmd in the transaction. Commands marked with [Command.Blocking]
@@ -210,7 +195,7 @@ func (tx *transaction) execRaw() (*Reply, error) {
 		return nil, err
 	}
 	if tx.cancelable && tx.c.bw.Buffered() != 0 {
-		if err := tx.checkContexts(); err != nil {
+		if err := tx.c.ctxErr(tx.inner); err != nil {
 			return nil, tx.discard(err)
 		}
 	}
@@ -384,7 +369,7 @@ func (tx *transaction) discard(canceled error) error {
 		tx.err = canceled
 	}
 	if tx.local {
-		tx.resetLocal()
+		tx.c.unsend(tx.preState)
 		return canceled
 	}
 	if err := tx.c.sendOwn("DISCARD"); err != nil {
@@ -424,12 +409,6 @@ func (tx *transaction) unwritten(err error) bool {
 		return false
 	}
 	tx.aborted, tx.err = err, err
-	tx.resetLocal()
+	tx.c.unsend(tx.preState)
 	return true
-}
-
-func (tx *transaction) resetLocal() {
-	tx.c.bw.Reset(tx.c.wr)
-	tx.c.pd = 0
-	tx.c.state = tx.preState
 }
