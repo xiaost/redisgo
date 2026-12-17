@@ -49,7 +49,7 @@ type Conn struct {
 
 	// Kept by Client, on the pool clock.
 	createdAt time.Duration // when it was dialed
-	usedAt    time.Duration // when it was last used, see Client.put
+	usedAt    time.Duration // when it was last used, see Client.recycle
 	stamped   uint64        // writes at usedAt
 	blocked   bool          // a Command.Blocking ran since usedAt
 	blocking  bool          // current in-flight command is Command.Blocking

@@ -2,7 +2,6 @@ package redisgo
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"iter"
 	"sync"
@@ -57,14 +56,12 @@ type Client struct {
 	dialOpts dialOptions
 	custom   bool // true if dial was supplied via WithDialer
 
-	maxIdle     int
-	maxActive   int64
 	maxIdleTime time.Duration
 	maxConnTime time.Duration
 	healthCheck time.Duration
 
 	active atomic.Int64  // conns owned, idle ones included
-	slots  chan struct{} // a token per conn owned, if maxActive > 0
+	slots  chan struct{} // a token per conn owned, with WithMaxActive
 	closed atomic.Bool
 	// Ended by Close, to wake up waiting borrows and blocking commands.
 	ctx    context.Context
@@ -140,8 +137,6 @@ func newClient(addr string, o clientOptions) (*Client, error) {
 		addr:        addr,
 		dialOpts:    d,
 		custom:      o.dialFunc != nil,
-		maxIdle:     o.maxIdle,
-		maxActive:   o.maxActive,
 		maxIdleTime: o.maxIdleTime,
 		maxConnTime: o.maxConnTime,
 		healthCheck: o.healthCheck,
@@ -151,14 +146,14 @@ func newClient(addr string, o clientOptions) (*Client, error) {
 		c.dial = o.dialFunc
 	} else {
 		c.dial = func(ctx context.Context) (*Conn, error) {
-			return dialWithOptions(ctx, addr, d)
+			return dialWithOptions(ctx, c.addr, c.dialOpts)
 		}
 	}
-	if c.maxIdle > 0 {
-		c.ch = make(chan *Conn, c.maxIdle)
+	if o.maxIdle > 0 {
+		c.ch = make(chan *Conn, o.maxIdle)
 	}
-	if c.maxActive > 0 {
-		c.slots = make(chan struct{}, c.maxActive)
+	if o.maxActive > 0 {
+		c.slots = make(chan struct{}, o.maxActive)
 	}
 	return c, nil
 }
@@ -246,11 +241,6 @@ func (c *Client) dialOutside(ctx context.Context, ops []ConnOption) (*Conn, erro
 			d.conn = co
 		}
 		return dialWithOptions(ctx, c.addr, d)
-	}
-	if len(ops) > 0 {
-		if _, err := applyConnOptions(c.dialOpts.conn, ops); err != nil {
-			return nil, err
-		}
 	}
 	conn, err := c.dial(ctx)
 	if err != nil {
@@ -362,20 +352,14 @@ func (c *Client) acquire(ctx context.Context) (poolConn, error) {
 				return c.dialconn(ctx)
 			}
 		}
-		conn.err = nil // errReturned, of put
+		conn.err = nil // errReturned, of recycle
 		pc := poolConn{c: conn}
 		timed := c.timed()
 		if timed {
 			pc.now = c.now() // before the check of closed, which a clock of a test may close c for
 		}
-		if c.closed.Load() { // as Close may be, since c gave conn
-			c.closeconn(conn)
-			if err := ctx.Err(); err != nil {
-				return poolConn{}, err
-			}
-			continue
-		}
-		if timed && c.expired(conn, pc.now) {
+		// Closed, as c may be since it gave conn, or expired.
+		if c.closed.Load() || timed && c.expired(conn, pc.now) {
 			c.closeconn(conn)
 			if err := ctx.Err(); err != nil {
 				return poolConn{}, err
@@ -444,10 +428,7 @@ func (c *Client) checkHealth(ctx context.Context, conn *Conn) (err error) {
 		conn.setLimit(d, nil)
 		defer conn.setLimit(time.Time{}, nil)
 	}
-	transport := conn.conn
-	if secure, ok := transport.(*tls.Conn); ok {
-		transport = secure.NetConn()
-	}
+	transport := transportConn(conn.conn)
 	interrupt := sync.OnceFunc(func() { transport.Close() })
 	stopCaller := context.AfterFunc(ctx, interrupt)
 	stopClient := context.AfterFunc(c.ctx, interrupt)
@@ -580,8 +561,9 @@ func (c *Client) closeconn(conn *Conn) {
 	if conn.disown != nil {
 		conn.disown()
 	}
-	conn.ctx, conn.wctx, conn.wmore, conn.cctx, conn.limitOwner, conn.pipe = nil, nil, nil, nil, nil, pipeline{}
+	conn.ctx, conn.wctx, conn.wmore, conn.cctx, conn.pipe = nil, nil, nil, nil, pipeline{}
 	conn.inWatch, conn.watchEnded = false, false
+	conn.setLimit(time.Time{}, nil)
 	if conn.err == errReturned {
 		conn.err = nil
 	}
@@ -863,7 +845,6 @@ func (c *Client) WithReply(ctx context.Context, cmd Command, fn func(r *Reply) e
 	defer func() {
 		if !completed {
 			ic.c.releaseReply()
-			ic.c.setLimit(time.Time{}, nil)
 			c.closeconn(ic.c)
 		}
 	}()
@@ -1110,7 +1091,6 @@ func (c *Client) WithConn(ctx context.Context, fn func(conn *Conn) error) error 
 	completed := false
 	defer func() {
 		if !completed {
-			ic.c.setLimit(time.Time{}, nil)
 			c.closeconn(ic.c)
 		}
 	}()
@@ -1139,7 +1119,6 @@ func (c *Client) Pipeline(ctx context.Context, fn func(p Pipeline) error) error 
 	defer func() {
 		if !completed {
 			ic.c.endPipeline()
-			ic.c.setLimit(time.Time{}, nil)
 			c.closeconn(ic.c)
 		}
 	}()
@@ -1167,7 +1146,6 @@ func (c *Client) Tx(ctx context.Context, fn func(tx Tx) error) error {
 	defer func() {
 		if !completed {
 			ic.c.endTx()
-			ic.c.setLimit(time.Time{}, nil)
 			c.closeconn(ic.c)
 		}
 	}()
@@ -1199,7 +1177,6 @@ func (c *Client) Watch(ctx context.Context, keys []string, fn func(conn *Conn) e
 	completed := false
 	defer func() {
 		if !completed {
-			ic.c.setLimit(time.Time{}, nil)
 			c.closeconn(ic.c)
 		}
 	}()

@@ -318,8 +318,8 @@ func parseDialURL(rawurl string) (string, dialOptions, error) {
 		}
 		if u.Path != "" && u.Path != "/" {
 			p := strings.TrimPrefix(u.Path, "/")
-			db, err := parseNonNegInt(p)
-			if err != nil {
+			db, ok := parseNonNegInt(p)
+			if !ok {
 				return "", dialOptions{}, errURLDatabase
 			}
 			o.db = db
@@ -364,8 +364,8 @@ func parseDialURL(rawurl string) (string, dialOptions, error) {
 			return "", dialOptions{}, refuse("URL with a database in both its path and its query", "leave one out")
 		}
 		rawDB := q.Get("db")
-		db, err := parseNonNegInt(rawDB)
-		if err != nil {
+		db, ok := parseNonNegInt(rawDB)
+		if !ok {
 			return "", dialOptions{}, errURLDatabase
 		}
 		o.db = db
@@ -373,20 +373,11 @@ func parseDialURL(rawurl string) (string, dialOptions, error) {
 	return addr, o, nil
 }
 
-func parseNonNegInt(s string) (int, error) {
-	if s == "" {
-		return 0, errors.New("empty integer")
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return 0, errors.New("invalid digit")
-		}
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil || n < 0 {
-		return 0, errors.New("out of range")
-	}
-	return n, nil
+// parseNonNegInt parses s, decimal digits alone (no sign, no "_"), and
+// reports whether it is a number that an int holds.
+func parseNonNegInt(s string) (int, bool) {
+	n, err := strconv.ParseUint(s, 10, strconv.IntSize-1)
+	return int(n), err == nil
 }
 
 func dialWithOptions(ctx context.Context, addr string, o dialOptions) (*Conn, error) {
@@ -487,15 +478,8 @@ func transportConn(nc net.Conn) net.Conn {
 	return nc
 }
 
-type handshakeTLSConn struct{ *tls.Conn }
-
-func (conn handshakeTLSConn) Close() error { return conn.NetConn().Close() }
-
 func initConn(ctx context.Context, nc net.Conn, o dialOptions) (*Conn, error) {
-	transport := nc
-	if secure, ok := nc.(*tls.Conn); ok {
-		transport = handshakeTLSConn{secure}
-	}
+	transport := transportConn(nc)
 	if err := ctx.Err(); err != nil {
 		transport.Close()
 		return nil, err
@@ -504,7 +488,6 @@ func initConn(ctx context.Context, nc net.Conn, o dialOptions) (*Conn, error) {
 	if o.username == "" && o.password == "" && o.db == 0 && o.clientName == "" {
 		return c, nil
 	}
-	c.conn = transport
 	deadline, _ := ctx.Deadline()
 	c.setLimit(deadline, nil)
 	var stop func() bool
@@ -530,7 +513,6 @@ func initConn(ctx context.Context, nc net.Conn, o dialOptions) (*Conn, error) {
 		return nil, err
 	}
 	c.setLimit(time.Time{}, nil)
-	c.conn = nc
 	return c, nil
 }
 

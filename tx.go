@@ -214,7 +214,7 @@ func (tx *transaction) execRaw() (*Reply, error) {
 	}
 	if r.t == ReplyError {
 		re := RedisError(r.b)
-		if !isExecAbortReply(r) {
+		if re.Code() != "EXECABORT" {
 			tx.c.seterr(errTxOpen) // EXEC was refused: MULTI is still open
 		}
 		tx.c.releaseReply()

@@ -244,19 +244,12 @@ func refusedOwn(cmd string) error {
 	return nil
 }
 
-func typeString(t reflect.Type) string {
-	if t == nil {
-		return "nil"
-	}
-	return t.String()
-}
-
 // typeName returns the name of the type of v without letting v escape.
 func typeName(v any) string {
 	if v == nil {
 		return "nil"
 	}
-	return typeString(reflect.TypeOf(v))
+	return reflect.TypeOf(v).String()
 }
 
 // argError returns the refusal of args[i], which is a, or of the value in

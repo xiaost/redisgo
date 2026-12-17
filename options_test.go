@@ -396,8 +396,8 @@ func TestOptionValidation(t *testing.T) {
 		"WithWriteTimeout": {WithWriteTimeout(0), func(c *Client) bool { return c.dialOpts.conn.wtimeout == 0 }, WithWriteTimeout(-1)},
 		"WithDialTimeout":  {WithDialTimeout(0), func(c *Client) bool { return c.dialOpts.dialTimeout == 0 }, WithDialTimeout(-1)},
 		"WithDB":           {WithDB(0), func(c *Client) bool { return c.dialOpts.db == 0 }, WithDB(-1)},
-		"WithMaxIdle":      {WithMaxIdle(0), func(c *Client) bool { return c.maxIdle == 0 }, WithMaxIdle(-1)},
-		"WithMaxActive":    {WithMaxActive(0), func(c *Client) bool { return c.maxActive == 0 }, WithMaxActive(-1)},
+		"WithMaxIdle":      {WithMaxIdle(0), func(c *Client) bool { return cap(c.ch) == 0 }, WithMaxIdle(-1)},
+		"WithMaxActive":    {WithMaxActive(0), func(c *Client) bool { return cap(c.slots) == 0 }, WithMaxActive(-1)},
 		"WithMaxIdleTime":  {WithMaxIdleTime(0), func(c *Client) bool { return c.maxIdleTime == 0 }, WithMaxIdleTime(-1)},
 		"WithMaxConnTime":  {WithMaxConnTime(0), func(c *Client) bool { return c.maxConnTime == 0 }, WithMaxConnTime(-1)},
 		"WithHealthCheck":  {WithHealthCheck(0), func(c *Client) bool { return c.healthCheck == 0 }, WithHealthCheck(-1)},
@@ -446,8 +446,8 @@ func TestOptionValidation(t *testing.T) {
 
 	var co ConnOption = WithReadTimeout(12 * time.Second)
 	var do DialOption = WithPassword("pw")
-	if cli := open(co, do, WithMaxIdle(50), WithMaxActive(10)); cli.maxIdle != 10 || cli.dialOpts.conn.rtimeout != 12*time.Second || cli.dialOpts.password != "pw" {
-		t.Errorf("clamped: maxIdle=%d", cli.maxIdle)
+	if cli := open(co, do, WithMaxIdle(50), WithMaxActive(10)); cap(cli.ch) != 10 || cli.dialOpts.conn.rtimeout != 12*time.Second || cli.dialOpts.password != "pw" {
+		t.Errorf("clamped: maxIdle=%d", cap(cli.ch))
 	}
 	for _, ops := range [][]Option{
 		{WithReadBuffer(minReadBufferSize), WithWriteBuffer(1)},

@@ -78,7 +78,7 @@ type clientOptions struct {
 	dialFunc    DialFunc
 	nilDialer   bool
 	maxIdle     int
-	maxActive   int64
+	maxActive   int
 	maxIdleTime time.Duration
 	maxConnTime time.Duration
 	healthCheck time.Duration
@@ -228,8 +228,8 @@ func validateClientOptions(o *clientOptions) error {
 	if o.maxIdle > maxIdleConns {
 		return refuse("WithMaxIdle over 65536, the most that a pool keeps", "pass 65536")
 	}
-	if o.maxActive > 0 && int64(o.maxIdle) > o.maxActive {
-		o.maxIdle = int(o.maxActive) // no more can be idle
+	if o.maxActive > 0 && o.maxIdle > o.maxActive {
+		o.maxIdle = o.maxActive // no more can be idle
 	}
 	return nil
 }
@@ -367,7 +367,7 @@ func WithMaxIdle(n int) Option {
 // At the limit, calls wait for a free connection until ctx is done.
 func WithMaxActive(n int) Option {
 	return clientOptionFunc(func(o *clientOptions) {
-		o.maxActive = int64(n)
+		o.maxActive = n
 	})
 }
 

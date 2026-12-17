@@ -114,12 +114,3 @@ func (s *Script) CmdSHA(keys []string, args ...any) Command {
 	}
 	return Command{name: "EVALSHA", script: s, keys: keys, args: args}
 }
-
-func isExecAbortReply(r *Reply) bool {
-	if r.t != ReplyError {
-		return false
-	}
-	const prefix = "EXECABORT"
-	s := ss(r.b)
-	return s == prefix || (len(s) > len(prefix) && s[:len(prefix)] == prefix && s[len(prefix)] == ' ')
-}
