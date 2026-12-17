@@ -90,7 +90,6 @@ func (tx *transaction) open() error {
 	if err != nil {
 		return err
 	}
-	conn.br.drop()
 	if len(line) > 2 && line[0] == '-' {
 		return RedisError(line[1 : len(line)-2])
 	}
@@ -271,7 +270,6 @@ func (tx *transaction) recvExec() (*Reply, error) {
 		conn.releaseReply()
 		return nil, conn.seterr(err)
 	}
-	conn.br.drop()
 	conn.received()
 	return reply, nil
 }

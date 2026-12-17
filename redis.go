@@ -100,25 +100,17 @@ func newConn(nc net.Conn, o connOptions) *Conn {
 	var c Conn
 	c.conn = nc
 	c.wr = nc
-	c.br.init(nc, bufSize(o.rbuf, defaultConnOptions.rbuf))
+	c.br.init(nc, o.rbuf)
 	c.br.timeout = o.rtimeout
-	c.bw = *bufio.NewWriterSize(c.wr, bufSize(o.wbuf, defaultConnOptions.wbuf))
+	c.bw = *bufio.NewWriterSize(c.wr, o.wbuf)
 	c.wtimeout = o.wtimeout
 	return &c
 }
 
-// bufSize returns sz, or def if sz is not positive.
-func bufSize(sz, def int) int {
-	if sz <= 0 {
-		return def
-	}
-	return sz
-}
-
 // resizeBuffers applies new read and write buffer sizes to c between replies.
 func (c *Conn) resizeBuffers(rbuf, wbuf int) error {
-	c.br.resize(bufSize(rbuf, defaultConnOptions.rbuf))
-	if wbuf = bufSize(wbuf, defaultConnOptions.wbuf); wbuf != c.bw.Size() {
+	c.br.resize(rbuf)
+	if wbuf != c.bw.Size() {
 		// The writer is replaced, which would drop or send early what it holds.
 		if c.bw.Buffered() > 0 {
 			return errResizeBuffered
@@ -516,7 +508,6 @@ func (c *Conn) Watch(ctx context.Context, keys []string, fn func(conn *Conn) err
 	}()
 	err = c.watchKeys(keys, fn)
 	completed = true
-	c.wctx, c.wmore = prevWctx, prevWmore
 	return c.exitCtx(scope, err)
 }
 
@@ -947,32 +938,29 @@ func (c *Conn) setWriteDeadline() error {
 	return nil
 }
 
-func (c *Conn) recv(reply *Reply, hintBlocking bool) error {
-	if err := c.flushOut(); err != nil {
-		return err
+// recv flushes what c buffered and receives a reply into the scratch reply
+// of c, which it releases on an error.
+// The caller must call c.releaseReply() if recv returns nil error.
+func (c *Conn) recv(hintBlocking bool) (*Reply, error) {
+	t, rest, err := c.recvHeader(hintBlocking)
+	if err != nil {
+		c.releaseReply()
+		return nil, err
 	}
-	reply.wipe(false)
-	c.br.reclaim()
-	c.br.disarm() // the read timeout covers this reply only
-	if c.blocking {
-		if err := c.awaitStart(); err != nil {
-			return c.seterr(err)
-		}
+	if err := c.readAfterHeader(&c.reply, t, rest, 0); err != nil {
+		c.releaseReply()
+		return nil, c.readFail(err, hintBlocking)
 	}
-	if err := c.read(reply, 0); err != nil {
-		return c.readFail(err, hintBlocking)
-	}
-	c.br.drop()
 	c.received()
-	return nil
+	return &c.reply, nil
 }
 
 // readFail fails c on a read error, adding a conditional Command.Blocking hint
-// when a non-blocking user read hits WithReadTimeout.
+// when a non-blocking user read outside a Pipeline or Tx hits WithReadTimeout.
 //
 //go:noinline
 func (c *Conn) readFail(err error, hintBlocking bool) error {
-	if hintBlocking && !c.blocking && c.br.timeout > 0 && !c.timedOutByLimit(err) && errors.Is(err, os.ErrDeadlineExceeded) {
+	if hintBlocking && !c.blocking && c.hold&(holdPipe|holdTx) == 0 && c.br.timeout > 0 && !c.timedOutByLimit(err) && errors.Is(err, os.ErrDeadlineExceeded) {
 		err = &readTimeoutError{err: err}
 	}
 	return c.fail(err)
@@ -985,7 +973,8 @@ func (c *Conn) awaitStart() error {
 	if c.br.buffered() > 0 {
 		return nil
 	}
-	watches := c.watchRead(c.ctx)
+	var fixed [3]readInterrupt // room for the usual contexts, on the stack
+	watches := c.watchRead(fixed[:0])
 	if c.owner != nil {
 		c.amu.Lock()
 		c.awaiting = true
@@ -999,7 +988,7 @@ func (c *Conn) awaitStart() error {
 	c.br.await = false
 	c.br.disarm() // the read timeout alone is for the rest
 
-	canceled := watches.end()
+	canceled := endWatches(watches)
 	closed := false
 	if c.owner != nil {
 		c.amu.Lock()
@@ -1025,39 +1014,25 @@ type readInterrupt struct {
 	done chan struct{}
 }
 
-type readWatches struct {
-	fixed [3]readInterrupt
-	extra []readInterrupt
-}
-
-func (c *Conn) watchRead(ctx context.Context) (watches readWatches) {
-	n := 0
-	add := func(wctx context.Context) {
-		if wctx == nil {
+// watchRead appends to watches an interrupt of the read of c for each of its
+// contexts that can end, one per Done channel.
+func (c *Conn) watchRead(watches []readInterrupt) []readInterrupt {
+	add := func(ctx context.Context) {
+		if ctx == nil {
 			return
 		}
-		d := wctx.Done()
+		d := ctx.Done()
 		if d == nil {
 			return
 		}
-		for i := range n {
-			if i < len(watches.fixed) {
-				if watches.fixed[i].ctx.Done() == d {
-					return
-				}
-			} else if watches.extra[i-len(watches.fixed)].ctx.Done() == d {
+		for i := range watches {
+			if watches[i].ctx.Done() == d {
 				return
 			}
 		}
-		wi := c.interruptOn(wctx)
-		if n < len(watches.fixed) {
-			watches.fixed[n] = wi
-		} else {
-			watches.extra = append(watches.extra, wi)
-		}
-		n++
+		watches = append(watches, c.interruptOn(ctx))
 	}
-	add(ctx)
+	add(c.ctx)
 	add(c.wctx)
 	for w := c.wmore; w != nil; w = w.prev {
 		add(w.ctx)
@@ -1066,17 +1041,11 @@ func (c *Conn) watchRead(ctx context.Context) (watches readWatches) {
 	return watches
 }
 
-func (watches *readWatches) end() (err error) {
-	for _, watch := range watches.fixed {
-		if watch.stop != nil && !watch.stop() {
-			<-watch.done
-			if err == nil {
-				err = watch.ctx.Err()
-			}
-		}
-	}
-	for _, watch := range watches.extra {
-		if watch.stop != nil && !watch.stop() {
+// endWatches stops watches and returns the error of the first context that
+// interrupted the read, if any.
+func endWatches(watches []readInterrupt) (err error) {
+	for _, watch := range watches {
+		if !watch.stop() {
 			<-watch.done
 			if err == nil {
 				err = watch.ctx.Err()
@@ -1117,8 +1086,10 @@ func (c *Conn) interruptRead() {
 	}
 }
 
-// received counts a reply read in full.
+// received ends a reply read in full: it lets go of an oversized read buffer
+// and counts the reply.
 func (c *Conn) received() {
+	c.br.drop()
 	if c.pd > 0 {
 		c.pd--
 	}
@@ -1276,8 +1247,8 @@ func (c *Conn) readAfterHeader(r *Reply, t byte, b []byte, depth int) (err error
 	return
 }
 
-// roundTrip executes a single synchronous command into c.reply.
-// The caller must call c.releaseReply() if roundTrip returns nil error.
+// roundTripCmd executes a single synchronous command into c.reply.
+// The caller must call c.releaseReply() if roundTripCmd returns nil error.
 func (c *Conn) roundTripCmd(cmd *Command, n, size int) (*Reply, error) {
 	if n >= 0 {
 		if err := c.dead(); err != nil {
@@ -1305,11 +1276,7 @@ func (c *Conn) roundTripCmd(cmd *Command, n, size int) (*Reply, error) {
 			return nil, err
 		}
 	}
-	if err := c.recv(&c.reply, !cmd.blocking); err != nil {
-		c.releaseReply()
-		return nil, err
-	}
-	return &c.reply, nil
+	return c.recv(!cmd.blocking)
 }
 
 func (c *Conn) roundTripInternal(cmd *Command) (*Reply, error) {
@@ -1319,11 +1286,7 @@ func (c *Conn) roundTripInternal(cmd *Command) (*Reply, error) {
 	if err := c.enqueue(cmd, sendIdle); err != nil {
 		return nil, err
 	}
-	if err := c.recv(&c.reply, false); err != nil {
-		c.releaseReply()
-		return nil, err
-	}
-	return &c.reply, nil
+	return c.recv(false)
 }
 
 // recvScratch receives a reply into the scratch reply of c.
@@ -1332,11 +1295,7 @@ func (c *Conn) recvScratch() (*Reply, error) {
 	if c == nil {
 		return nil, ErrClosed
 	}
-	if err := c.recv(&c.reply, false); err != nil {
-		c.releaseReply()
-		return nil, err
-	}
-	return &c.reply, nil
+	return c.recv(false)
 }
 
 // A Conn is held, and other callers get ErrPending, while a callback uses its
@@ -1365,13 +1324,6 @@ func (c *Conn) endTx() {
 // inTx reports whether a Tx callback owns c.
 func (c *Conn) inTx() bool {
 	return c.hold&holdTx != 0
-}
-
-func (c *Conn) finishReply(scope ctxScope) {
-	c.releaseReply()
-	if scope.applied {
-		c.exitCtxSlow(scope, nil)
-	}
 }
 
 // Internal zero-overhead fast paths shared by Conn and Client.
@@ -1444,14 +1396,11 @@ func (c *Conn) readDirectBulk(n int, dst []byte, appendMode bool) ([]byte, error
 	if c.br.safe >= 0 {
 		c.br.safe = c.br.r
 	}
-	base := len(dst)
-	var out []byte
+	var out, failed []byte // failed is the result on an error: dst at its old length, or nil
 	if appendMode {
-		if cap(dst)-base < n {
-			dst = slices.Grow(dst, n)
-		}
-		dst = dst[:base+n]
-		out = dst[base : base+n]
+		base := len(dst)
+		dst = slices.Grow(dst, n)[:base+n]
+		out, failed = dst[base:], dst[:base]
 	} else {
 		out = make([]byte, n)
 		dst = out
@@ -1466,24 +1415,15 @@ func (c *Conn) readDirectBulk(n int, dst []byte, appendMode bool) ([]byte, error
 	}
 	if k < n {
 		if err := c.br.readFull(out[k:]); err != nil {
-			if appendMode {
-				return dst[:base], err
-			}
-			return nil, err
+			return failed, err
 		}
 	}
 	crlf, err := c.br.Read(2)
 	if err != nil {
-		if appendMode {
-			return dst[:base], err
-		}
-		return nil, err
+		return failed, err
 	}
 	if crlf[0] != cr || crlf[1] != lf {
-		if appendMode {
-			return dst[:base], ErrProtocol
-		}
-		return nil, ErrProtocol
+		return failed, ErrProtocol
 	}
 	return dst, nil
 }
@@ -1499,7 +1439,7 @@ func (c *Conn) recvHeader(hintBlocking bool) (byte, []byte, error) {
 		c.reply.wipe(false)
 	}
 	c.br.reclaim()
-	c.br.disarm()
+	c.br.disarm() // the read timeout covers this reply only
 	if c.blocking {
 		if err := c.awaitStart(); err != nil {
 			return 0, nil, c.seterr(err)
@@ -1517,8 +1457,7 @@ func (c *Conn) recvHeader(hintBlocking bool) (byte, []byte, error) {
 }
 
 func (c *Conn) recvBytes(dst []byte, appendMode bool) ([]byte, error) {
-	hint := c != nil && !c.blocking && c.hold&(holdPipe|holdTx) == 0
-	t, rest, err := c.recvHeader(hint)
+	t, rest, err := c.recvHeader(true)
 	if err != nil {
 		return dst, err
 	}
@@ -1528,16 +1467,14 @@ func (c *Conn) recvBytes(dst []byte, appendMode bool) ([]byte, error) {
 			return dst, c.seterr(err)
 		}
 		if n < 0 {
-			c.br.drop()
 			c.received()
 			return dst, ErrNil
 		}
 		if c.br.oversized(n) && n+2 > c.br.buffered() {
 			out, err := c.readDirectBulk(n, dst, appendMode)
 			if err != nil {
-				return out, c.readFail(err, hint)
+				return out, c.readFail(err, true)
 			}
-			c.br.drop()
 			c.received()
 			return out, nil
 		}
@@ -1546,12 +1483,11 @@ func (c *Conn) recvBytes(dst []byte, appendMode bool) ([]byte, error) {
 		}
 		raw, err := c.br.Read(n + 2)
 		if err != nil {
-			return dst, c.readFail(err, hint)
+			return dst, c.readFail(err, true)
 		}
 		if raw[n] != cr || raw[n+1] != lf {
 			return dst, c.seterr(ErrProtocol)
 		}
-		c.br.drop()
 		c.received()
 		if n == 0 {
 			if appendMode {
@@ -1568,9 +1504,8 @@ func (c *Conn) recvBytes(dst []byte, appendMode bool) ([]byte, error) {
 	}
 	if err := c.readAfterHeader(&c.reply, t, rest, 0); err != nil {
 		c.releaseReply()
-		return dst, c.readFail(err, hint)
+		return dst, c.readFail(err, true)
 	}
-	c.br.drop()
 	c.received()
 	var out []byte
 	if appendMode {
@@ -1583,8 +1518,7 @@ func (c *Conn) recvBytes(dst []byte, appendMode bool) ([]byte, error) {
 }
 
 func (c *Conn) recvString() (string, error) {
-	hint := c != nil && !c.blocking && c.hold&(holdPipe|holdTx) == 0
-	t, rest, err := c.recvHeader(hint)
+	t, rest, err := c.recvHeader(true)
 	if err != nil {
 		return "", err
 	}
@@ -1594,16 +1528,14 @@ func (c *Conn) recvString() (string, error) {
 			return "", c.seterr(err)
 		}
 		if n < 0 {
-			c.br.drop()
 			c.received()
 			return "", ErrNil
 		}
 		if c.br.oversized(n) && n+2 > c.br.buffered() {
 			out, err := c.readDirectBulk(n, nil, false)
 			if err != nil {
-				return "", c.readFail(err, hint)
+				return "", c.readFail(err, true)
 			}
-			c.br.drop()
 			c.received()
 			return ss(out), nil
 		}
@@ -1612,20 +1544,18 @@ func (c *Conn) recvString() (string, error) {
 		}
 		raw, err := c.br.Read(n + 2)
 		if err != nil {
-			return "", c.readFail(err, hint)
+			return "", c.readFail(err, true)
 		}
 		if raw[n] != cr || raw[n+1] != lf {
 			return "", c.seterr(ErrProtocol)
 		}
-		c.br.drop()
 		c.received()
 		return string(raw[:n]), nil
 	}
 	if err := c.readAfterHeader(&c.reply, t, rest, 0); err != nil {
 		c.releaseReply()
-		return "", c.readFail(err, hint)
+		return "", c.readFail(err, true)
 	}
-	c.br.drop()
 	c.received()
 	s, err := c.reply.String()
 	c.releaseReply()
@@ -1739,9 +1669,6 @@ func (c *Conn) doWithReply(cmd *Command, fn func(r *Reply) error, n, size int) e
 	}
 	r, err := c.roundTripCmd(cmd, n, size)
 	if err != nil {
-		if n < 0 {
-			return c.refusalOr(cmd, err)
-		}
 		return err
 	}
 	if r.t == ReplyError {
@@ -1755,9 +1682,6 @@ func (c *Conn) doWithReply(cmd *Command, fn func(r *Reply) error, n, size int) e
 }
 
 func (c *Conn) doLoadScript(sc *Script) error {
-	if sc == nil || sc.hash == "" {
-		return errNilScript
-	}
 	reply, err := c.roundTripInternal(&Command{name: "SCRIPT", args: []any{"LOAD", sc.src}})
 	if err != nil {
 		return err
@@ -1938,18 +1862,8 @@ func (c *Conn) withReplyCtx(ctx context.Context, cmd *Command, fn func(r *Reply)
 	if err != nil {
 		return err
 	}
-	r, err := c.roundTripCmd(cmd, -1, 0)
-	if err != nil {
-		return c.exitCtx(scope, err)
-	}
-	if r.t == ReplyError {
-		re := RedisError(r.b)
-		c.releaseReply()
-		return c.exitCtx(scope, re)
-	}
-	defer c.finishReply(scope)
-	c.hold |= holdReply
-	return fn(r)
+	defer c.exitCtx(scope, nil) // after doWithReply released the reply, also if fn panics
+	return c.doWithReply(cmd, fn, -1, 0)
 }
 
 // LoadScript is Client.LoadScript on c.

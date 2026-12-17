@@ -71,9 +71,6 @@ func (r *reader) oversized(n int) bool {
 
 // resize changes the buffer size between replies, keeping buffered data.
 func (r *reader) resize(sz int) {
-	if sz < minReadBufferSize {
-		sz = minReadBufferSize
-	}
 	if sz == r.sz {
 		return
 	}
@@ -85,12 +82,6 @@ func (r *reader) resize(sz int) {
 	if r.safe >= 0 {
 		r.safe = 0
 	}
-}
-
-func newReader(r io.Reader, sz int) *reader {
-	var br reader
-	br.init(r, sz)
-	return &br
 }
 
 // disarm makes the next read from rd set a new read deadline.

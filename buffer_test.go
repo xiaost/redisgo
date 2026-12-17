@@ -9,6 +9,12 @@ import (
 	"testing"
 )
 
+func newReader(r io.Reader, sz int) *reader {
+	var br reader
+	br.init(r, sz)
+	return &br
+}
+
 func TestReader(t *testing.T) {
 	buf := make([]byte, 0, 1<<20)
 	for i := range 10000 {
